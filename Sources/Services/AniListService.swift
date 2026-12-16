@@ -78,7 +78,7 @@ final class AniListService {
             for entry in list.entries {
                 guard !seenIds.contains(entry.media.id) else { continue }
                 seenIds.insert(entry.media.id)
-                results.append(mapMedia(entry.media, entry: entry))
+                results.append(mapMedia(entry.media, entry: entry.summary))
             }
         }
         return results
@@ -132,7 +132,7 @@ final class AniListService {
 
     func search(query text: String, category: MediaCategory) async throws -> [MediaItem] {
         var typeClause = ""
-        var variables: [String: Any] = ["search": text]
+        let variables: [String: Any] = ["search": text]
         if category == .anime {
             typeClause = ", type: ANIME"
         } else if category == .manga {
@@ -213,7 +213,7 @@ final class AniListService {
         return data
     }
 
-    private func mapMedia(_ media: ALMedia, entry: ALEntry?) -> MediaItem {
+    private func mapMedia(_ media: ALMedia, entry: ALEntrySummary?) -> MediaItem {
         let category: MediaCategory = media.type == "MANGA" ? .manga : .anime
         let title = media.title.english ?? media.title.romaji ?? media.title.native ?? "Untitled"
         let total = category == .manga ? media.chapters : media.episodes
@@ -314,12 +314,23 @@ private struct ALAiringResponse: Decodable {
     let data: Payload
 }
 
+private struct ALEntrySummary: Decodable {
+    let status: String?
+    let progress: Int?
+    let score: Double?
+    let updatedAt: Int?
+}
+
 private struct ALEntry: Decodable {
     let status: String?
     let progress: Int?
     let score: Double?
     let updatedAt: Int?
-    let media: ALMedia?
+    let media: ALMedia
+
+    var summary: ALEntrySummary {
+        ALEntrySummary(status: status, progress: progress, score: score, updatedAt: updatedAt)
+    }
 }
 
 private struct ALMedia: Decodable {
@@ -339,7 +350,7 @@ private struct ALMedia: Decodable {
     let bannerImage: String?
     let nextAiringEpisode: ALNextAiring?
     let relations: ALRelations?
-    let mediaListEntry: ALEntry?
+    let mediaListEntry: ALEntrySummary?
 }
 
 private struct ALDate: Decodable { let year: Int? }
