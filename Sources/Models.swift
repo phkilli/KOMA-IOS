@@ -1,1 +1,248 @@
+import SwiftUI
 
+enum AppThemeMode: String, CaseIterable, Identifiable {
+    case system = "System"
+    case dark = "Dark Glass"
+    case light = "Light Glass"
+
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .dark: return .dark
+        case .light: return .light
+        }
+    }
+}
+
+enum MediaCategory: String, CaseIterable, Identifiable, Codable {
+    case all = "All"
+    case anime = "Anime"
+    case manga = "Manga"
+    case tv = "TV"
+    case movie = "Movies"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .all: return "sparkles"
+        case .anime: return "play.tv"
+        case .manga: return "book.closed"
+        case .tv: return "tv"
+        case .movie: return "film"
+        }
+    }
+}
+
+enum MangaSubFilter: String, CaseIterable, Identifiable {
+    case all = "All Reading"
+    case manga = "Manga (JP)"
+    case manhwa = "Manhwa (KR)"
+    case manhua = "Manhua (CN)"
+    case novel = "Light Novels"
+
+    var id: String { rawValue }
+}
+
+enum TrackStatus: String, CaseIterable, Identifiable, Codable {
+    case current = "CURRENT"
+    case planning = "PLANNING"
+    case completed = "COMPLETED"
+    case paused = "PAUSED"
+    case dropped = "DROPPED"
+
+    var id: String { rawValue }
+
+    func displayName(for category: MediaCategory) -> String {
+        switch self {
+        case .current:
+            return category == .manga ? "Reading" : "Watching"
+        case .planning:
+            return category == .manga ? "Plan to Read" : "Plan to Watch"
+        case .completed:
+            return "Completed"
+        case .paused:
+            return "Paused"
+        case .dropped:
+            return "Dropped"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .current: return "Active"
+        case .planning: return "Planned"
+        case .completed: return "Completed"
+        case .paused: return "Paused"
+        case .dropped: return "Dropped"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .current: return "play.fill"
+        case .planning: return "bookmark.fill"
+        case .completed: return "checkmark.circle.fill"
+        case .paused: return "pause.circle.fill"
+        case .dropped: return "xmark.circle.fill"
+        }
+    }
+}
+
+enum SortOption: String, CaseIterable, Identifiable {
+    case updated = "Recently Updated"
+    case score = "Highest Rated"
+    case releaseDate = "Release Year"
+    case title = "Title (A–Z)"
+    case progress = "Progress %"
+
+    var id: String { rawValue }
+}
+
+enum MediaSource: String, Codable, Hashable {
+    case anilist
+    case trakt
+}
+
+struct RelatedMedia: Identifiable, Hashable, Codable {
+    let id: Int
+    let title: String
+    let relationType: String
+    let category: MediaCategory
+    let format: String?
+    let coverURL: String?
+
+    var formattedRelation: String {
+        relationType
+            .replacingOccurrences(of: "_", with: " ")
+            .capitalized
+    }
+}
+
+struct MediaItem: Identifiable, Hashable, Codable {
+    let id: String
+    let source: MediaSource
+    let category: MediaCategory
+    let anilistId: Int?
+    let traktId: Int?
+    let tmdbId: Int?
+
+    var title: String
+    var subtitle: String?
+    var synopsis: String
+    var coverURL: String?
+    var bannerURL: String?
+    var accentHex: String?
+
+    var status: TrackStatus?
+    var progress: Int
+    var totalCount: Int?
+    var currentSeason: Int?
+    var currentEpisodeInSeason: Int?
+
+    var score: Int // Normalized 0-100
+    var averageScore: Int?
+    var year: Int?
+    var format: String?
+    var countryOfOrigin: String?
+    var genres: [String]
+    var updatedAt: Date
+
+    var nextAiringEpisode: Int?
+    var nextAiringAt: Date?
+    var relations: [RelatedMedia]
+
+    var isInLibrary: Bool { status != nil }
+
+    var unitLabel: String {
+        switch category {
+        case .anime, .tv: return "Ep"
+        case .manga: return "Ch"
+        case .movie, .all: return ""
+        }
+    }
+
+    var quickActionLabel: String {
+        switch category {
+        case .anime, .tv: return "+1 Ep"
+        case .manga: return "+1 Ch"
+        case .movie: return status == .completed ? "Watched" : "Watch"
+        case .all: return "+1"
+        }
+    }
+
+    var progressText: String {
+        switch category {
+        case .movie:
+            return status == .completed ? "Watched" : (year.map { "\($0)" } ?? "Movie")
+        case .tv:
+            if let s = currentSeason, let e = currentEpisodeInSeason {
+                if let total = totalCount, total > 0 {
+                    return "S\(s) · E\(e) (\(progress)/\(total))"
+                }
+                return "S\(s) · E\(e)"
+            }
+            if let total = totalCount, total > 0 {
+                return "Ep \(progress) / \(total)"
+            }
+            return "Ep \(progress)"
+        case .anime, .manga, .all:
+            if let total = totalCount, total > 0 {
+                return "\(unitLabel) \(progress) / \(total)"
+            }
+            return "\(unitLabel) \(progress)"
+        }
+    }
+
+    var progressFraction: Double {
+        if category == .movie {
+            return status == .completed ? 1.0 : 0.0
+        }
+        guard let total = totalCount, total > 0 else {
+            return progress > 0 ? 0.35 : 0.0
+        }
+        return min(max(Double(progress) / Double(total), 0.0), 1.0)
+    }
+
+    var mangaSubType: MangaSubFilter {
+        if format == "NOVEL" { return .novel }
+        switch countryOfOrigin {
+        case "KR": return .manhwa
+        case "CN", "TW": return .manhua
+        default: return .manga
+        }
+    }
+
+    var badgeText: String {
+        switch category {
+        case .manga:
+            if format == "NOVEL" { return "NOVEL" }
+            if countryOfOrigin == "KR" { return "MANHWA" }
+            if countryOfOrigin == "CN" || countryOfOrigin == "TW" { return "MANHUA" }
+            return "MANGA"
+        case .anime:
+            return format?.replacingOccurrences(of: "_", with: " ") ?? "ANIME"
+        case .tv:
+            return "TV"
+        case .movie:
+            return "MOVIE"
+        case .all:
+            return ""
+        }
+    }
+}
+
+struct ScheduleItem: Identifiable, Hashable {
+    let id: String
+    let anilistId: Int?
+    let tmdbId: Int?
+    let traktId: Int?
+    let title: String
+    let episodeLabel: String
+    let airingAt: Date
+    let category: MediaCategory
+    let coverURL: String?
+    let accentHex: String?
+}
