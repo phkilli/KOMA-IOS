@@ -1,1 +1,119 @@
+import SwiftUI
 
+enum KomaTab: String, CaseIterable, Identifiable {
+    case home = "Home"
+    case library = "Library"
+    case schedule = "Schedule"
+    case search = "Search"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .home: return "house.fill"
+        case .library: return "square.stack.fill"
+        case .schedule: return "calendar"
+        case .search: return "magnifyingglass"
+        }
+    }
+}
+
+struct RootTabView: View {
+    @EnvironmentObject var store: KomaStore
+    @State private var selectedTab: KomaTab = .home
+    @State private var presentedQuickItem: MediaItem?
+    @State private var showSettings = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            // Active Tab Content
+            Group {
+                switch selectedTab {
+                case .home:
+                    HomeView(showSettings: $showSettings)
+                case .library:
+                    LibraryView(showSettings: $showSettings)
+                case .schedule:
+                    ScheduleView(showSettings: $showSettings)
+                case .search:
+                    SearchView(showSettings: $showSettings)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Floating Liquid Glass Dock (Quick-Track Pill + Tab Bar)
+            VStack(spacing: 10) {
+                if let toast = store.toastMessage {
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let quickItem = store.quickTrackItem {
+                    QuickTrackPill(
+                        item: quickItem,
+                        onTapCard: { presentedQuickItem = quickItem },
+                        onIncrement: {
+                            Task { await store.quickIncrement(quickItem) }
+                        }
+                    )
+                }
+
+                floatingGlassTabBar
+            }
+            .padding(.bottom, 6)
+        }
+        .sheet(item: $presentedQuickItem) { item in
+            NavigationStack {
+                MediaDetailView(item: item)
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                SettingsView()
+            }
+        }
+    }
+
+    private var floatingGlassTabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(KomaTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 18, weight: .semibold))
+                        Text(tab.rawValue)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(
+                        Group {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(scheme == .dark ? 0.16 : 0.10))
+                                    .padding(.horizontal, 4)
+                            }
+                        }
+                    )
+                    .foregroundStyle(isSelected ? Color.pink : Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .liquidGlass(cornerRadius: 32)
+        .padding(.horizontal, 18)
+    }
+}
