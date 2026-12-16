@@ -69,13 +69,11 @@ final class AuthManager: NSObject, ObservableObject, ASWebAuthenticationPresenta
         aniListUserId = savedId > 0 ? savedId : nil
     }
 
-    nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        MainActor.assumeIsolated {
-            UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .flatMap { $0.windows }
-                .first { $0.isKeyWindow } ?? ASPresentationAnchor()
-        }
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow } ?? ASPresentationAnchor()
     }
 
     func loginAniList(clientId: String) async -> Bool {
@@ -90,7 +88,6 @@ final class AuthManager: NSObject, ObservableObject, ASWebAuthenticationPresenta
 
         do {
             let callbackURL = try await startWebAuth(url: url)
-            // AniList Implicit Grant returns #access_token=... in the URL fragment
             guard let fragment = callbackURL.fragment else {
                 authError = "AniList did not return an access token."
                 return false
@@ -179,7 +176,9 @@ final class AuthManager: NSObject, ObservableObject, ASWebAuthenticationPresenta
                 url: url,
                 callbackURLScheme: AppConfig.callbackScheme
             ) { [weak self] callbackURL, error in
-                self?.activeSession = nil
+                Task { @MainActor in
+                    self?.activeSession = nil
+                }
                 if let error = error {
                     continuation.resume(throwing: error)
                 } else if let callbackURL = callbackURL {
