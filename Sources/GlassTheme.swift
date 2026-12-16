@@ -23,46 +23,45 @@ struct AmbientGlassBackground: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        ZStack {
-            (scheme == .dark ? Color(red: 0.05, green: 0.05, blue: 0.07) : Color(red: 0.94, green: 0.95, blue: 0.98))
-                .ignoresSafeArea()
-
-            if let urlStr = imageURL, let url = URL(string: urlStr) {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .blur(radius: 75)
-                            .saturation(1.6)
-                            .opacity(scheme == .dark ? 0.38 : 0.25)
-                            .ignoresSafeArea()
+        (scheme == .dark ? Color(red: 0.05, green: 0.05, blue: 0.07) : Color(red: 0.94, green: 0.95, blue: 0.98))
+            .overlay {
+                if let urlStr = imageURL, let url = URL(string: urlStr) {
+                    AsyncImage(url: url) { phase in
+                        if let image = phase.image {
+                            image
+                                .resizable()
+                                .scaledToFill()
+                                .blur(radius: 75)
+                                .saturation(1.6)
+                                .opacity(scheme == .dark ? 0.38 : 0.25)
+                        }
                     }
                 }
             }
-
-            RadialGradient(
-                colors: [
-                    Color(hex: accentHex).opacity(scheme == .dark ? 0.32 : 0.20),
-                    .clear
-                ],
-                center: .topTrailing,
-                startRadius: 20,
-                endRadius: 420
-            )
+            .overlay {
+                RadialGradient(
+                    colors: [
+                        Color(hex: accentHex).opacity(scheme == .dark ? 0.32 : 0.20),
+                        .clear
+                    ],
+                    center: .topTrailing,
+                    startRadius: 20,
+                    endRadius: 420
+                )
+            }
+            .overlay {
+                RadialGradient(
+                    colors: [
+                        Color.indigo.opacity(scheme == .dark ? 0.22 : 0.12),
+                        .clear
+                    ],
+                    center: .bottomLeading,
+                    startRadius: 30,
+                    endRadius: 380
+                )
+            }
+            .clipped()
             .ignoresSafeArea()
-
-            RadialGradient(
-                colors: [
-                    Color.indigo.opacity(scheme == .dark ? 0.22 : 0.12),
-                    .clear
-                ],
-                center: .bottomLeading,
-                startRadius: 30,
-                endRadius: 380
-            )
-            .ignoresSafeArea()
-        }
     }
 }
 
@@ -220,21 +219,25 @@ struct PosterImage: View {
     var cornerRadius: CGFloat = 14
 
     var body: some View {
-        Group {
-            if let str = urlString, let url = URL(string: str) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        placeholder
+        Color.clear
+            .overlay {
+                if let str = urlString, let url = URL(string: str) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFill()
+                        default:
+                            placeholder
+                        }
                     }
+                } else {
+                    placeholder
                 }
-            } else {
-                placeholder
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     private var placeholder: some View {
