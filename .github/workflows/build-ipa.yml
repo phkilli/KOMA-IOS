@@ -13,6 +13,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prepare App Icon
+        run: |
+          ICON_SRC=$(find . -maxdepth 1 \( -iname 'appicon.*' -o -iname 'icon.*' \) | head -n 1 || true)
+          if [ -n "$ICON_SRC" ]; then
+            mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+            sips -s format png -z 1024 1024 "$ICON_SRC" --out Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+            printf '{"info":{"author":"xcode","version":1}}\n' > Sources/Assets.xcassets/Contents.json
+            printf '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          fi
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
