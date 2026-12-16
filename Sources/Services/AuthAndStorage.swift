@@ -171,3 +171,114 @@ final class AuthManager: NSObject, ObservableObject, ASWebAuthenticationPresenta
         UserDefaults.standard.removeObject(forKey: "trakt_username")
         traktToken = nil
         traktUsername = nil
+    }
+
+    func saveAniListUser(id: Int, name: String) {
+        aniListUserId = id
+        aniListUsername = name
+        UserDefaults.standard.set(id, forKey: "anilist_userid")
+        UserDefaults.standard.set(name, forKey: "anilist_username")
+    }
+
+    func saveTraktUsername(_ name: String) {
+        traktUsername = name
+        UserDefaults.standard.set(name, forKey: "trakt_username")
+    }
+
+    private func generateCodeVerifier() -> String {
+        var bytes = [UInt8](repeating: 0, count: 48)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return base64URLEncode(Data(bytes))
+        }
+        return base64URLEncode(Data((UUID().uuidString + UUID().uuidString).utf8))
+    }
+
+    private func generateCodeChallenge(from verifier: String) -> String {
+        let hash = SHA256.hash(data: Data(verifier.utf8))
+        return base64URLEncode(Data(hash))
+    }
+
+    private func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private func startWebAuth(url: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: AppConfig.callbackScheme
+            ) { [weak self] callbackURL, error in
+                Task { @MainActor in
+                    self?.activeSession = nil
+                }
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else if let callbackURL = callbackURL {
+                    continuation.resume(returning: callbackURL)
+                } else {
+                    continuation.resume(throwing: URLError(.badServerResponse))
+                }
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            self.activeSession = session
+            session.start()
+        }
+    }
+
+    private func exchangeTraktCode(
+        code: String,
+        clientId: String,
+        clientSecret: String,
+        codeVerifier: String
+    ) async throws -> String {
+        guard let url = URL(string: "https://auth.trakt.tv/oauth/token") else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        var payload: [String: String] = [
+            "code": code,
+            "client_id": clientId,
+            "redirect_uri": AppConfig.traktRedirectURI,
+            "grant_type": "authorization_code",
+            "code_verifier": codeVerifier
+        ]
+        if !clientSecret.isEmpty {
+            payload["client_secret"] = clientSecret
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let decoded = try JSONDecoder().decode(TraktTokenResponse.self, from: data)
+        if let refresh = decoded.refresh_token {
+            KeychainHelper.save(refresh, for: "trakt_refresh_token")
+        }
+        return decoded.access_token
+    }
+
+    private func parseParams(_ string: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for pair in string.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                result[String(parts[0])] = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+            }
+        }
+        return result
+    }
+}
+
+private struct TraktTokenResponse: Decodable {
+    let access_token: String
+    let refresh_token: String?
+}
