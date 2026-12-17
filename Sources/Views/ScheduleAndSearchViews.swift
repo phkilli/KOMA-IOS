@@ -6,6 +6,7 @@ struct ScheduleView: View {
     @Binding var showSettings: Bool
     @State private var selectedItemToOpen: MediaItem?
     @State private var showNotifications = false
+    @State private var showStudio = false
 
     private var groupedDays: [(Date, [ScheduleItem])] {
         let cal = Calendar.current
@@ -69,6 +70,7 @@ struct ScheduleView: View {
                     }.value
                 }
             }
+            .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $selectedItemToOpen) { item in
                 MediaDetailView(item: item)
@@ -77,30 +79,42 @@ struct ScheduleView: View {
                 NotificationsCenterSheet()
                     .environmentObject(store)
             }
+            .sheet(isPresented: $showStudio) {
+                KomaStudioSheet()
+                    .environmentObject(store)
+            }
         }
     }
 
     private var headerView: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(store.selectedCategory == .manga ? "Latest Drops" : "Schedule")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
             Spacer()
+            Button { showStudio = true } label: {
+                Image(systemName: "paintpalette.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .buttonStyle(.plain)
+
             Button { showNotifications = true } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 38, height: 38)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                        .foregroundStyle(store.notifications.hasAnyAlertActive ? .pink : .primary)
-                }
+                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .foregroundStyle(store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary)
             }
             .buttonStyle(.plain)
 
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 38, height: 38)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
             }
@@ -146,7 +160,7 @@ struct ScheduleView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
-                            .background(Color.pink.gradient, in: Capsule())
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
@@ -179,6 +193,8 @@ struct ScheduleView: View {
                     if let alId = drop.anilistId,
                        let fetched = await store.fetchAniListItem(id: alId) {
                         selectedItemToOpen = fetched
+                    } else {
+                        WatchReadLauncher.openMangaDrop(drop)
                     }
                 }
             } label: {
@@ -198,8 +214,8 @@ struct ScheduleView: View {
                                 .font(.system(size: 9, weight: .heavy))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color(hex: drop.accentHex).opacity(0.24), in: Capsule())
-                                .foregroundStyle(Color(hex: drop.accentHex))
+                                .background(store.selectedTheme.accentColor.opacity(0.22), in: Capsule())
+                                .foregroundStyle(store.selectedTheme.accentColor)
 
                             Text(drop.chapterLabel)
                                 .font(.caption.weight(.semibold))
@@ -210,7 +226,7 @@ struct ScheduleView: View {
                                     .font(.system(size: 9, weight: .black))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Color.pink, in: Capsule())
+                                    .background(store.selectedTheme.accentGradient, in: Capsule())
                                     .foregroundStyle(.white)
                             }
                         }
@@ -248,7 +264,12 @@ struct ScheduleView: View {
                     Image(systemName: isBellOn ? "bell.fill" : "bell")
                         .font(.caption.weight(.bold))
                         .frame(width: 32, height: 32)
-                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .background(
+                            isBellOn
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Circle()
+                        )
                         .foregroundStyle(isBellOn ? .white : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -256,6 +277,13 @@ struct ScheduleView: View {
         }
         .padding(10)
         .liquidGlass(cornerRadius: 18)
+        .contextMenu {
+            Button {
+                WatchReadLauncher.openMangaDrop(drop)
+            } label: {
+                Label("Read Chapter", systemImage: "safari")
+            }
+        }
     }
 
     @ViewBuilder
@@ -287,7 +315,7 @@ struct ScheduleView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
-                            .background(Color.pink.gradient, in: Capsule())
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
@@ -340,8 +368,8 @@ struct ScheduleView: View {
                                 .font(.system(size: 9, weight: .heavy))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.pink.opacity(0.22), in: Capsule())
-                                .foregroundStyle(.pink)
+                                .background(store.selectedTheme.accentColor.opacity(0.22), in: Capsule())
+                                .foregroundStyle(store.selectedTheme.accentColor)
                             Text(entry.episodeLabel)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
@@ -371,7 +399,12 @@ struct ScheduleView: View {
                     Image(systemName: isBellOn ? "bell.fill" : "bell")
                         .font(.caption.weight(.bold))
                         .frame(width: 32, height: 32)
-                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .background(
+                            isBellOn
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Circle()
+                        )
                         .foregroundStyle(isBellOn ? .white : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -398,23 +431,28 @@ struct ScheduleView: View {
     }
 }
 
-// MARK: - Unified Search Screen
+// MARK: - Unified Search & Discover Screen
 struct SearchView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
     @State private var query = ""
     @State private var showNotifications = false
+    @State private var showStudio = false
+
+    private var backdropItem: MediaItem? {
+        store.displayedSearchResults.first ?? store.seasonalAnime.first ?? store.trendingManga.first
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 AmbientGlassBackground(
-                    imageURL: store.displayedSearchResults.first?.coverURL,
-                    accentHex: store.displayedSearchResults.first?.accentHex
+                    imageURL: backdropItem?.coverURL,
+                    accentHex: backdropItem?.accentHex
                 )
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 18) {
                         headerView
                         searchBar
 
@@ -429,47 +467,63 @@ struct SearchView: View {
                             ProgressView("Searching trackers...")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
-                        } else if store.displayedSearchResults.isEmpty {
-                            emptyStateView
+                        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            searchResultsContent
                         } else {
-                            LazyVStack(spacing: 12) {
-                                ForEach(store.displayedSearchResults) { item in
-                                    searchResultRow(item)
-                                }
-                            }
-                            .padding(.horizontal, 16)
+                            discoverFeedContent
                         }
                     }
                     .padding(.bottom, 160)
                 }
+                .refreshable {
+                    await Task { @MainActor in
+                        await store.loadDiscoverIfNeeded(force: true)
+                    }.value
+                }
             }
+            .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
+            .task {
+                await store.loadDiscoverIfNeeded()
+            }
             .sheet(isPresented: $showNotifications) {
-                NotificationsCenterSheet()
-                    .environmentObject(store)
+                NotificationsCenterSheet().environmentObject(store)
+            }
+            .sheet(isPresented: $showStudio) {
+                KomaStudioSheet().environmentObject(store)
             }
         }
     }
 
     private var headerView: some View {
-        HStack(spacing: 10) {
-            Text("Search")
+        HStack(spacing: 8) {
+            Text(query.isEmpty ? "Discover" : "Search")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
             Spacer()
-            Button { showNotifications = true } label: {
-                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 38, height: 38)
+            Button { showStudio = true } label: {
+                Image(systemName: "paintpalette.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.notifications.hasAnyAlertActive ? .pink : .primary)
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .buttonStyle(.plain)
+
+            Button { showNotifications = true } label: {
+                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .foregroundStyle(store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary)
             }
             .buttonStyle(.plain)
 
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 38, height: 38)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
             }
@@ -504,24 +558,101 @@ struct SearchView: View {
         .padding(.horizontal, 16)
     }
 
-    private var emptyStateView: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "sparkle.magnifyingglass")
-                .font(.largeTitle)
-                .foregroundStyle(.secondary)
-            Text(query.isEmpty ? "Discover across AniList & TMDB" : "No results found")
-                .font(.headline)
-                .foregroundStyle(.secondary)
-            if store.tmdbApiKey.isEmpty {
-                Text("Tip: Add your free TMDB key in Settings to include TV & Movies in search.")
-                    .font(.caption)
+    @ViewBuilder
+    private var searchResultsContent: some View {
+        if store.displayedSearchResults.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "sparkle.magnifyingglass")
+                    .font(.largeTitle)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 30)
+                Text("No results found")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 50)
+        } else {
+            LazyVStack(spacing: 12) {
+                ForEach(store.displayedSearchResults) { item in
+                    searchResultRow(item)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private var discoverFeedContent: some View {
+        if store.isLoadingDiscover && store.seasonalAnime.isEmpty && store.trendingManga.isEmpty {
+            ProgressView("Loading trending picks...")
+                .frame(maxWidth: .infinity)
+                .padding(.top, 50)
+        } else {
+            if (store.selectedCategory == .all || store.selectedCategory == .anime) && !store.seasonalAnime.isEmpty {
+                discoverCarousel(title: "Airing This Season", items: store.seasonalAnime)
+            }
+
+            if (store.selectedCategory == .all || store.selectedCategory == .manga) && !store.displayedTrendingManga.isEmpty {
+                discoverCarousel(title: "Trending Manga & Manhwa", items: store.displayedTrendingManga)
+            }
+
+            if (store.selectedCategory == .all || store.selectedCategory == .tv || store.selectedCategory == .movie)
+                && !store.displayedTrendingTVMovies.isEmpty {
+                discoverCarousel(title: "Trending TV & Movies", items: store.displayedTrendingTVMovies)
+            }
+
+            if store.tmdbApiKey.isEmpty && (store.selectedCategory == .tv || store.selectedCategory == .movie) {
+                VStack(spacing: 8) {
+                    Image(systemName: "film.stack")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("Add your free TMDB key in Settings to browse trending TV & Movies.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 40)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 50)
+    }
+
+    private func discoverCarousel(title: String, items: [MediaItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.title3.weight(.bold))
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(items) { item in
+                        NavigationLink(destination: MediaDetailView(item: item)) {
+                            DiscoverPosterCard(item: item)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                WatchReadLauncher.open(item)
+                            } label: {
+                                Label(item.category == .manga ? "Read Now" : "Watch Now", systemImage: "safari")
+                            }
+                            if item.category == .anime || item.category == .manga {
+                                Button {
+                                    Task { await store.toggleNotifications(for: item) }
+                                } label: {
+                                    Label(
+                                        store.isNotifying(item) ? "Mute Alerts" : "Notify on New Drops",
+                                        systemImage: store.isNotifying(item) ? "bell.slash" : "bell"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
     }
 
     private func searchResultRow(_ item: MediaItem) -> some View {
@@ -543,8 +674,8 @@ struct SearchView: View {
                                 .font(.system(size: 9, weight: .heavy))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(Color(hex: item.accentHex).opacity(0.25), in: Capsule())
-                                .foregroundStyle(Color(hex: item.accentHex))
+                                .background(store.selectedTheme.accentColor.opacity(0.22), in: Capsule())
+                                .foregroundStyle(store.selectedTheme.accentColor)
 
                             if let year = item.year {
                                 Text(String(year))
@@ -561,7 +692,7 @@ struct SearchView: View {
                         if let status = item.status {
                             Text(status.displayName(for: item.category))
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.pink)
+                                .foregroundStyle(store.selectedTheme.accentColor)
                         }
                     }
                     Spacer(minLength: 4)
@@ -577,7 +708,12 @@ struct SearchView: View {
                     Image(systemName: isBellOn ? "bell.fill" : "bell")
                         .font(.caption.weight(.bold))
                         .frame(width: 34, height: 34)
-                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .background(
+                            isBellOn
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Circle()
+                        )
                         .foregroundStyle(isBellOn ? .white : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -585,5 +721,55 @@ struct SearchView: View {
         }
         .padding(10)
         .liquidGlass(cornerRadius: 18)
+    }
+}
+
+private struct DiscoverPosterCard: View {
+    let item: MediaItem
+    @EnvironmentObject var store: KomaStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topLeading) {
+                PosterImage(urlString: item.coverURL, cornerRadius: 16)
+                    .frame(width: 128, height: 184)
+
+                HStack {
+                    Text(item.badgeText)
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if let avg = item.averageScore, avg > 0 {
+                        Text("\(avg)%")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.6), in: Capsule())
+                            .foregroundStyle(.yellow)
+                    }
+                }
+                .padding(7)
+            }
+            .frame(width: 128, height: 184)
+
+            Text(item.title)
+                .font(.caption.weight(.semibold))
+                .lineLimit(2)
+                .frame(width: 128, alignment: .leading)
+                .foregroundStyle(.primary)
+
+            if let status = item.status {
+                Text(status.displayName(for: item.category))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            } else if let year = item.year {
+                Text(String(year))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
