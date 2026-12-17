@@ -9,6 +9,7 @@ final class KomaStore: ObservableObject {
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
+    private let discoverService = DiscoverService()
     private var cancellables = Set<AnyCancellable>()
 
     // Data
@@ -18,6 +19,12 @@ final class KomaStore: ObservableObject {
     @Published var mangaDrops: [MangaDropItem] = []
     @Published var globalMangaDrops: [MangaDropItem] = []
     @Published var searchResults: [MediaItem] = []
+
+    // Discover Feed
+    @Published var seasonalAnime: [MediaItem] = []
+    @Published var trendingManga: [MediaItem] = []
+    @Published var trendingTVMovies: [MediaItem] = []
+    @Published var isLoadingDiscover = false
 
     // Filters & Sorting
     @Published var selectedCategory: MediaCategory = .all
@@ -31,10 +38,19 @@ final class KomaStore: ObservableObject {
     @Published var isLoadingDrops = false
     @Published var isSearching = false
     @Published var toastMessage: String?
+    @Published var undoSnapshot: UndoSnapshot?
 
     // Theme
     @Published var themeMode: AppThemeMode {
         didSet { UserDefaults.standard.set(themeMode.rawValue, forKey: "koma_theme_mode") }
+    }
+    @Published var selectedTheme: KomaTheme {
+        didSet {
+            UserDefaults.standard.set(selectedTheme.rawValue, forKey: "koma_selected_theme")
+            if themeMode != selectedTheme.preferredMode {
+                themeMode = selectedTheme.preferredMode
+            }
+        }
     }
 
     // API Keys (Editable directly in Settings without rebuilding)
@@ -52,13 +68,20 @@ final class KomaStore: ObservableObject {
     }
 
     init() {
-        let savedTheme = UserDefaults.standard.string(forKey: "koma_theme_mode") ?? AppThemeMode.dark.rawValue
-        self.themeMode = AppThemeMode(rawValue: savedTheme) ?? .dark
+        let savedThemeKey = UserDefaults.standard.string(forKey: "koma_selected_theme") ?? KomaTheme.prismGlass.rawValue
+        let loadedTheme = KomaTheme(rawValue: savedThemeKey) ?? .prismGlass
+        self.selectedTheme = loadedTheme
+
+        let savedMode = UserDefaults.standard.string(forKey: "koma_theme_mode") ?? loadedTheme.preferredMode.rawValue
+        self.themeMode = AppThemeMode(rawValue: savedMode) ?? loadedTheme.preferredMode
 
         self.aniListClientId = KeychainHelper.read(for: "cfg_anilist_client_id") ?? AppConfig.defaultAniListClientId
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
         self.traktClientSecret = KeychainHelper.read(for: "cfg_trakt_client_secret") ?? AppConfig.defaultTraktClientSecret
         self.tmdbApiKey = KeychainHelper.read(for: "cfg_tmdb_api_key") ?? AppConfig.defaultTMDBApiKey
+
+        // Instant Launch: hydrate library from disk cache before network sync completes
+        self.library = OfflineLibraryCache.load()
 
         notifications.objectWillChange
             .sink { [weak self] _ in
@@ -94,6 +117,21 @@ final class KomaStore: ObservableObject {
                 return item.mangaSubType == selectedMangaSubFilter
             }
             return true
+        }
+    }
+
+    var displayedTrendingManga: [MediaItem] {
+        if selectedCategory == .manga && selectedMangaSubFilter != .all {
+            return trendingManga.filter { $0.mangaSubType == selectedMangaSubFilter }
+        }
+        return trendingManga
+    }
+
+    var displayedTrendingTVMovies: [MediaItem] {
+        switch selectedCategory {
+        case .tv: return trendingTVMovies.filter { $0.category == .tv }
+        case .movie: return trendingTVMovies.filter { $0.category == .movie }
+        default: return trendingTVMovies
         }
     }
 
@@ -140,6 +178,17 @@ final class KomaStore: ObservableObject {
         return source.filter { $0.mangaSubType == selectedMangaSubFilter }
     }
 
+    func pickRandomPlanned(excludingId: String?) -> MediaItem? {
+        var pool = filteredItems(status: .planning)
+        if pool.isEmpty {
+            pool = library.filter { $0.status == .planning }
+        }
+        if pool.count > 1, let excludingId {
+            pool.removeAll { $0.id == excludingId }
+        }
+        return pool.randomElement()
+    }
+
     private func sortItems(_ list: [MediaItem]) -> [MediaItem] {
         switch selectedSort {
         case .updated:
@@ -169,6 +218,49 @@ final class KomaStore: ObservableObject {
                 if $0.progress != $1.progress { return $0.progress > $1.progress }
                 return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
             }
+        }
+    }
+
+    // MARK: - Discover Feed Loader
+    func loadDiscoverIfNeeded(force: Bool = false) async {
+        if !force && !seasonalAnime.isEmpty && !trendingManga.isEmpty {
+            return
+        }
+        isLoadingDiscover = true
+        defer { isLoadingDiscover = false }
+
+        async let fetchedSeasonal = try? aniList.fetchSeasonalAnime()
+        async let fetchedManga = try? aniList.fetchTrendingManga()
+        async let fetchedTMDB = discoverService.fetchTrendingTMDB(tmdbKey: tmdbApiKey)
+
+        let (seasonal, manga, tmdb) = await (fetchedSeasonal, fetchedManga, fetchedTMDB)
+
+        if let seasonal, !seasonal.isEmpty {
+            seasonalAnime = mergeWithLibrary(seasonal)
+        }
+        if let manga, !manga.isEmpty {
+            trendingManga = mergeWithLibrary(manga)
+        }
+        if !tmdb.isEmpty {
+            trendingTVMovies = mergeWithLibrary(tmdb)
+        }
+    }
+
+    private func mergeWithLibrary(_ items: [MediaItem]) -> [MediaItem] {
+        let byId = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0) })
+        let byTmdb = Dictionary(
+            library.compactMap { item -> (String, MediaItem)? in
+                guard let tmdbId = item.tmdbId else { return nil }
+                return ("\(item.category.rawValue)-\(tmdbId)", item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return items.map { item in
+            if let direct = byId[item.id] { return direct }
+            if let tmdbId = item.tmdbId, let matched = byTmdb["\(item.category.rawValue)-\(tmdbId)"] {
+                return matched
+            }
+            return item
         }
     }
 
@@ -245,7 +337,6 @@ final class KomaStore: ObservableObject {
         var newLibraryAnimeSchedule: [ScheduleItem]?
         var newTraktSchedule: [ScheduleItem]?
 
-        // 1. AniList Library (Anime + Manga + Manhwa + Novels)
         if let token = auth.aniListToken {
             do {
                 let userId: Int
@@ -259,7 +350,6 @@ final class KomaStore: ObservableObject {
                 let alItems = try await aniList.fetchLibrary(userId: userId, token: token)
                 newAniListItems = alItems
 
-                // Build My Library + Subscribed Anime Schedule
                 let trackedAnime = alItems.filter { item in
                     item.category == .anime && (item.status == .current || item.status == .planning || item.status == .paused)
                 }
@@ -317,7 +407,6 @@ final class KomaStore: ObservableObject {
             }
         }
 
-        // 2. Trakt + TMDB Library (TV + Movies, Zero Anime)
         if let traktToken = auth.traktToken, !traktClientId.isEmpty {
             do {
                 if auth.traktUsername == nil {
@@ -348,24 +437,20 @@ final class KomaStore: ObservableObject {
             newTraktSchedule = []
         }
 
-        // 3. Global Airing Schedule
         if let globalSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7, mediaIds: nil) {
             globalAnimeSchedule = globalSchedule.sorted { $0.airingAt < $1.airingAt }
         }
 
-        // Preserve previously loaded items for any provider that failed or was cancelled
         let finalAniList = newAniListItems ?? library.filter { $0.source == .anilist }
         let finalTrakt = newTraktItems ?? library.filter { $0.source == .trakt }
         library = finalAniList + finalTrakt
+        OfflineLibraryCache.save(library)
 
         let finalAnimeSched = newLibraryAnimeSchedule ?? schedule.filter { $0.category == .anime }
         let finalTVSched = newTraktSchedule ?? schedule.filter { $0.category == .tv }
         schedule = (finalAnimeSched + finalTVSched).sorted { $0.airingAt < $1.airingAt }
 
-        // 4. Manga Latest Drops (Library + Global)
         await refreshMangaDrops()
-
-        // 5. Sync iOS Local Notifications
         syncNotifications()
     }
 
@@ -402,9 +487,10 @@ final class KomaStore: ObservableObject {
         return (error as NSError).code == NSURLErrorCancelled
     }
 
-    // MARK: - Quick +1 Action
+    // MARK: - Quick +1 Action with Undo & Streak
     func quickIncrement(_ item: MediaItem) async {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        StreakManager.shared.recordActivity()
 
         switch item.source {
         case .anilist:
@@ -415,6 +501,20 @@ final class KomaStore: ObservableObject {
             let nextProgress = item.progress + 1
             let isDone = item.totalCount != nil && nextProgress >= item.totalCount!
             let nextStatus: TrackStatus = isDone ? .completed : (item.status ?? .current)
+
+            let snapshot = UndoSnapshot(
+                itemId: item.id,
+                source: .anilist,
+                anilistId: mediaId,
+                title: item.title,
+                previousStatus: item.status,
+                previousProgress: item.progress,
+                previousScore: item.score,
+                previousSeason: nil,
+                previousEpisodeInSeason: nil,
+                summaryText: "\(item.title) → \(item.unitLabel) \(nextProgress)"
+            )
+
             applyLocalUpdate(id: item.id, status: nextStatus, progress: nextProgress, score: item.score)
 
             do {
@@ -425,7 +525,7 @@ final class KomaStore: ObservableObject {
                     progress: nextProgress,
                     score: item.score
                 )
-                showToast("\(item.title) → \(item.unitLabel) \(nextProgress)")
+                presentUndoBanner(snapshot)
             } catch {
                 showToast("Failed to update AniList")
             }
@@ -443,6 +543,18 @@ final class KomaStore: ObservableObject {
                 } else {
                     let result = try await traktTMDB.incrementTVEpisode(traktClientId: traktClientId, traktToken: token, item: item)
                     let nextTotal = item.progress + 1
+                    let snapshot = UndoSnapshot(
+                        itemId: item.id,
+                        source: .trakt,
+                        anilistId: nil,
+                        title: item.title,
+                        previousStatus: item.status,
+                        previousProgress: item.progress,
+                        previousScore: item.score,
+                        previousSeason: item.currentSeason,
+                        previousEpisodeInSeason: item.currentEpisodeInSeason,
+                        summaryText: "\(item.title) → S\(result.season) · E\(result.episode)"
+                    )
                     applyLocalUpdate(
                         id: item.id,
                         status: .current,
@@ -451,7 +563,7 @@ final class KomaStore: ObservableObject {
                         season: result.season,
                         epInSeason: result.episode
                     )
-                    showToast("\(item.title) → S\(result.season) · E\(result.episode)")
+                    presentUndoBanner(snapshot)
                 }
             } catch {
                 showToast("Failed to update Trakt")
@@ -459,9 +571,58 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    func undoLastIncrement() async {
+        guard let snapshot = undoSnapshot else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        undoSnapshot = nil
+
+        let restoredStatus = snapshot.previousStatus ?? .current
+        applyLocalUpdate(
+            id: snapshot.itemId,
+            status: restoredStatus,
+            progress: snapshot.previousProgress,
+            score: snapshot.previousScore,
+            season: snapshot.previousSeason,
+            epInSeason: snapshot.previousEpisodeInSeason
+        )
+
+        if snapshot.source == .anilist, let token = auth.aniListToken, let mediaId = snapshot.anilistId {
+            do {
+                try await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: restoredStatus,
+                    progress: snapshot.previousProgress,
+                    score: snapshot.previousScore
+                )
+                showToast("Undid update for \(snapshot.title)")
+            } catch {
+                showToast("Couldn't sync undo to AniList")
+            }
+        } else {
+            showToast("Reverted locally (adjust Trakt history if needed)")
+        }
+    }
+
+    private func presentUndoBanner(_ snapshot: UndoSnapshot) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+            undoSnapshot = snapshot
+        }
+        let targetId = snapshot.id
+        Task {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            if undoSnapshot?.id == targetId {
+                withAnimation(.easeOut) {
+                    undoSnapshot = nil
+                }
+            }
+        }
+    }
+
     // MARK: - Full Detail Update
     func saveItemUpdate(_ item: MediaItem, status: TrackStatus, progress: Int, score: Int) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        StreakManager.shared.recordActivity()
 
         switch item.source {
         case .anilist:
@@ -525,8 +686,7 @@ final class KomaStore: ObservableObject {
             }
         }
 
-        let libraryMap = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0) })
-        searchResults = combined.map { libraryMap[$0.id] ?? $0 }
+        searchResults = mergeWithLibrary(combined)
     }
 
     func fetchAniListItem(id: Int) async -> MediaItem? {
@@ -567,6 +727,7 @@ final class KomaStore: ObservableObject {
             library[idx].updatedAt = Date()
             if let s = season { library[idx].currentSeason = s }
             if let e = epInSeason { library[idx].currentEpisodeInSeason = e }
+            OfflineLibraryCache.save(library)
         }
     }
 
@@ -584,6 +745,7 @@ final class KomaStore: ObservableObject {
             copy.updatedAt = Date()
             library.insert(copy, at: 0)
         }
+        OfflineLibraryCache.save(library)
     }
 
     func showToast(_ message: String) {
