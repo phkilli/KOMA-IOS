@@ -39,16 +39,60 @@ struct ScheduleView: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
 
+                        if store.auth.aniListToken != nil || store.auth.traktToken != nil {
+                            Picker("Schedule Scope", selection: $store.scheduleOnlyMyLibrary) {
+                                Text("My Library").tag(true)
+                                Text("All Airing").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 16)
+                        }
+
                         CategoryAndSortBar(showSort: false)
 
                         if groupedDays.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "calendar.badge.clock")
+                            VStack(spacing: 12) {
+                                Image(systemName: store.selectedCategory == .manga ? "book.closed" : "calendar.badge.clock")
                                     .font(.largeTitle)
                                     .foregroundStyle(.secondary)
-                                Text("No upcoming releases found")
-                                    .font(.headline)
-                                    .foregroundStyle(.secondary)
+
+                                if store.selectedCategory == .manga {
+                                    Text("No chapter schedule available")
+                                        .font(.headline)
+                                        .foregroundStyle(.secondary)
+                                    Text("AniList only provides airing times for Anime, not Manga or Manhwa chapters.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 32)
+                                } else if store.selectedCategory == .movie {
+                                    Text("Schedule tracks episodes only")
+                                        .font(.headline)
+                                        .foregroundStyle(.secondary)
+                                    Text("Switch to All, Anime, or TV to see upcoming episode airings.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 32)
+                                } else {
+                                    Text(store.scheduleOnlyMyLibrary ? "No upcoming episodes in your library" : "No upcoming releases found")
+                                        .font(.headline)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    if store.scheduleOnlyMyLibrary {
+                                        Button {
+                                            withAnimation { store.scheduleOnlyMyLibrary = false }
+                                        } label: {
+                                            Text("Browse All Airing Anime")
+                                                .font(.caption.weight(.bold))
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 9)
+                                                .background(Color.pink.gradient, in: Capsule())
+                                                .foregroundStyle(.white)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.top, 60)
@@ -112,7 +156,9 @@ struct ScheduleView: View {
                     .padding(.bottom, 160)
                 }
                 .refreshable {
-                    await store.refreshAll()
+                    await Task { @MainActor in
+                        await store.refreshAll()
+                    }.value
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -141,8 +187,8 @@ struct SearchView: View {
         NavigationStack {
             ZStack {
                 AmbientGlassBackground(
-                    imageURL: store.searchResults.first?.coverURL,
-                    accentHex: store.searchResults.first?.accentHex
+                    imageURL: store.displayedSearchResults.first?.coverURL,
+                    accentHex: store.displayedSearchResults.first?.accentHex
                 )
 
                 ScrollView(showsIndicators: false) {
@@ -197,7 +243,7 @@ struct SearchView: View {
                             ProgressView("Searching trackers...")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
-                        } else if store.searchResults.isEmpty {
+                        } else if store.displayedSearchResults.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "sparkle.magnifyingglass")
                                     .font(.largeTitle)
@@ -217,7 +263,7 @@ struct SearchView: View {
                             .padding(.top, 50)
                         } else {
                             LazyVStack(spacing: 12) {
-                                ForEach(store.searchResults) { item in
+                                ForEach(store.displayedSearchResults) { item in
                                     NavigationLink(destination: MediaDetailView(item: item)) {
                                         HStack(spacing: 12) {
                                             PosterImage(urlString: item.coverURL, cornerRadius: 12)
