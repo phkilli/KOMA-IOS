@@ -24,20 +24,7 @@ struct ScheduleView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack {
-                            Text("Schedule")
-                                .font(.system(size: 34, weight: .bold, design: .rounded))
-                            Spacer()
-                            Button { showSettings = true } label: {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.body.weight(.semibold))
-                                    .frame(width: 38, height: 38)
-                                    .background(.ultraThinMaterial, in: Circle())
-                            }
-                            .foregroundStyle(.primary)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
+                        headerView
 
                         if store.auth.aniListToken != nil || store.auth.traktToken != nil {
                             Picker("Schedule Scope", selection: $store.scheduleOnlyMyLibrary) {
@@ -51,105 +38,10 @@ struct ScheduleView: View {
                         CategoryAndSortBar(showSort: false)
 
                         if groupedDays.isEmpty {
-                            VStack(spacing: 12) {
-                                Image(systemName: store.selectedCategory == .manga ? "book.closed" : "calendar.badge.clock")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(.secondary)
-
-                                if store.selectedCategory == .manga {
-                                    Text("No chapter schedule available")
-                                        .font(.headline)
-                                        .foregroundStyle(.secondary)
-                                    Text("AniList only provides airing times for Anime, not Manga or Manhwa chapters.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                        .padding(.horizontal, 32)
-                                } else if store.selectedCategory == .movie {
-                                    Text("Schedule tracks episodes only")
-                                        .font(.headline)
-                                        .foregroundStyle(.secondary)
-                                    Text("Switch to All, Anime, or TV to see upcoming episode airings.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                        .padding(.horizontal, 32)
-                                } else {
-                                    Text(store.scheduleOnlyMyLibrary ? "No upcoming episodes in your library" : "No upcoming releases found")
-                                        .font(.headline)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                    if store.scheduleOnlyMyLibrary {
-                                        Button {
-                                            withAnimation { store.scheduleOnlyMyLibrary = false }
-                                        } label: {
-                                            Text("Browse All Airing Anime")
-                                                .font(.caption.weight(.bold))
-                                                .padding(.horizontal, 16)
-                                                .padding(.vertical, 9)
-                                                .background(Color.pink.gradient, in: Capsule())
-                                                .foregroundStyle(.white)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 60)
+                            emptyStateView
                         } else {
                             ForEach(groupedDays, id: \.0) { day, entries in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text(dayHeader(day))
-                                        .font(.headline.weight(.bold))
-                                        .padding(.horizontal, 16)
-
-                                    VStack(spacing: 10) {
-                                        ForEach(entries) { entry in
-                                            Button {
-                                                Task {
-                                                    if let alId = entry.anilistId,
-                                                       let fetched = await store.fetchAniListItem(id: alId) {
-                                                        selectedItemToOpen = fetched
-                                                    } else if let existing = store.library.first(where: { $0.traktId == entry.traktId && entry.traktId != nil }) {
-                                                        selectedItemToOpen = existing
-                                                    }
-                                                }
-                                            } label: {
-                                                HStack(spacing: 12) {
-                                                    PosterImage(urlString: entry.coverURL, cornerRadius: 12)
-                                                        .frame(width: 52, height: 72)
-
-                                                    VStack(alignment: .leading, spacing: 4) {
-                                                        Text(entry.title)
-                                                            .font(.subheadline.weight(.semibold))
-                                                            .lineLimit(2)
-                                                            .multilineTextAlignment(.leading)
-                                                            .foregroundStyle(.primary)
-                                                        HStack(spacing: 6) {
-                                                            Text(entry.category.rawValue.uppercased())
-                                                                .font(.system(size: 9, weight: .heavy))
-                                                                .padding(.horizontal, 6)
-                                                                .padding(.vertical, 2)
-                                                                .background(Color.pink.opacity(0.22), in: Capsule())
-                                                                .foregroundStyle(.pink)
-                                                            Text(entry.episodeLabel)
-                                                                .font(.caption.weight(.medium))
-                                                                .foregroundStyle(.secondary)
-                                                        }
-                                                    }
-                                                    Spacer()
-                                                    Text(entry.airingAt, style: .time)
-                                                        .font(.caption.weight(.bold))
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                                .padding(10)
-                                                .liquidGlass(cornerRadius: 18)
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                    .padding(.horizontal, 16)
-                                }
+                                daySection(day: day, entries: entries)
                             }
                         }
                     }
@@ -166,6 +58,131 @@ struct ScheduleView: View {
                 MediaDetailView(item: item)
             }
         }
+    }
+
+    private var headerView: some View {
+        HStack {
+            Text("Schedule")
+                .font(.system(size: 34, weight: .bold, design: .rounded))
+            Spacer()
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    @ViewBuilder
+    private var emptyStateView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: store.selectedCategory == .manga ? "book.closed" : "calendar.badge.clock")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+
+            if store.selectedCategory == .manga {
+                Text("No chapter schedule available")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("AniList only provides airing times for Anime, not Manga or Manhwa chapters.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            } else if store.selectedCategory == .movie {
+                Text("Schedule tracks episodes only")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("Switch to All, Anime, or TV to see upcoming episode airings.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            } else {
+                Text(store.scheduleOnlyMyLibrary ? "No upcoming episodes in your library" : "No upcoming releases found")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                if store.scheduleOnlyMyLibrary {
+                    Button {
+                        withAnimation { store.scheduleOnlyMyLibrary = false }
+                    } label: {
+                        Text("Browse All Airing Anime")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.pink.gradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 60)
+    }
+
+    private func daySection(day: Date, entries: [ScheduleItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(dayHeader(day))
+                .font(.headline.weight(.bold))
+                .padding(.horizontal, 16)
+
+            VStack(spacing: 10) {
+                ForEach(entries) { entry in
+                    scheduleRow(entry)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private func scheduleRow(_ entry: ScheduleItem) -> some View {
+        Button {
+            Task {
+                if let alId = entry.anilistId,
+                   let fetched = await store.fetchAniListItem(id: alId) {
+                    selectedItemToOpen = fetched
+                } else if let existing = store.library.first(where: { $0.traktId == entry.traktId && entry.traktId != nil }) {
+                    selectedItemToOpen = existing
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                PosterImage(urlString: entry.coverURL, cornerRadius: 12)
+                    .frame(width: 52, height: 72)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        Text(entry.category.rawValue.uppercased())
+                            .font(.system(size: 9, weight: .heavy))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.pink.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.pink)
+                        Text(entry.episodeLabel)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text(entry.airingAt, style: .time)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .liquidGlass(cornerRadius: 18)
+        }
+        .buttonStyle(.plain)
     }
 
     private func dayHeader(_ date: Date) -> String {
@@ -193,44 +210,8 @@ struct SearchView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            Text("Search")
-                                .font(.system(size: 34, weight: .bold, design: .rounded))
-                            Spacer()
-                            Button { showSettings = true } label: {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.body.weight(.semibold))
-                                    .frame(width: 38, height: 38)
-                                    .background(.ultraThinMaterial, in: Circle())
-                            }
-                            .foregroundStyle(.primary)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
-
-                        // Liquid Glass Search Bar
-                        HStack(spacing: 10) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(.secondary)
-                            TextField("Anime, Manga, Manhwa, TV, Movies...", text: $query)
-                                .textFieldStyle(.plain)
-                                .submitLabel(.search)
-                                .onSubmit {
-                                    Task { await store.search(query: query) }
-                                }
-                            if !query.isEmpty {
-                                Button {
-                                    query = ""
-                                    store.searchResults = []
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .liquidGlass(cornerRadius: 18)
-                        .padding(.horizontal, 16)
+                        headerView
+                        searchBar
 
                         CategoryAndSortBar(showSort: false)
                             .onChange(of: store.selectedCategory) { _, _ in
@@ -244,71 +225,12 @@ struct SearchView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
                         } else if store.displayedSearchResults.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "sparkle.magnifyingglass")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(.secondary)
-                                Text(query.isEmpty ? "Discover across AniList & TMDB" : "No results found")
-                                    .font(.headline)
-                                    .foregroundStyle(.secondary)
-                                if store.tmdbApiKey.isEmpty {
-                                    Text("Tip: Add your free TMDB key in Settings to include TV & Movies in search.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                        .padding(.horizontal, 30)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 50)
+                            emptyStateView
                         } else {
                             LazyVStack(spacing: 12) {
                                 ForEach(store.displayedSearchResults) { item in
                                     NavigationLink(destination: MediaDetailView(item: item)) {
-                                        HStack(spacing: 12) {
-                                            PosterImage(urlString: item.coverURL, cornerRadius: 12)
-                                                .frame(width: 60, height: 86)
-
-                                            VStack(alignment: .leading, spacing: 5) {
-                                                Text(item.title)
-                                                    .font(.subheadline.weight(.bold))
-                                                    .lineLimit(2)
-                                                    .multilineTextAlignment(.leading)
-                                                    .foregroundStyle(.primary)
-
-                                                HStack(spacing: 6) {
-                                                    Text(item.badgeText)
-                                                        .font(.system(size: 9, weight: .heavy))
-                                                        .padding(.horizontal, 7)
-                                                        .padding(.vertical, 3)
-                                                        .background(Color(hex: item.accentHex).opacity(0.25), in: Capsule())
-                                                        .foregroundStyle(Color(hex: item.accentHex))
-
-                                                    if let year = item.year {
-                                                        Text(String(year))
-                                                            .font(.caption)
-                                                            .foregroundStyle(.secondary)
-                                                    }
-                                                    if let avg = item.averageScore, avg > 0 {
-                                                        Label("\(avg)%", systemImage: "star.fill")
-                                                            .font(.caption)
-                                                            .foregroundStyle(.yellow)
-                                                    }
-                                                }
-
-                                                if let status = item.status {
-                                                    Text(status.displayName(for: item.category))
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(.pink)
-                                                }
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .padding(10)
-                                        .liquidGlass(cornerRadius: 18)
+                                        searchResultRow(item)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -321,5 +243,114 @@ struct SearchView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+
+    private var headerView: some View {
+        HStack {
+            Text("Search")
+                .font(.system(size: 34, weight: .bold, design: .rounded))
+            Spacer()
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Anime, Manga, Manhwa, TV, Movies...", text: $query)
+                .textFieldStyle(.plain)
+                .submitLabel(.search)
+                .onSubmit {
+                    Task { await store.search(query: query) }
+                }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    store.searchResults = []
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .liquidGlass(cornerRadius: 18)
+        .padding(.horizontal, 16)
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "sparkle.magnifyingglass")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+            Text(query.isEmpty ? "Discover across AniList & TMDB" : "No results found")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            if store.tmdbApiKey.isEmpty {
+                Text("Tip: Add your free TMDB key in Settings to include TV & Movies in search.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 30)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 50)
+    }
+
+    private func searchResultRow(_ item: MediaItem) -> some View {
+        HStack(spacing: 12) {
+            PosterImage(urlString: item.coverURL, cornerRadius: 12)
+                .frame(width: 60, height: 86)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.title)
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(.primary)
+
+                HStack(spacing: 6) {
+                    Text(item.badgeText)
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color(hex: item.accentHex).opacity(0.25), in: Capsule())
+                        .foregroundStyle(Color(hex: item.accentHex))
+
+                    if let year = item.year {
+                        Text(String(year))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let avg = item.averageScore, avg > 0 {
+                        Label("\(avg)%", systemImage: "star.fill")
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                    }
+                }
+
+                if let status = item.status {
+                    Text(status.displayName(for: item.category))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.pink)
+                }
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .liquidGlass(cornerRadius: 18)
     }
 }
