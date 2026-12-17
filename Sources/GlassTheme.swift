@@ -50,14 +50,12 @@ final class ImageCacheManager: @unchecked Sendable {
 
         let fileURL = diskURL(for: urlString)
         return await deduplicator.load(urlString: urlString) { [weak self] in
-            // 1. Load from local disk cache if previously saved
             if let data = try? Data(contentsOf: fileURL),
                let diskImage = UIImage(data: data) {
                 self?.storeInMemory(diskImage, for: urlString)
                 return diskImage
             }
 
-            // 2. Download once and save to disk + memory
             guard let url = URL(string: urlString) else { return nil }
             var request = URLRequest(url: url)
             request.cachePolicy = .returnCacheDataElseLoad
@@ -74,6 +72,29 @@ final class ImageCacheManager: @unchecked Sendable {
                 return image
             } catch {
                 return nil
+            }
+        }
+    }
+
+    func formattedCacheSize() -> String {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return "0 MB"
+        }
+        let bytes = urls.reduce(Int64(0)) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + Int64(size)
+        }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB", mb)
+    }
+
+    func clearCache() {
+        memoryCache.removeAllObjects()
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: nil) {
+            for url in urls {
+                try? fm.removeItem(at: url)
             }
         }
     }
@@ -175,59 +196,98 @@ extension Color {
     }
 }
 
-// MARK: - Apple Music Dynamic Ambient Backdrop
+// MARK: - Theme-Aware Dynamic Ambient Backdrop
 struct AmbientGlassBackground: View {
     let imageURL: String?
     let accentHex: String?
+    @EnvironmentObject var store: KomaStore
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        (scheme == .dark ? Color(red: 0.05, green: 0.05, blue: 0.07) : Color(red: 0.94, green: 0.95, blue: 0.98))
+        let theme = store.selectedTheme
+
+        theme.baseColor(for: scheme)
             .overlay {
-                CachedAsyncImage(urlString: imageURL, resetOnChange: false) { image in
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .blur(radius: 75)
-                        .saturation(1.6)
-                        .opacity(scheme == .dark ? 0.38 : 0.25)
-                } placeholder: {
-                    Color.clear
+                if theme.usesDynamicArtwork {
+                    CachedAsyncImage(urlString: imageURL, resetOnChange: false) { image in
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 78)
+                            .saturation(1.5)
+                            .opacity(theme == .prismGlass ? 0.22 : (scheme == .dark ? 0.36 : 0.24))
+                    } placeholder: {
+                        Color.clear
+                    }
                 }
             }
             .overlay {
-                RadialGradient(
-                    colors: [
-                        Color(hex: accentHex).opacity(scheme == .dark ? 0.32 : 0.20),
-                        .clear
-                    ],
-                    center: .topTrailing,
-                    startRadius: 20,
-                    endRadius: 420
-                )
+                if theme.isIconMatch {
+                    // Architectural silver glass bevel sheen matching the Koma glass icon
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(theme == .prismFrost ? 0.55 : 0.08),
+                            .clear,
+                            theme.tertiaryColor.opacity(theme == .prismFrost ? 0.16 : 0.08)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
             }
             .overlay {
-                RadialGradient(
-                    colors: [
-                        Color.indigo.opacity(scheme == .dark ? 0.22 : 0.12),
-                        .clear
-                    ],
-                    center: .bottomLeading,
-                    startRadius: 30,
-                    endRadius: 380
-                )
+                if theme != .oledNoir {
+                    RadialGradient(
+                        colors: [
+                            (theme == .midnight ? Color(hex: accentHex) : theme.accentColor)
+                                .opacity(theme == .prismFrost ? 0.36 : 0.34),
+                            .clear
+                        ],
+                        center: theme.isIconMatch ? .topLeading : .topTrailing,
+                        startRadius: 20,
+                        endRadius: 420
+                    )
+                }
+            }
+            .overlay {
+                if theme != .oledNoir {
+                    RadialGradient(
+                        colors: [
+                            theme.secondaryColor.opacity(theme == .prismFrost ? 0.30 : 0.26),
+                            .clear
+                        ],
+                        center: theme.isIconMatch ? .center : .bottomLeading,
+                        startRadius: 25,
+                        endRadius: 380
+                    )
+                }
+            }
+            .overlay {
+                if theme.isIconMatch || theme == .neonTokyo {
+                    RadialGradient(
+                        colors: [
+                            theme.tertiaryColor.opacity(theme == .prismFrost ? 0.34 : 0.26),
+                            .clear
+                        ],
+                        center: .bottomTrailing,
+                        startRadius: 20,
+                        endRadius: 380
+                    )
+                }
             }
             .clipped()
             .ignoresSafeArea()
     }
 }
 
-// MARK: - Liquid Glass Surface Modifier
+// MARK: - Theme-Aware Liquid Glass Surface Modifier
 struct LiquidGlassCard: ViewModifier {
     var cornerRadius: CGFloat = 22
+    @EnvironmentObject var store: KomaStore
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
+        let theme = store.selectedTheme
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -236,10 +296,7 @@ struct LiquidGlassCard: ViewModifier {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(scheme == .dark ? 0.14 : 0.55),
-                                        Color.white.opacity(scheme == .dark ? 0.02 : 0.15)
-                                    ],
+                                    colors: theme.cardFillColors(for: scheme),
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
@@ -249,18 +306,20 @@ struct LiquidGlassCard: ViewModifier {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(scheme == .dark ? 0.32 : 0.85),
-                                        Color.white.opacity(scheme == .dark ? 0.06 : 0.25)
-                                    ],
+                                    colors: theme.cardBorderColors(for: scheme),
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 0.9
+                                lineWidth: theme.isIconMatch ? 1.15 : 0.9
                             )
                     )
             )
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 16, x: 0, y: 8)
+            .shadow(
+                color: Color.black.opacity(scheme == .dark ? (theme == .oledNoir ? 0.55 : 0.35) : 0.10),
+                radius: 16,
+                x: 0,
+                y: 8
+            )
     }
 }
 
@@ -304,7 +363,14 @@ struct CategoryAndSortBar: View {
                                 .foregroundStyle(selected ? (scheme == .dark ? Color.black : Color.white) : Color.primary)
                                 .overlay(
                                     Capsule()
-                                        .strokeBorder(Color.white.opacity(scheme == .dark ? 0.18 : 0.6), lineWidth: 0.8)
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                colors: store.selectedTheme.cardBorderColors(for: scheme),
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            ),
+                                            lineWidth: 0.8
+                                        )
                                 )
                             }
                             .buttonStyle(.plain)
@@ -338,7 +404,6 @@ struct CategoryAndSortBar: View {
                 }
             }
 
-            // Manga / Manhwa / Manhua / Light Novel sub-chips
             if store.selectedCategory == .manga {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -355,7 +420,7 @@ struct CategoryAndSortBar: View {
                                     .padding(.vertical, 6)
                                     .background(
                                         Capsule()
-                                            .fill(isSub ? Color.pink.opacity(0.85) : Color.primary.opacity(0.08))
+                                            .fill(isSub ? store.selectedTheme.accentColor.opacity(0.9) : Color.primary.opacity(0.08))
                                     )
                                     .foregroundStyle(isSub ? .white : .secondary)
                             }
@@ -407,6 +472,7 @@ struct QuickTrackPill: View {
     let onTapCard: () -> Void
     let onIncrement: () -> Void
 
+    @EnvironmentObject var store: KomaStore
     @AppStorage("koma_quick_track_hidden") private var isHidden = false
     @State private var dragOffset: CGFloat = 0
 
@@ -471,7 +537,7 @@ struct QuickTrackPill: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(Color(hex: item.accentHex).gradient, in: Capsule())
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
@@ -482,6 +548,18 @@ struct QuickTrackPill: View {
             .padding(.bottom, 8)
             .liquidGlass(cornerRadius: 24)
             .padding(.horizontal, 16)
+            .contextMenu {
+                Button {
+                    WatchReadLauncher.open(item)
+                } label: {
+                    Label(item.category == .manga ? "Read Now" : "Watch Now", systemImage: "safari")
+                }
+                Button {
+                    withAnimation { isHidden = true }
+                } label: {
+                    Label("Hide Quick Bar", systemImage: "chevron.down.circle")
+                }
+            }
             .offset(y: dragOffset)
             .opacity(max(0.15, 1.0 - Double(dragOffset) / 110.0))
             .simultaneousGesture(
