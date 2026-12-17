@@ -252,3 +252,24 @@ struct ScheduleItem: Identifiable, Hashable {
     let coverURL: String?
     let accentHex: String?
 }
+
+struct MangaDropItem: Identifiable, Hashable {
+    let id: String
+    let anilistId: Int?
+    let mangaDexId: String
+    let title: String
+    let chapterNumber: Double?
+    let chapterLabel: String
+    let chapterTitle: String?
+    let publishedAt: Date
+    let coverURL: String?
+    let accentHex: String?
+    let mangaSubType: MangaSubFilter
+    let badgeText: String
+    let userProgress: Int?
+
+    var isNewForUser: Bool {
+        guard let ch = chapterNumber, let prog = userProgress else { return false }
+        return ch > Double(prog)
+    }
+}
