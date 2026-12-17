@@ -59,7 +59,9 @@ struct HomeView: View {
                     .padding(.bottom, 160)
                 }
                 .refreshable {
-                    await store.refreshAll()
+                    await Task { @MainActor in
+                        await store.refreshAll()
+                    }.value
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -249,7 +251,9 @@ struct LibraryView: View {
                     .padding(.bottom, 160)
                 }
                 .refreshable {
-                    await store.refreshAll()
+                    await Task { @MainActor in
+                        await store.refreshAll()
+                    }.value
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
