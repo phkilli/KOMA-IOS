@@ -49,8 +49,8 @@ final class AniListService {
 
     private func fetchListCollection(userId: Int, type: String, token: String) async throws -> [MediaItem] {
         let query = """
-        query ($userId: Int, $type: MediaType) {
-          MediaListCollection(userId: $userId, type: $type) {
+        query ($userId: Int,$type: MediaType) {
+          MediaListCollection(userId: $userId, type:$type) {
             lists {
               entries {
                 status
@@ -71,6 +71,7 @@ final class AniListService {
             token: token
         )
         let decoded = try JSONDecoder().decode(ALCollectionResponse.self, from: data)
+        let fallbackCategory: MediaCategory = type == "MANGA" ? .manga : .anime
         var seenIds = Set<Int>()
         var results: [MediaItem] = []
 
@@ -78,7 +79,7 @@ final class AniListService {
             for entry in list.entries {
                 guard !seenIds.contains(entry.media.id) else { continue }
                 seenIds.insert(entry.media.id)
-                results.append(mapMedia(entry.media, entry: entry.summary))
+                results.append(mapMedia(entry.media, entry: entry.summary, fallbackCategory: fallbackCategory))
             }
         }
         return results
@@ -92,8 +93,8 @@ final class AniListService {
         score: Int
     ) async throws {
         let mutation = """
-        mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $scoreRaw: Int) {
-          SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, scoreRaw: $scoreRaw) {
+        mutation ($mediaId: Int,$status: MediaListStatus, $progress: Int,$scoreRaw: Int) {
+          SaveMediaListEntry(mediaId: $mediaId, status:$status, progress: $progress, scoreRaw:$scoreRaw) {
             id
             status
             progress
@@ -141,7 +142,7 @@ final class AniListService {
 
         let query = """
         query ($search: String) {
-          Page(page: 1, perPage: 20) {
+          Page(page: 1, perPage: 30) {
             media(search: $search\(typeClause), sort: POPULARITY_DESC) {
               \(mediaFields)
             }
@@ -150,35 +151,65 @@ final class AniListService {
         """
         let data = try await execute(query: query, variables: variables, token: nil)
         let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
-        return decoded.data.Page.media.map { mapMedia($0, entry: nil) }
+        let fallback: MediaCategory = category == .manga ? .manga : .anime
+        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: fallback) }
     }
 
-    func fetchAiringSchedule(daysAhead: Int = 7) async throws -> [ScheduleItem] {
+    func fetchAiringSchedule(daysAhead: Int = 7, mediaIds: [Int]? = nil) async throws -> [ScheduleItem] {
+        if let mediaIds = mediaIds, mediaIds.isEmpty {
+            return []
+        }
+
         let now = Int(Date().timeIntervalSince1970)
         let end = now + (daysAhead * 86_400)
 
-        let query = """
-        query ($start: Int, $end: Int) {
-          Page(page: 1, perPage: 50) {
-            airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
-              id
-              airingAt
-              episode
-              media {
-                id
-                title { romaji english }
-                coverImage { large color }
-                isAdult
+        var variables: [String: Any] = ["start": now, "end": end]
+        let query: String
+
+        if let mediaIds = mediaIds {
+            variables["mediaIds"] = mediaIds
+            query = """
+            query ($start: Int, $end: Int,$mediaIds: [Int]) {
+              Page(page: 1, perPage: 50) {
+                airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, mediaId_in:$mediaIds, sort: TIME) {
+                  id
+                  airingAt
+                  episode
+                  media {
+                    id
+                    title { romaji english }
+                    coverImage { large color }
+                    isAdult
+                  }
+                }
               }
             }
-          }
+            """
+        } else {
+            query = """
+            query ($start: Int,$end: Int) {
+              Page(page: 1, perPage: 50) {
+                airingSchedules(airingAt_greater: $start, airingAt_lesser:$end, sort: TIME) {
+                  id
+                  airingAt
+                  episode
+                  media {
+                    id
+                    title { romaji english }
+                    coverImage { large color }
+                    isAdult
+                  }
+                }
+              }
+            }
+            """
         }
-        """
-        let data = try await execute(query: query, variables: ["start": now, "end": end], token: nil)
+
+        let data = try await execute(query: query, variables: variables, token: nil)
         let decoded = try JSONDecoder().decode(ALAiringResponse.self, from: data)
 
         return decoded.data.Page.airingSchedules.compactMap { item in
-            if item.media.isAdult == true { return nil }
+            if mediaIds == nil && item.media.isAdult == true { return nil }
             let title = item.media.title.english ?? item.media.title.romaji ?? "Unknown"
             return ScheduleItem(
                 id: "al-air-\(item.id)",
@@ -213,17 +244,32 @@ final class AniListService {
         return data
     }
 
-    private func mapMedia(_ media: ALMedia, entry: ALEntrySummary?) -> MediaItem {
-        let category: MediaCategory = media.type == "MANGA" ? .manga : .anime
+    private func mapMedia(
+        _ media: ALMedia,
+        entry: ALEntrySummary?,
+        fallbackCategory: MediaCategory = .anime
+    ) -> MediaItem {
+        let category: MediaCategory
+        switch media.type?.uppercased() {
+        case "MANGA": category = .manga
+        case "ANIME": category = .anime
+        default: category = fallbackCategory
+        }
+
         let title = media.title.english ?? media.title.romaji ?? media.title.native ?? "Untitled"
         let total = category == .manga ? media.chapters : media.episodes
-        let status = entry?.status.flatMap { TrackStatus(rawValue: $0) }
+        let status: TrackStatus?
+        if entry?.status?.uppercased() == "REPEATING" {
+            status = .current
+        } else {
+            status = entry?.status.flatMap { TrackStatus(rawValue: $0.uppercased()) }
+        }
         let updated = entry?.updatedAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date.distantPast
         let nextAirDate = media.nextAiringEpisode.map { Date(timeIntervalSince1970: TimeInterval($0.airingAt)) }
 
         let relations: [RelatedMedia] = (media.relations?.edges ?? []).compactMap { edge in
             guard let node = edge.node else { return nil }
-            let relCat: MediaCategory = node.type == "MANGA" ? .manga : .anime
+            let relCat: MediaCategory = node.type?.uppercased() == "MANGA" ? .manga : .anime
             let relTitle = node.title.english ?? node.title.romaji ?? "Related"
             return RelatedMedia(
                 id: node.id,
