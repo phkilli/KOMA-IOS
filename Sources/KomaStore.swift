@@ -10,6 +10,7 @@ final class KomaStore: ObservableObject {
     // Data
     @Published var library: [MediaItem] = []
     @Published var schedule: [ScheduleItem] = []
+    @Published var globalAnimeSchedule: [ScheduleItem] = []
     @Published var searchResults: [MediaItem] = []
 
     // Filters & Sorting
@@ -17,6 +18,7 @@ final class KomaStore: ObservableObject {
     @Published var selectedMangaSubFilter: MangaSubFilter = .all
     @Published var selectedSort: SortOption = .updated
     @Published var selectedLibraryStatus: TrackStatus = .current
+    @Published var scheduleOnlyMyLibrary: Bool = true
 
     // UI State
     @Published var isLoading = false
@@ -70,6 +72,18 @@ final class KomaStore: ObservableObject {
         return sortItems(filtered)
     }
 
+    var displayedSearchResults: [MediaItem] {
+        searchResults.filter { item in
+            if selectedCategory != .all && item.category != selectedCategory {
+                return false
+            }
+            if selectedCategory == .manga && selectedMangaSubFilter != .all {
+                return item.mangaSubType == selectedMangaSubFilter
+            }
+            return true
+        }
+    }
+
     var activeItems: [MediaItem] {
         filteredItems(status: .current)
     }
@@ -79,12 +93,27 @@ final class KomaStore: ObservableObject {
     }
 
     var filteredSchedule: [ScheduleItem] {
-        schedule.filter { entry in
+        let isSignedIn = auth.aniListToken != nil || auth.traktToken != nil
+        let useLibraryOnly = scheduleOnlyMyLibrary && isSignedIn
+
+        let base: [ScheduleItem]
+        if useLibraryOnly {
+            base = schedule
+        } else {
+            let tvOnly = schedule.filter { $0.category == .tv }
+            base = (tvOnly + globalAnimeSchedule).sorted { $0.airingAt < $1.airingAt }
+        }
+
+        return base.filter { entry in
             switch selectedCategory {
-            case .all: return true
-            case .anime: return entry.category == .anime
-            case .tv: return entry.category == .tv
-            default: return true
+            case .all:
+                return true
+            case .anime:
+                return entry.category == .anime
+            case .tv:
+                return entry.category == .tv
+            case .manga, .movie:
+                return false
             }
         }
     }
@@ -92,15 +121,32 @@ final class KomaStore: ObservableObject {
     private func sortItems(_ list: [MediaItem]) -> [MediaItem] {
         switch selectedSort {
         case .updated:
-            return list.sorted { $0.updatedAt > $1.updatedAt }
+            return list.sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
         case .score:
-            return list.sorted { ($0.score > 0 ? $0.score : ($0.averageScore ?? 0)) > ($1.score > 0 ? $1.score : ($1.averageScore ?? 0)) }
+            return list.sorted {
+                let s0 = $0.score > 0 ? $0.score : ($0.averageScore ?? 0)
+                let s1 = $1.score > 0 ? $1.score : ($1.averageScore ?? 0)
+                if s0 != s1 { return s0 > s1 }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
         case .releaseDate:
-            return list.sorted { ($0.year ?? 0) > ($1.year ?? 0) }
+            return list.sorted {
+                let y0 = $0.year ?? 0
+                let y1 = $1.year ?? 0
+                if y0 != y1 { return y0 > y1 }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
         case .title:
             return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .progress:
-            return list.sorted { $0.progressFraction > $1.progressFraction }
+            return list.sorted {
+                if $0.progressFraction != $1.progressFraction { return $0.progressFraction > $1.progressFraction }
+                if $0.progress != $1.progress { return $0.progress > $1.progress }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
         }
     }
 
@@ -109,8 +155,10 @@ final class KomaStore: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        var combinedLibrary: [MediaItem] = []
-        var combinedSchedule: [ScheduleItem] = []
+        var newAniListItems: [MediaItem]?
+        var newTraktItems: [MediaItem]?
+        var newLibraryAnimeSchedule: [ScheduleItem]?
+        var newTraktSchedule: [ScheduleItem]?
 
         // 1. AniList Library (Anime + Manga + Manhwa + Novels)
         if let token = auth.aniListToken {
@@ -124,10 +172,58 @@ final class KomaStore: ObservableObject {
                     userId = viewer.id
                 }
                 let alItems = try await aniList.fetchLibrary(userId: userId, token: token)
-                combinedLibrary.append(contentsOf: alItems)
+                newAniListItems = alItems
+
+                // Build My Library Anime Schedule (Watching, Planning, Paused)
+                let trackedAnime = alItems.filter { item in
+                    item.category == .anime && (item.status == .current || item.status == .planning || item.status == .paused)
+                }
+                let trackedIds = trackedAnime.compactMap { $0.anilistId }
+                var combinedAnimeAirings: [ScheduleItem] = []
+
+                if !trackedIds.isEmpty,
+                   let fetchedAirings = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: Array(trackedIds.prefix(150))) {
+                    combinedAnimeAirings.append(contentsOf: fetchedAirings)
+                }
+
+                // Fallback from nextAiringEpisode on tracked items so nothing in your list is missed
+                let now = Date()
+                for item in trackedAnime {
+                    if let nextDate = item.nextAiringAt, let nextEp = item.nextAiringEpisode, nextDate > now {
+                        combinedAnimeAirings.append(
+                            ScheduleItem(
+                                id: "al-lib-\(item.anilistId ?? 0)-ep-\(nextEp)",
+                                anilistId: item.anilistId,
+                                tmdbId: nil,
+                                traktId: nil,
+                                title: item.title,
+                                episodeLabel: "Ep \(nextEp)",
+                                airingAt: nextDate,
+                                category: .anime,
+                                coverURL: item.coverURL,
+                                accentHex: item.accentHex
+                            )
+                        )
+                    }
+                }
+
+                var seenKeys = Set<String>()
+                var deduped: [ScheduleItem] = []
+                for entry in combinedAnimeAirings.sorted(by: { $0.airingAt < $1.airingAt }) {
+                    let key = "\(entry.anilistId ?? 0)-\(entry.episodeLabel)"
+                    if seenKeys.insert(key).inserted {
+                        deduped.append(entry)
+                    }
+                }
+                newLibraryAnimeSchedule = deduped
             } catch {
-                showToast("Couldn't sync AniList: \(error.localizedDescription)")
+                if !isCancelledError(error) {
+                    showToast("Couldn't sync AniList: \(error.localizedDescription)")
+                }
             }
+        } else {
+            newAniListItems = []
+            newLibraryAnimeSchedule = []
         }
 
         // 2. Trakt + TMDB Library (TV + Movies, Zero Anime)
@@ -142,27 +238,44 @@ final class KomaStore: ObservableObject {
                     traktToken: traktToken,
                     tmdbKey: tmdbApiKey
                 )
-                combinedLibrary.append(contentsOf: traktItems)
+                newTraktItems = traktItems
 
                 if let tvSchedule = try? await traktTMDB.fetchTraktSchedule(
                     traktClientId: traktClientId,
                     traktToken: traktToken,
                     tmdbKey: tmdbApiKey
                 ) {
-                    combinedSchedule.append(contentsOf: tvSchedule)
+                    newTraktSchedule = tvSchedule
                 }
             } catch {
-                showToast("Couldn't sync Trakt: \(error.localizedDescription)")
+                if !isCancelledError(error) {
+                    showToast("Couldn't sync Trakt: \(error.localizedDescription)")
+                }
             }
+        } else {
+            newTraktItems = []
+            newTraktSchedule = []
         }
 
-        // 3. AniList Weekly Airing Schedule (Works even before logging in)
-        if let animeSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7) {
-            combinedSchedule.append(contentsOf: animeSchedule)
+        // 3. Global Airing Schedule (Only shown when user switches Schedule to "All Airing")
+        if let globalSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7, mediaIds: nil) {
+            globalAnimeSchedule = globalSchedule.sorted { $0.airingAt < $1.airingAt }
         }
 
-        library = combinedLibrary
-        schedule = combinedSchedule.sorted { $0.airingAt < $1.airingAt }
+        // Preserve previously loaded items for any provider that failed or was cancelled
+        let finalAniList = newAniListItems ?? library.filter { $0.source == .anilist }
+        let finalTrakt = newTraktItems ?? library.filter { $0.source == .trakt }
+        library = finalAniList + finalTrakt
+
+        let finalAnimeSched = newLibraryAnimeSchedule ?? schedule.filter { $0.category == .anime }
+        let finalTVSched = newTraktSchedule ?? schedule.filter { $0.category == .tv }
+        schedule = (finalAnimeSched + finalTVSched).sorted { $0.airingAt < $1.airingAt }
+    }
+
+    private func isCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return (error as NSError).code == NSURLErrorCancelled
     }
 
     // MARK: - Quick +1 Action
