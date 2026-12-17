@@ -1,10 +1,11 @@
 import SwiftUI
 
-// MARK: - Weekly Airing Schedule Screen
+// MARK: - Weekly Airing Schedule & Latest Manga Drops Screen
 struct ScheduleView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
     @State private var selectedItemToOpen: MediaItem?
+    @State private var showNotifications = false
 
     private var groupedDays: [(Date, [ScheduleItem])] {
         let cal = Calendar.current
@@ -14,30 +15,45 @@ struct ScheduleView: View {
         return grouped.sorted { $0.key < $1.key }
     }
 
+    private var groupedMangaDays: [(Date, [MangaDropItem])] {
+        let cal = Calendar.current
+        let grouped = Dictionary(grouping: store.filteredMangaDrops) { drop in
+            cal.startOfDay(for: drop.publishedAt)
+        }
+        return grouped.sorted { $0.key > $1.key }
+    }
+
+    private var activeBackdropURL: String? {
+        if store.selectedCategory == .manga {
+            return store.filteredMangaDrops.first?.coverURL
+        }
+        return store.filteredSchedule.first?.coverURL
+    }
+
+    private var activeBackdropHex: String? {
+        if store.selectedCategory == .manga {
+            return store.filteredMangaDrops.first?.accentHex
+        }
+        return store.filteredSchedule.first?.accentHex
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 AmbientGlassBackground(
-                    imageURL: store.filteredSchedule.first?.coverURL,
-                    accentHex: store.filteredSchedule.first?.accentHex
+                    imageURL: activeBackdropURL,
+                    accentHex: activeBackdropHex
                 )
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
                         headerView
-
-                        if store.auth.aniListToken != nil || store.auth.traktToken != nil {
-                            Picker("Schedule Scope", selection: $store.scheduleOnlyMyLibrary) {
-                                Text("My Library").tag(true)
-                                Text("All Airing").tag(false)
-                            }
-                            .pickerStyle(.segmented)
-                            .padding(.horizontal, 16)
-                        }
-
+                        scopePicker
                         CategoryAndSortBar(showSort: false)
 
-                        if groupedDays.isEmpty {
+                        if store.selectedCategory == .manga {
+                            mangaDropsContent
+                        } else if groupedDays.isEmpty {
                             emptyStateView
                         } else {
                             ForEach(groupedDays, id: \.0) { day, entries in
@@ -57,19 +73,36 @@ struct ScheduleView: View {
             .navigationDestination(item: $selectedItemToOpen) { item in
                 MediaDetailView(item: item)
             }
+            .sheet(isPresented: $showNotifications) {
+                NotificationsCenterSheet()
+                    .environmentObject(store)
+            }
         }
     }
 
     private var headerView: some View {
-        HStack {
-            Text("Schedule")
+        HStack(spacing: 10) {
+            Text(store.selectedCategory == .manga ? "Latest Drops" : "Schedule")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
             Spacer()
+            Button { showNotifications = true } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 38, height: 38)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(store.notifications.hasAnyAlertActive ? .pink : .primary)
+                }
+            }
+            .buttonStyle(.plain)
+
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.body.weight(.semibold))
                     .frame(width: 38, height: 38)
                     .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
             }
             .foregroundStyle(.primary)
         }
@@ -78,26 +111,165 @@ struct ScheduleView: View {
     }
 
     @ViewBuilder
+    private var scopePicker: some View {
+        if store.auth.aniListToken != nil || store.auth.traktToken != nil || !store.notifications.notifiedRecords.isEmpty {
+            Picker("Schedule Scope", selection: $store.scheduleOnlyMyLibrary) {
+                Text("My Library").tag(true)
+                Text(store.selectedCategory == .manga ? "Global Drops" : "All Airing").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private var mangaDropsContent: some View {
+        if store.isLoadingDrops && groupedMangaDays.isEmpty {
+            ProgressView("Checking latest chapters...")
+                .frame(maxWidth: .infinity)
+                .padding(.top, 60)
+        } else if groupedMangaDays.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "book.closed")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(store.scheduleOnlyMyLibrary ? "No recent chapter drops matched your library" : "No chapter drops loaded yet")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                if store.scheduleOnlyMyLibrary {
+                    Button {
+                        withAnimation { store.scheduleOnlyMyLibrary = false }
+                    } label: {
+                        Text("Browse Global Drops")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.pink.gradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 50)
+        } else {
+            ForEach(groupedMangaDays, id: \.0) { day, drops in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(dropDayHeader(day))
+                        .font(.headline.weight(.bold))
+                        .padding(.horizontal, 16)
+
+                    VStack(spacing: 10) {
+                        ForEach(drops) { drop in
+                            mangaDropRow(drop)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private func mangaDropRow(_ drop: MangaDropItem) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                Task {
+                    if let alId = drop.anilistId,
+                       let fetched = await store.fetchAniListItem(id: alId) {
+                        selectedItemToOpen = fetched
+                    }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: drop.coverURL, cornerRadius: 12)
+                        .frame(width: 52, height: 72)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(drop.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .foregroundStyle(.primary)
+
+                        HStack(spacing: 6) {
+                            Text(drop.badgeText)
+                                .font(.system(size: 9, weight: .heavy))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(hex: drop.accentHex).opacity(0.24), in: Capsule())
+                                .foregroundStyle(Color(hex: drop.accentHex))
+
+                            Text(drop.chapterLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+
+                            if drop.isNewForUser {
+                                Text("NEW")
+                                    .font(.system(size: 9, weight: .black))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.pink, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            if let chTitle = drop.chapterTitle {
+                                Text(chTitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Text(drop.publishedAt, style: .relative)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if let alId = drop.anilistId {
+                let isBellOn = store.isNotifying(anilistId: alId)
+                Button {
+                    let rec = NotifiedTitleRecord(
+                        id: "anilist-\(alId)",
+                        title: drop.title,
+                        category: .manga,
+                        anilistId: alId,
+                        coverURL: drop.coverURL,
+                        accentHex: drop.accentHex
+                    )
+                    Task { await store.toggleNotificationRecord(rec) }
+                } label: {
+                    Image(systemName: isBellOn ? "bell.fill" : "bell")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 32, height: 32)
+                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .foregroundStyle(isBellOn ? .white : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .liquidGlass(cornerRadius: 18)
+    }
+
+    @ViewBuilder
     private var emptyStateView: some View {
         VStack(spacing: 12) {
-            Image(systemName: store.selectedCategory == .manga ? "book.closed" : "calendar.badge.clock")
+            Image(systemName: "calendar.badge.clock")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
 
-            if store.selectedCategory == .manga {
-                Text("No chapter schedule available")
+            if store.selectedCategory == .movie {
+                Text("Schedule tracks episodes & chapters")
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                Text("AniList only provides airing times for Anime, not Manga or Manhwa chapters.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            } else if store.selectedCategory == .movie {
-                Text("Schedule tracks episodes only")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                Text("Switch to All, Anime, or TV to see upcoming episode airings.")
+                Text("Switch to All, Anime, Manga, or TV to see upcoming episodes and latest chapter drops.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -142,52 +314,84 @@ struct ScheduleView: View {
     }
 
     private func scheduleRow(_ entry: ScheduleItem) -> some View {
-        Button {
-            Task {
-                if let alId = entry.anilistId,
-                   let fetched = await store.fetchAniListItem(id: alId) {
-                    selectedItemToOpen = fetched
-                } else if let existing = store.library.first(where: { $0.traktId == entry.traktId && entry.traktId != nil }) {
-                    selectedItemToOpen = existing
-                }
-            }
-        } label: {
-            HStack(spacing: 12) {
-                PosterImage(urlString: entry.coverURL, cornerRadius: 12)
-                    .frame(width: 52, height: 72)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 6) {
-                        Text(entry.category.rawValue.uppercased())
-                            .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.pink.opacity(0.22), in: Capsule())
-                            .foregroundStyle(.pink)
-                        Text(entry.episodeLabel)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            Button {
+                Task {
+                    if let alId = entry.anilistId,
+                       let fetched = await store.fetchAniListItem(id: alId) {
+                        selectedItemToOpen = fetched
+                    } else if let existing = store.library.first(where: { $0.traktId == entry.traktId && entry.traktId != nil }) {
+                        selectedItemToOpen = existing
                     }
                 }
-                Spacer()
-                Text(entry.airingAt, style: .time)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
+            } label: {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: entry.coverURL, cornerRadius: 12)
+                        .frame(width: 52, height: 72)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .foregroundStyle(.primary)
+                        HStack(spacing: 6) {
+                            Text(entry.category.rawValue.uppercased())
+                                .font(.system(size: 9, weight: .heavy))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.pink.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.pink)
+                            Text(entry.episodeLabel)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text(entry.airingAt, style: .time)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
             }
-            .padding(10)
-            .liquidGlass(cornerRadius: 18)
+            .buttonStyle(.plain)
+
+            if entry.category == .anime, let alId = entry.anilistId {
+                let isBellOn = store.isNotifying(anilistId: alId)
+                Button {
+                    let rec = NotifiedTitleRecord(
+                        id: "anilist-\(alId)",
+                        title: entry.title,
+                        category: .anime,
+                        anilistId: alId,
+                        coverURL: entry.coverURL,
+                        accentHex: entry.accentHex
+                    )
+                    Task { await store.toggleNotificationRecord(rec) }
+                } label: {
+                    Image(systemName: isBellOn ? "bell.fill" : "bell")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 32, height: 32)
+                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .foregroundStyle(isBellOn ? .white : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .liquidGlass(cornerRadius: 18)
     }
 
     private func dayHeader(_ date: Date) -> String {
         if Calendar.current.isDateInToday(date) { return "Today" }
         if Calendar.current.isDateInTomorrow(date) { return "Tomorrow" }
+        let f = DateFormatter()
+        f.dateFormat = "EEEE, MMM d"
+        return f.string(from: date)
+    }
+
+    private func dropDayHeader(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return "Dropped Today" }
+        if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
         let f = DateFormatter()
         f.dateFormat = "EEEE, MMM d"
         return f.string(from: date)
@@ -199,6 +403,7 @@ struct SearchView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
     @State private var query = ""
+    @State private var showNotifications = false
 
     var body: some View {
         NavigationStack {
@@ -229,10 +434,7 @@ struct SearchView: View {
                         } else {
                             LazyVStack(spacing: 12) {
                                 ForEach(store.displayedSearchResults) { item in
-                                    NavigationLink(destination: MediaDetailView(item: item)) {
-                                        searchResultRow(item)
-                                    }
-                                    .buttonStyle(.plain)
+                                    searchResultRow(item)
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -242,19 +444,34 @@ struct SearchView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showNotifications) {
+                NotificationsCenterSheet()
+                    .environmentObject(store)
+            }
         }
     }
 
     private var headerView: some View {
-        HStack {
+        HStack(spacing: 10) {
             Text("Search")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
             Spacer()
+            Button { showNotifications = true } label: {
+                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .foregroundStyle(store.notifications.hasAnyAlertActive ? .pink : .primary)
+            }
+            .buttonStyle(.plain)
+
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.body.weight(.semibold))
                     .frame(width: 38, height: 38)
                     .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
             }
             .foregroundStyle(.primary)
         }
@@ -308,47 +525,63 @@ struct SearchView: View {
     }
 
     private func searchResultRow(_ item: MediaItem) -> some View {
-        HStack(spacing: 12) {
-            PosterImage(urlString: item.coverURL, cornerRadius: 12)
-                .frame(width: 60, height: 86)
+        HStack(spacing: 10) {
+            NavigationLink(destination: MediaDetailView(item: item)) {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: item.coverURL, cornerRadius: 12)
+                        .frame(width: 60, height: 86)
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text(item.title)
-                    .font(.subheadline.weight(.bold))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .foregroundStyle(.primary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .foregroundStyle(.primary)
 
-                HStack(spacing: 6) {
-                    Text(item.badgeText)
-                        .font(.system(size: 9, weight: .heavy))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color(hex: item.accentHex).opacity(0.25), in: Capsule())
-                        .foregroundStyle(Color(hex: item.accentHex))
+                        HStack(spacing: 6) {
+                            Text(item.badgeText)
+                                .font(.system(size: 9, weight: .heavy))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color(hex: item.accentHex).opacity(0.25), in: Capsule())
+                                .foregroundStyle(Color(hex: item.accentHex))
 
-                    if let year = item.year {
-                        Text(String(year))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            if let year = item.year {
+                                Text(String(year))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let avg = item.averageScore, avg > 0 {
+                                Label("\(avg)%", systemImage: "star.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.yellow)
+                            }
+                        }
+
+                        if let status = item.status {
+                            Text(status.displayName(for: item.category))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.pink)
+                        }
                     }
-                    if let avg = item.averageScore, avg > 0 {
-                        Label("\(avg)%", systemImage: "star.fill")
-                            .font(.caption)
-                            .foregroundStyle(.yellow)
-                    }
-                }
-
-                if let status = item.status {
-                    Text(status.displayName(for: item.category))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.pink)
+                    Spacer(minLength: 4)
                 }
             }
-            Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+
+            if item.category == .anime || item.category == .manga {
+                let isBellOn = store.isNotifying(item)
+                Button {
+                    Task { await store.toggleNotifications(for: item) }
+                } label: {
+                    Image(systemName: isBellOn ? "bell.fill" : "bell")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 34, height: 34)
+                        .background(isBellOn ? Color.pink : Color.primary.opacity(0.08), in: Circle())
+                        .foregroundStyle(isBellOn ? .white : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(10)
         .liquidGlass(cornerRadius: 18)
