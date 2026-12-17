@@ -1,16 +1,22 @@
 import SwiftUI
 import UIKit
+import Combine
 
 @MainActor
 final class KomaStore: ObservableObject {
     let auth = AuthManager()
+    let notifications = NotificationManager()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
+    private let mangaDropsService = MangaDropsService()
+    private var cancellables = Set<AnyCancellable>()
 
     // Data
     @Published var library: [MediaItem] = []
     @Published var schedule: [ScheduleItem] = []
     @Published var globalAnimeSchedule: [ScheduleItem] = []
+    @Published var mangaDrops: [MangaDropItem] = []
+    @Published var globalMangaDrops: [MangaDropItem] = []
     @Published var searchResults: [MediaItem] = []
 
     // Filters & Sorting
@@ -22,6 +28,7 @@ final class KomaStore: ObservableObject {
 
     // UI State
     @Published var isLoading = false
+    @Published var isLoadingDrops = false
     @Published var isSearching = false
     @Published var toastMessage: String?
 
@@ -52,6 +59,12 @@ final class KomaStore: ObservableObject {
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
         self.traktClientSecret = KeychainHelper.read(for: "cfg_trakt_client_secret") ?? AppConfig.defaultTraktClientSecret
         self.tmdbApiKey = KeychainHelper.read(for: "cfg_tmdb_api_key") ?? AppConfig.defaultTMDBApiKey
+
+        notifications.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     func bootstrap() async {
@@ -118,6 +131,15 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    var filteredMangaDrops: [MangaDropItem] {
+        let hasPersonalManga = auth.aniListToken != nil || notifications.notifiedRecords.contains { $0.category == .manga }
+        let source = (scheduleOnlyMyLibrary && hasPersonalManga) ? mangaDrops : globalMangaDrops
+        if selectedMangaSubFilter == .all {
+            return source
+        }
+        return source.filter { $0.mangaSubType == selectedMangaSubFilter }
+    }
+
     private func sortItems(_ list: [MediaItem]) -> [MediaItem] {
         switch selectedSort {
         case .updated:
@@ -150,6 +172,69 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    // MARK: - Notifications Actions
+    func isNotifying(_ item: MediaItem) -> Bool {
+        notifications.isNotifying(id: item.id) || notifications.isNotifying(anilistId: item.anilistId)
+    }
+
+    func isNotifying(anilistId: Int?) -> Bool {
+        notifications.isNotifying(anilistId: anilistId)
+    }
+
+    func toggleNotifications(for item: MediaItem) async {
+        let record = NotifiedTitleRecord(
+            id: item.id,
+            title: item.title,
+            category: item.category,
+            anilistId: item.anilistId,
+            coverURL: item.coverURL,
+            accentHex: item.accentHex
+        )
+        await toggleNotificationRecord(record)
+    }
+
+    func toggleNotificationRecord(_ record: NotifiedTitleRecord) async {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let wasOff = !notifications.isNotifying(id: record.id)
+        if wasOff {
+            let granted = await notifications.requestPermission()
+            if !granted {
+                showToast("Enable notifications in iOS Settings first")
+                return
+            }
+        }
+
+        let isNowOn = notifications.toggle(record: record)
+        if isNowOn {
+            showToast("Alerts ON for \(record.title)")
+            if record.category == .anime, let alId = record.anilistId {
+                if let fetched = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: [alId]),
+                   !fetched.isEmpty {
+                    let existingIds = Set(schedule.map { $0.id })
+                    let newOnes = fetched.filter { !existingIds.contains($0.id) }
+                    schedule = (schedule + newOnes).sorted { $0.airingAt < $1.airingAt }
+                }
+            }
+        } else {
+            showToast("Alerts OFF for \(record.title)")
+        }
+        syncNotifications()
+    }
+
+    func syncNotifications() {
+        let nextAnime = library
+            .filter { $0.category == .anime && $0.status == .current }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .first
+        notifications.syncDailyAnimeReminder(nextAnime: nextAnime)
+        notifications.syncAnimeEpisodeNotifications(
+            library: library,
+            schedule: schedule,
+            globalSchedule: globalAnimeSchedule
+        )
+        notifications.notifyNewMangaDrops(mangaDrops)
+    }
+
     // MARK: - Syncing
     func refreshAll() async {
         isLoading = true
@@ -174,11 +259,12 @@ final class KomaStore: ObservableObject {
                 let alItems = try await aniList.fetchLibrary(userId: userId, token: token)
                 newAniListItems = alItems
 
-                // Build My Library Anime Schedule (Watching, Planning, Paused)
+                // Build My Library + Subscribed Anime Schedule
                 let trackedAnime = alItems.filter { item in
                     item.category == .anime && (item.status == .current || item.status == .planning || item.status == .paused)
                 }
-                let trackedIds = trackedAnime.compactMap { $0.anilistId }
+                let combinedIdSet = Set(trackedAnime.compactMap { $0.anilistId } + notifications.subscribedAnimeIds)
+                let trackedIds = Array(combinedIdSet)
                 var combinedAnimeAirings: [ScheduleItem] = []
 
                 if !trackedIds.isEmpty,
@@ -186,7 +272,6 @@ final class KomaStore: ObservableObject {
                     combinedAnimeAirings.append(contentsOf: fetchedAirings)
                 }
 
-                // Fallback from nextAiringEpisode on tracked items so nothing in your list is missed
                 let now = Date()
                 for item in trackedAnime {
                     if let nextDate = item.nextAiringAt, let nextEp = item.nextAiringEpisode, nextDate > now {
@@ -223,7 +308,13 @@ final class KomaStore: ObservableObject {
             }
         } else {
             newAniListItems = []
-            newLibraryAnimeSchedule = []
+            let subIds = notifications.subscribedAnimeIds
+            if !subIds.isEmpty,
+               let fetched = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: subIds) {
+                newLibraryAnimeSchedule = fetched
+            } else {
+                newLibraryAnimeSchedule = []
+            }
         }
 
         // 2. Trakt + TMDB Library (TV + Movies, Zero Anime)
@@ -257,7 +348,7 @@ final class KomaStore: ObservableObject {
             newTraktSchedule = []
         }
 
-        // 3. Global Airing Schedule (Only shown when user switches Schedule to "All Airing")
+        // 3. Global Airing Schedule
         if let globalSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7, mediaIds: nil) {
             globalAnimeSchedule = globalSchedule.sorted { $0.airingAt < $1.airingAt }
         }
@@ -270,6 +361,39 @@ final class KomaStore: ObservableObject {
         let finalAnimeSched = newLibraryAnimeSchedule ?? schedule.filter { $0.category == .anime }
         let finalTVSched = newTraktSchedule ?? schedule.filter { $0.category == .tv }
         schedule = (finalAnimeSched + finalTVSched).sorted { $0.airingAt < $1.airingAt }
+
+        // 4. Manga Latest Drops (Library + Global)
+        await refreshMangaDrops()
+
+        // 5. Sync iOS Local Notifications
+        syncNotifications()
+    }
+
+    func refreshMangaDrops() async {
+        isLoadingDrops = true
+        defer { isLoadingDrops = false }
+
+        let alMap = Dictionary(
+            library.compactMap { item -> (Int, MediaItem)? in
+                guard let id = item.anilistId else { return nil }
+                return (id, item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        async let libDrops = mangaDropsService.fetchLibraryDrops(
+            items: library,
+            extraNotified: notifications.notifiedRecords
+        )
+        async let globDrops = mangaDropsService.fetchGlobalDrops(libraryByAniListId: alMap)
+
+        let (fetchedLib, fetchedGlobal) = await (libDrops, globDrops)
+        if !fetchedLib.isEmpty || library.filter({ $0.category == .manga }).isEmpty {
+            mangaDrops = fetchedLib
+        }
+        if !fetchedGlobal.isEmpty {
+            globalMangaDrops = fetchedGlobal
+        }
     }
 
     private func isCancelledError(_ error: Error) -> Bool {
@@ -401,7 +525,6 @@ final class KomaStore: ObservableObject {
             }
         }
 
-        // Merge with existing library state so status/progress displays accurately
         let libraryMap = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0) })
         searchResults = combined.map { libraryMap[$0.id] ?? $0 }
     }
