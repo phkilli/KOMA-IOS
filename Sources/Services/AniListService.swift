@@ -49,8 +49,8 @@ final class AniListService {
 
     private func fetchListCollection(userId: Int, type: String, token: String) async throws -> [MediaItem] {
         let query = """
-        query ($userId: Int,$type: MediaType) {
-          MediaListCollection(userId: $userId, type:$type) {
+        query ($userId: Int, $type: MediaType) {
+          MediaListCollection(userId: $userId, type: $type) {
             lists {
               entries {
                 status
@@ -93,8 +93,8 @@ final class AniListService {
         score: Int
     ) async throws {
         let mutation = """
-        mutation ($mediaId: Int,$status: MediaListStatus, $progress: Int,$scoreRaw: Int) {
-          SaveMediaListEntry(mediaId: $mediaId, status:$status, progress: $progress, scoreRaw:$scoreRaw) {
+        mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $scoreRaw: Int) {
+          SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, scoreRaw: $scoreRaw) {
             id
             status
             progress
@@ -155,6 +155,52 @@ final class AniListService {
         return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: fallback) }
     }
 
+    func fetchSeasonalAnime() async throws -> [MediaItem] {
+        let now = Date()
+        let cal = Calendar.current
+        let month = cal.component(.month, from: now)
+        let year = cal.component(.year, from: now)
+        let season: String
+        switch month {
+        case 1...3: season = "WINTER"
+        case 4...6: season = "SPRING"
+        case 7...9: season = "SUMMER"
+        default: season = "FALL"
+        }
+
+        let query = """
+        query ($season: MediaSeason, $seasonYear: Int) {
+          Page(page: 1, perPage: 16) {
+            media(type: ANIME, season: $season, seasonYear: $seasonYear, sort: POPULARITY_DESC, isAdult: false) {
+              \(mediaFields)
+            }
+          }
+        }
+        """
+        let data = try await execute(
+            query: query,
+            variables: ["season": season, "seasonYear": year],
+            token: nil
+        )
+        let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
+        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .anime) }
+    }
+
+    func fetchTrendingManga() async throws -> [MediaItem] {
+        let query = """
+        query {
+          Page(page: 1, perPage: 16) {
+            media(type: MANGA, sort: TRENDING_DESC, isAdult: false) {
+              \(mediaFields)
+            }
+          }
+        }
+        """
+        let data = try await execute(query: query, variables: [:], token: nil)
+        let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
+        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .manga) }
+    }
+
     func fetchAiringSchedule(daysAhead: Int = 7, mediaIds: [Int]? = nil) async throws -> [ScheduleItem] {
         if let mediaIds = mediaIds, mediaIds.isEmpty {
             return []
@@ -169,9 +215,9 @@ final class AniListService {
         if let mediaIds = mediaIds {
             variables["mediaIds"] = mediaIds
             query = """
-            query ($start: Int, $end: Int,$mediaIds: [Int]) {
+            query ($start: Int, $end: Int, $mediaIds: [Int]) {
               Page(page: 1, perPage: 50) {
-                airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, mediaId_in:$mediaIds, sort: TIME) {
+                airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, mediaId_in: $mediaIds, sort: TIME) {
                   id
                   airingAt
                   episode
@@ -187,9 +233,9 @@ final class AniListService {
             """
         } else {
             query = """
-            query ($start: Int,$end: Int) {
+            query ($start: Int, $end: Int) {
               Page(page: 1, perPage: 50) {
-                airingSchedules(airingAt_greater: $start, airingAt_lesser:$end, sort: TIME) {
+                airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
                   id
                   airingAt
                   episode
