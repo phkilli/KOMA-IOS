@@ -175,3 +175,80 @@ struct MediaItem: Identifiable, Hashable, Codable {
 
     var progressText: String {
         switch category {
+        case .movie:
+            return status == .completed ? "Watched" : (year.map { "\($0)" } ?? "Movie")
+        case .tv:
+            if let s = currentSeason, let e = currentEpisodeInSeason {
+                if let total = totalCount, total > 0 {
+                    return "S\(s) · E\(e) (\(progress)/\(total))"
+                }
+                return "S\(s) · E\(e)"
+            }
+            if let total = totalCount, total > 0 {
+                return "Ep \(progress) / \(total)"
+            }
+            return "Ep \(progress)"
+        case .anime, .manga, .all:
+            if let total = totalCount, total > 0 {
+                return "\(unitLabel) \(progress) / \(total)"
+            }
+            return "\(unitLabel) \(progress)"
+        }
+    }
+
+    var progressFraction: Double {
+        if category == .movie {
+            return status == .completed ? 1.0 : 0.0
+        }
+        guard let total = totalCount, total > 0 else {
+            return progress > 0 ? 0.35 : 0.0
+        }
+        return min(max(Double(progress) / Double(total), 0.0), 1.0)
+    }
+
+    var mangaSubType: MangaSubFilter {
+        if format?.uppercased() == "NOVEL" { return .novel }
+        switch countryOfOrigin?.uppercased() {
+        case "KR": return .manhwa
+        case "CN", "TW": return .manhua
+        default: return .manga
+        }
+    }
+
+    var badgeText: String {
+        switch category {
+        case .manga:
+            if format?.uppercased() == "NOVEL" { return "NOVEL" }
+            if countryOfOrigin?.uppercased() == "KR" { return "MANHWA" }
+            if countryOfOrigin?.uppercased() == "CN" || countryOfOrigin?.uppercased() == "TW" { return "MANHUA" }
+            return "MANGA"
+        case .anime:
+            switch format?.uppercased() {
+            case "MOVIE": return "ANIME MOVIE"
+            case "OVA": return "ANIME · OVA"
+            case "ONA": return "ANIME · ONA"
+            case "SPECIAL": return "ANIME · SPECIAL"
+            default: return "ANIME"
+            }
+        case .tv:
+            return "TV"
+        case .movie:
+            return "MOVIE"
+        case .all:
+            return ""
+        }
+    }
+}
+
+struct ScheduleItem: Identifiable, Hashable {
+    let id: String
+    let anilistId: Int?
+    let tmdbId: Int?
+    let traktId: Int?
+    let title: String
+    let episodeLabel: String
+    let airingAt: Date
+    let category: MediaCategory
+    let coverURL: String?
+    let accentHex: String?
+}
