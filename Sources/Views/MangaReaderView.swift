@@ -765,7 +765,7 @@ struct DownloadsSheet: View {
             }
         }
         .padding(16)
-        .liquidGlass(cornerRadius: 22)
+        .komaEditorialCard(cornerRadius: 18)
     }
 
     private var emptyStateCard: some View {
@@ -782,7 +782,7 @@ struct DownloadsSheet: View {
         }
         .frame(maxWidth: .infinity)
         .padding(28)
-        .liquidGlass(cornerRadius: 22)
+        .komaEditorialCard(cornerRadius: 18)
     }
 
     private func mangaGroupCard(_ group: MangaDownloadGroup) -> some View {
@@ -863,7 +863,7 @@ struct DownloadsSheet: View {
             }
         }
         .padding(16)
-        .liquidGlass(cornerRadius: 22)
+        .komaEditorialCard(cornerRadius: 18)
     }
 
     private func openDownloadedChapter(_ record: DownloadedChapterRecord, fromGroup group: MangaDownloadGroup) {

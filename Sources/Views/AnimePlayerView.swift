@@ -41,6 +41,7 @@ enum SubtitleBackgroundOption: String, CaseIterable, Identifiable {
 struct AnimePlayerView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let context: AnimePlayerLaunchContext
 
@@ -106,8 +107,13 @@ struct AnimePlayerView: View {
     @State private var upNextCountdown = 5
     @State private var upNextTimerTask: Task<Void, Never>?
 
-    // Sync & Observers
+    // Sync, Local Watch Memory & Observers
     @State private var syncedEpisodes: Set<Int> = []
+    @State private var loadedPlayerEpisodeNumber: Int?
+    @State private var pendingResumeSeconds: Double?
+    @State private var resumeToastLabel: String?
+    @State private var resumeToastTask: Task<Void, Never>?
+    @State private var lastWatchSaveAt: Date = .distantPast
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var statusObservation: NSKeyValueObservation?
@@ -352,6 +358,44 @@ struct AnimePlayerView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
+            // Exact-Timestamp Resume Pill Toast (4s with "Start Over")
+            if let resumeToastLabel, !isLoading, errorMessage == nil {
+                VStack {
+                    HStack(spacing: 12) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(accentColor)
+
+                        Text(resumeToastLabel)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+
+                        Button {
+                            startOverFromBeginning()
+                        } label: {
+                            Text("Start Over")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(accentColor, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.35), radius: 10)
+                    .padding(.top, showHUD ? 68 : 20)
+
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .animation(.easeInOut(duration: 0.2), value: showHUD)
+            }
+
             // Up Next Card
             if showUpNext && hasNextEpisode && !isLoading && errorMessage == nil {
                 upNextCard
@@ -366,11 +410,18 @@ struct AnimePlayerView: View {
             resetHUDTimer()
         }
         .onDisappear {
+            persistCurrentWatchPosition(force: true)
             hudHideTask?.cancel()
             upNextTimerTask?.cancel()
             skipOverlayTask?.cancel()
+            resumeToastTask?.cancel()
             cleanupPlayer()
             OrientationManager.shared.lockPortrait()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background || newPhase == .inactive {
+                persistCurrentWatchPosition(force: true)
+            }
         }
         .task(id: loadTriggerKey) {
             await loadSources()
@@ -556,6 +607,7 @@ struct AnimePlayerView: View {
             // Top Bar
             HStack(spacing: 10) {
                 Button {
+                    persistCurrentWatchPosition(force: true)
                     cleanupPlayer()
                     dismiss()
                 } label: {
@@ -1090,6 +1142,10 @@ struct AnimePlayerView: View {
     }
 
     private func selectSource(_ source: SeanimeVideoSource) {
+        let isSwitchingQualityOnSameEp = (loadedPlayerEpisodeNumber == currentEpisodeNumber && currentTime > 5)
+        let inMemoryPosition = currentTime
+
+        persistCurrentWatchPosition(force: true)
         cleanupPlayer()
         selectedSource = source
         subtitles = source.subtitles ?? []
@@ -1111,6 +1167,30 @@ struct AnimePlayerView: View {
             errorMessage = "Invalid stream URL."
             return
         }
+
+        // Determine exact resume offset before recording start
+        if isSwitchingQualityOnSameEp {
+            pendingResumeSeconds = inMemoryPosition
+        } else {
+            pendingResumeSeconds = store.watchHistory
+                .record(for: context.item.anilistId)?
+                .resumablePosition(for: currentEpisodeNumber)
+        }
+
+        currentTime = 0
+        duration = 0
+        bufferedTime = 0
+        loadedPlayerEpisodeNumber = currentEpisodeNumber
+        lastWatchSaveAt = Date()
+
+        // Immediately record episode start locally (even if not on AniList or closed early)
+        store.watchHistory.recordEpisodeStart(
+            item: context.item,
+            episodeNumber: currentEpisodeNumber,
+            episodeTitle: currentEpisodeTitle,
+            isDub: isDub,
+            provider: selectedProvider
+        )
 
         var options: [String: Any] = [:]
         if let headers = source.headers, !headers.isEmpty {
@@ -1137,6 +1217,16 @@ struct AnimePlayerView: View {
                     let dur = observedItem.duration.seconds
                     if dur.isFinite && dur > 0 {
                         duration = dur
+                    }
+                    if let resumeOffset = pendingResumeSeconds {
+                        pendingResumeSeconds = nil
+                        if resumeOffset > 5 && (duration <= 0 || resumeOffset < duration * 0.90) {
+                            let targetSeek = max(0, resumeOffset - 2.0)
+                            let cm = CMTime(seconds: targetSeek, preferredTimescale: 600)
+                            avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                            currentTime = targetSeek
+                            showResumedBanner(at: resumeOffset)
+                        }
                     }
                 case .failed:
                     isBuffering = false
@@ -1171,6 +1261,7 @@ struct AnimePlayerView: View {
                         bufferedTime = bufEnd
                     }
                 }
+                persistCurrentWatchPosition(force: false)
                 if duration > 10 && (currentTime / duration) >= 0.85 {
                     markCurrentEpisodeComplete()
                 }
@@ -1195,6 +1286,8 @@ struct AnimePlayerView: View {
     }
 
     private func cleanupPlayer() {
+        persistCurrentWatchPosition(force: true)
+        loadedPlayerEpisodeNumber = nil
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }
@@ -1218,6 +1311,7 @@ struct AnimePlayerView: View {
         if isPlaying {
             player.pause()
             isPlaying = false
+            persistCurrentWatchPosition(force: true)
         } else {
             player.play()
             player.rate = isSpeedBoosted ? 2.0 : playbackRate
@@ -1250,9 +1344,65 @@ struct AnimePlayerView: View {
     }
 
     private func seekTo(seconds: Double) {
-        let cm = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        let clamped = max(0, seconds)
+        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
         player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = seconds
+        currentTime = clamped
+        persistCurrentWatchPosition(force: true)
+    }
+
+    private func persistCurrentWatchPosition(force: Bool) {
+        guard let activeEp = loadedPlayerEpisodeNumber,
+              player != nil,
+              !isLoading,
+              errorMessage == nil,
+              !syncedEpisodes.contains(activeEp),
+              currentTime.isFinite,
+              currentTime > 1.0 else {
+            return
+        }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastWatchSaveAt) < 5.0 {
+            return
+        }
+        lastWatchSaveAt = now
+        let epTitle = episodes.first(where: { $0.number == activeEp })?.title
+        store.watchHistory.updatePlaybackPosition(
+            item: context.item,
+            episodeNumber: activeEp,
+            episodeTitle: epTitle,
+            positionSeconds: currentTime,
+            durationSeconds: duration,
+            isDub: isDub,
+            provider: selectedProvider
+        )
+    }
+
+    private func showResumedBanner(at seconds: Double) {
+        resumeToastTask?.cancel()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            resumeToastLabel = "Resumed at \(formatTime(seconds))"
+        }
+        resumeToastTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                resumeToastLabel = nil
+            }
+        }
+    }
+
+    private func startOverFromBeginning() {
+        resumeToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            resumeToastLabel = nil
+        }
+        let cm = CMTime(seconds: 0, preferredTimescale: 600)
+        player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        currentTime = 0
+        if let alId = context.item.anilistId {
+            store.watchHistory.resetTimestamp(anilistId: alId, episodeNumber: currentEpisodeNumber)
+        }
     }
 
     private func toggleHUD() {
@@ -1361,6 +1511,14 @@ struct AnimePlayerView: View {
         guard !syncedEpisodes.contains(currentEpisodeNumber) else { return }
         syncedEpisodes.insert(currentEpisodeNumber)
         let epNum = currentEpisodeNumber
+        store.watchHistory.markEpisodeCompleted(
+            item: context.item,
+            episodeNumber: epNum,
+            episodeTitle: currentEpisodeTitle,
+            durationSeconds: duration,
+            isDub: isDub,
+            provider: selectedProvider
+        )
         Task {
             await store.completeAnimeEpisode(item: context.item, episodeNumber: epNum)
         }

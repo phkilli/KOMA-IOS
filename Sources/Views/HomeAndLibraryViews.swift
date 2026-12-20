@@ -444,7 +444,7 @@ struct LibraryView: View {
     }
 }
 
-// MARK: - Reusable Cards
+// MARK: - Reusable Cards (120Hz Scroll-Safe Editorial Surfaces)
 struct HeroMediaCard: View {
     let item: MediaItem
     let onQuickPlus: () -> Void
@@ -452,31 +452,31 @@ struct HeroMediaCard: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: 24)
-                .frame(width: 295, height: 190)
+            PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: KomaTokens.Radius.landscape)
+                .frame(width: 288, height: 174)
 
             LinearGradient(
-                colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.90)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(item.badgeText)
-                        .font(.system(size: 10, weight: .heavy))
+                        .font(.system(size: 9.5, weight: .heavy))
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.vertical, 3.5)
+                        .background(Color.black.opacity(0.68), in: Capsule())
                         .foregroundStyle(.white)
                     Spacer()
                     if let nextAir = item.nextAiringAt, let nextEp = item.nextAiringEpisode {
                         Text("Ep \(nextEp) \(nextAir, style: .relative)")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(store.selectedTheme.accentGradient, in: Capsule())
+                            .padding(.vertical, 3.5)
+                            .background(store.selectedTheme.accentColor, in: Capsule())
                             .foregroundStyle(.white)
                     }
                 }
@@ -484,46 +484,44 @@ struct HeroMediaCard: View {
                 Spacer()
 
                 HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
-                            .font(.headline.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Text(item.progressText)
-                            .font(.caption.weight(.medium))
+                            .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.white.opacity(0.82))
                     }
                     Spacer()
                     Button(action: onQuickPlus) {
                         Text(item.quickActionLabel)
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9))
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5))
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
                 }
 
-                ProgressView(value: item.progressFraction)
-                    .tint(store.selectedTheme.accentColor)
+                GeometryReader { geo in
+                    let clamped = min(max(item.progressFraction, 0.03), 1.0)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22)).frame(height: 3.5)
+                        Capsule().fill(store.selectedTheme.accentColor).frame(width: geo.size.width * clamped, height: 3.5)
+                    }
+                }
+                .frame(height: 3.5)
             }
-            .padding(14)
+            .padding(13)
         }
-        .frame(width: 295, height: 190)
+        .frame(width: 288, height: 174)
         .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: store.selectedTheme.cardBorderColors(for: .dark),
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: store.selectedTheme.isIconMatch ? 1.2 : 0.9
-                )
+            RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         )
-        .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
     }
 }
 
@@ -531,27 +529,7 @@ struct CompactPosterCard: View {
     let item: MediaItem
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .topLeading) {
-                PosterImage(urlString: item.coverURL, cornerRadius: 16)
-                    .frame(width: 126, height: 182)
-                Text(item.badgeText)
-                    .font(.system(size: 9, weight: .heavy))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .foregroundStyle(.white)
-                    .padding(8)
-            }
-            Text(item.title)
-                .font(.caption.weight(.semibold))
-                .lineLimit(2)
-                .frame(width: 126, alignment: .leading)
-                .foregroundStyle(.primary)
-            Text(item.progressText)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
+        KomaPosterCard(item: item)
     }
 }
 
@@ -560,47 +538,6 @@ struct LibraryGridCard: View {
     let onQuickPlus: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                PosterImage(urlString: item.coverURL, cornerRadius: 16)
-                    .frame(height: 220)
-                    .frame(maxWidth: .infinity)
-
-                if item.status == .current {
-                    Button(action: onQuickPlus) {
-                        Text(item.quickActionLabel)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.4), lineWidth: 0.8))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(8)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.primary)
-                HStack {
-                    Text(item.progressText)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if item.score > 0 {
-                        Label(String(format: "%.1f", Double(item.score) / 10.0), systemImage: "star.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.yellow)
-                    }
-                }
-            }
-            .padding(.horizontal, 4)
-        }
-        .padding(8)
-        .liquidGlass(cornerRadius: 20)
+        KomaLibraryCell(item: item, onQuickPlus: onQuickPlus)
     }
 }

@@ -217,7 +217,7 @@ extension Color {
     }
 }
 
-// MARK: - Theme-Aware Dynamic Ambient Backdrop
+// MARK: - Theme-Aware Dynamic Ambient Backdrop (120Hz GPU-Safe, Zero Fullscreen Image Blur)
 struct AmbientGlassBackground: View {
     let imageURL: String?
     let accentHex: String?
@@ -226,77 +226,23 @@ struct AmbientGlassBackground: View {
 
     var body: some View {
         let theme = store.selectedTheme
+        let base = KomaSurface.canvas(for: scheme, theme: theme)
 
-        theme.baseColor(for: scheme)
+        base
             .overlay {
-                if theme.usesDynamicArtwork {
-                    CachedAsyncImage(urlString: imageURL, resetOnChange: false) { image in
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .blur(radius: 78)
-                            .saturation(1.5)
-                            .opacity(theme == .prismGlass ? 0.22 : (scheme == .dark ? 0.36 : 0.24))
-                    } placeholder: {
-                        Color.clear
-                    }
-                }
-            }
-            .overlay {
-                if theme.isIconMatch {
-                    // Architectural silver glass bevel sheen matching the Koma glass icon
+                if theme != .oledNoir {
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(theme == .prismFrost ? 0.55 : 0.08),
-                            .clear,
-                            theme.tertiaryColor.opacity(theme == .prismFrost ? 0.16 : 0.08)
+                            (theme == .midnight && accentHex != nil ? Color(hex: accentHex) : theme.accentColor)
+                                .opacity(scheme == .dark ? 0.12 : 0.08),
+                            Color.clear,
+                            theme.secondaryColor.opacity(scheme == .dark ? 0.06 : 0.04)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 }
             }
-            .overlay {
-                if theme != .oledNoir {
-                    RadialGradient(
-                        colors: [
-                            (theme == .midnight ? Color(hex: accentHex) : theme.accentColor)
-                                .opacity(theme == .prismFrost ? 0.36 : 0.34),
-                            .clear
-                        ],
-                        center: theme.isIconMatch ? .topLeading : .topTrailing,
-                        startRadius: 20,
-                        endRadius: 420
-                    )
-                }
-            }
-            .overlay {
-                if theme != .oledNoir {
-                    RadialGradient(
-                        colors: [
-                            theme.secondaryColor.opacity(theme == .prismFrost ? 0.30 : 0.26),
-                            .clear
-                        ],
-                        center: theme.isIconMatch ? .center : .bottomLeading,
-                        startRadius: 25,
-                        endRadius: 380
-                    )
-                }
-            }
-            .overlay {
-                if theme.isIconMatch || theme == .neonTokyo {
-                    RadialGradient(
-                        colors: [
-                            theme.tertiaryColor.opacity(theme == .prismFrost ? 0.34 : 0.26),
-                            .clear
-                        ],
-                        center: .bottomTrailing,
-                        startRadius: 20,
-                        endRadius: 380
-                    )
-                }
-            }
-            .clipped()
             .ignoresSafeArea()
     }
 }
@@ -378,20 +324,12 @@ struct CategoryAndSortBar: View {
                                 .padding(.vertical, 8)
                                 .background(
                                     Capsule()
-                                        .fill(selected ? Color.primary : Color.clear)
-                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .fill(selected ? Color.primary : KomaSurface.elevatedCard(for: scheme, theme: store.selectedTheme))
                                 )
                                 .foregroundStyle(selected ? (scheme == .dark ? Color.black : Color.white) : Color.primary)
                                 .overlay(
                                     Capsule()
-                                        .strokeBorder(
-                                            LinearGradient(
-                                                colors: store.selectedTheme.cardBorderColors(for: scheme),
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            ),
-                                            lineWidth: 0.8
-                                        )
+                                        .strokeBorder(KomaSurface.hairline(for: scheme), lineWidth: 0.5)
                                 )
                             }
                             .buttonStyle(.plain)

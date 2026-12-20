@@ -1,6 +1,7 @@
 import SwiftUI
+import UIKit
 
-// MARK: - Dedicated Anime Hub
+// MARK: - Dedicated Anime Hub (Editorial Showcase + Local Watch Memory + 120Hz Rails)
 struct AnimeHubView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
@@ -12,9 +13,13 @@ struct AnimeHubView: View {
     @State private var showAlerts = false
     @State private var showAIAssistant = false
     @State private var playerContext: AnimePlayerLaunchContext?
+    @State private var detailToOpen: MediaItem?
     @State private var isLaunchingPlayer = false
+
     @State private var askPlayItem: MediaItem?
     @State private var askPlayEpisode: Int = 1
+    @State private var askPlayProvider: String = ""
+    @State private var askPlayDub: Bool = false
     @State private var showAskPlayerDialog = false
 
     private let gridColumns = [
@@ -22,8 +27,16 @@ struct AnimeHubView: View {
         GridItem(.flexible(), spacing: 14)
     ]
 
-    private var continueWatching: [MediaItem] {
-        store.filteredItems(status: .current, categoryOverride: .anime)
+    private var continueWatching: [MergedContinueWatchingItem] {
+        store.mergedContinueWatchingAnime
+    }
+
+    private var featuredAnimeEntry: MergedContinueWatchingItem? {
+        continueWatching.first
+    }
+
+    private var fallbackHeroAnime: MediaItem? {
+        store.seasonalAnime.first ?? store.animeRecommendations.first?.item
     }
 
     private var upcomingAnimeAirings: [ScheduleItem] {
@@ -44,29 +57,69 @@ struct AnimeHubView: View {
         NavigationStack {
             ZStack {
                 AmbientGlassBackground(
-                    imageURL: continueWatching.first?.coverURL ?? store.seasonalAnime.first?.coverURL,
-                    accentHex: continueWatching.first?.accentHex
+                    imageURL: featuredAnimeEntry?.item.coverURL ?? fallbackHeroAnime?.coverURL,
+                    accentHex: featuredAnimeEntry?.item.accentHex ?? fallbackHeroAnime?.accentHex
                 )
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         headerRow
 
+                        // Editorial Hero Showcase
+                        if let featured = featuredAnimeEntry {
+                            KomaHeroBanner(
+                                item: featured.item,
+                                eyebrow: featured.localRecord != nil ? "Continue Watching" : "Up Next",
+                                primaryLabel: featured.heroCTALabel,
+                                primaryIcon: "play.fill",
+                                subtitleInfo: featured.subtitleText,
+                                onPrimaryAction: {
+                                    Task { await launchMergedAnime(featured) }
+                                },
+                                onOpenDetail: {
+                                    detailToOpen = featured.item
+                                }
+                            )
+                        } else if let hero = fallbackHeroAnime {
+                            KomaHeroBanner(
+                                item: hero,
+                                eyebrow: "Trending This Season",
+                                primaryLabel: "Watch Ep. 1",
+                                primaryIcon: "play.fill",
+                                subtitleInfo: nil,
+                                onPrimaryAction: {
+                                    Task { await launchAnimePlayer(for: hero, episodeOverride: 1) }
+                                },
+                                onOpenDetail: {
+                                    detailToOpen = hero
+                                }
+                            )
+                        }
+
+                        // Continue Watching Rail (Local Watch Memory + AniList CURRENT)
                         if !continueWatching.isEmpty {
                             continueWatchingSection
                         }
 
+                        // Personalized Recommendations Rail
                         if !store.animeRecommendations.isEmpty {
                             recommendationsSection(
-                                title: "Because You Recently Watched",
+                                title: "Because You Watched",
                                 items: store.animeRecommendations
                             )
+                        } else if store.isLoadingRecommendations {
+                            VStack(alignment: .leading, spacing: 12) {
+                                KomaSectionHeader(title: "Because You Watched", subtitle: "Curating...")
+                                KomaSkeletonPosterRail()
+                            }
                         }
 
-                        if !upcomingAnimeAirings.isEmpty || !store.seasonalAnime.isEmpty {
+                        // Airing & Seasonal Trending
+                        if !upcomingAnimeAirings.isEmpty || !store.seasonalAnime.isEmpty || store.isLoadingDiscover {
                             airingAndTrendingSection
                         }
 
+                        // My Anime Library
                         myAnimeLibrarySection
                     }
                     .padding(.bottom, 160)
@@ -79,7 +132,7 @@ struct AnimeHubView: View {
                 }
 
                 if isLaunchingPlayer {
-                    Color.black.opacity(0.35).ignoresSafeArea()
+                    Color.black.opacity(0.38).ignoresSafeArea()
                     ProgressView("Connecting to Seanime...")
                         .padding(20)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -87,6 +140,9 @@ struct AnimeHubView: View {
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $detailToOpen) { item in
+                MediaDetailView(item: item)
+            }
             .task {
                 await store.loadDiscoverIfNeeded()
                 await store.loadRecommendationsIfNeeded()
@@ -110,7 +166,14 @@ struct AnimeHubView: View {
             .confirmationDialog("Choose Player", isPresented: $showAskPlayerDialog, titleVisibility: .visible) {
                 if let item = askPlayItem {
                     Button("Koma Player (Built-in)") {
-                        Task { await openInternalHubPlayer(for: item, targetEp: askPlayEpisode) }
+                        Task {
+                            await openInternalHubPlayer(
+                                for: item,
+                                targetEp: askPlayEpisode,
+                                preferredProvider: askPlayProvider,
+                                dub: askPlayDub
+                            )
+                        }
                     }
                     if ExternalPlayerLauncher.isInstalled(.vlc) {
                         Button("VLC") {
@@ -118,8 +181,8 @@ struct AnimeHubView: View {
                                 await store.launchExternalAnimePlayer(
                                     item: item,
                                     episodeNumber: askPlayEpisode,
-                                    preferredProvider: store.seanimeDefaultProvider,
-                                    dub: store.seanimePreferDub,
+                                    preferredProvider: askPlayProvider,
+                                    dub: askPlayDub,
                                     player: .vlc
                                 )
                             }
@@ -131,8 +194,8 @@ struct AnimeHubView: View {
                                 await store.launchExternalAnimePlayer(
                                     item: item,
                                     episodeNumber: askPlayEpisode,
-                                    preferredProvider: store.seanimeDefaultProvider,
-                                    dub: store.seanimePreferDub,
+                                    preferredProvider: askPlayProvider,
+                                    dub: askPlayDub,
                                     player: .infuse
                                 )
                             }
@@ -144,8 +207,8 @@ struct AnimeHubView: View {
                                 await store.launchExternalAnimePlayer(
                                     item: item,
                                     episodeNumber: askPlayEpisode,
-                                    preferredProvider: store.seanimeDefaultProvider,
-                                    dub: store.seanimePreferDub,
+                                    preferredProvider: askPlayProvider,
+                                    dub: askPlayDub,
                                     player: .outplayer
                                 )
                             }
@@ -160,7 +223,7 @@ struct AnimeHubView: View {
     private var headerRow: some View {
         HStack(spacing: 8) {
             Text("Anime")
-                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .font(.system(size: 32, weight: .bold, design: .rounded))
             Spacer()
             if store.isLoading {
                 ProgressView().scaleEffect(0.85)
@@ -180,18 +243,65 @@ struct AnimeHubView: View {
 
     private var continueWatchingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            hubSectionHeader("Continue Watching", subtitle: "\(continueWatching.count) watching")
+            KomaSectionHeader(
+                title: "Continue Watching",
+                subtitle: "\(continueWatching.count) active"
+            )
+
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(continueWatching.prefix(15)) { item in
-                        NavigationLink(destination: MediaDetailView(item: item)) {
-                            AnimeContinueCard(
-                                item: item,
-                                onPlay: { Task { await launchAnimePlayer(for: item) } },
-                                onQuickPlus: { Task { await store.quickIncrement(item) } }
-                            )
+                LazyHStack(spacing: 12) {
+                    ForEach(continueWatching.prefix(20)) { entry in
+                        KomaContinueCard(
+                            title: entry.item.title,
+                            badgeText: entry.localRecord?.prefersDub == true ? "ANIME · DUB" : entry.item.badgeText,
+                            imageURL: entry.item.bannerURL ?? entry.item.coverURL,
+                            progressSubtitle: entry.subtitleText,
+                            ctaText: entry.ctaText,
+                            ctaIcon: "play.fill",
+                            progressFraction: entry.progressFraction,
+                            onPrimaryTap: {
+                                Task { await launchMergedAnime(entry) }
+                            },
+                            onOpenDetail: {
+                                detailToOpen = entry.item
+                            },
+                            onQuickPlus: entry.item.isInLibrary ? {
+                                Task { await store.quickIncrement(entry.item) }
+                            } : nil
+                        )
+                        .contextMenu {
+                            Button {
+                                detailToOpen = entry.item
+                            } label: {
+                                Label("Open Details", systemImage: "info.circle")
+                            }
+
+                            if entry.item.isInLibrary {
+                                Button {
+                                    Task { await store.quickIncrement(entry.item) }
+                                } label: {
+                                    Label("+1 Episode on AniList", systemImage: "plus.circle")
+                                }
+                            }
+
+                            if let rec = entry.localRecord, rec.hasResumableLastEpisode {
+                                Button {
+                                    store.watchHistory.resetTimestamp(anilistId: entry.anilistId)
+                                    store.showToast("Reset timestamp for \(entry.item.title)")
+                                } label: {
+                                    Label("Reset Timestamp", systemImage: "arrow.counterclockwise")
+                                }
+                            }
+
+                            if entry.localRecord != nil {
+                                Button(role: .destructive) {
+                                    store.watchHistory.removeRecord(anilistId: entry.anilistId)
+                                    store.showToast("Removed from local watch history")
+                                } label: {
+                                    Label("Remove from Local History", systemImage: "trash")
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -201,42 +311,56 @@ struct AnimeHubView: View {
 
     private var airingAndTrendingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            hubSectionHeader("Airing & Trending", subtitle: "Seasonal & upcoming")
+            KomaSectionHeader(title: "Airing & Seasonal", subtitle: "Live schedule")
 
             if !upcomingAnimeAirings.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(upcomingAnimeAirings.prefix(8)) { entry in
-                            HStack(spacing: 10) {
-                                PosterImage(urlString: entry.coverURL, cornerRadius: 10)
-                                    .frame(width: 40, height: 56)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(entry.title)
-                                        .font(.caption.weight(.bold))
-                                        .lineLimit(1)
-                                    Text(entry.episodeLabel)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(store.selectedTheme.accentColor)
-                                    Text(entry.airingAt, style: .relative)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                    LazyHStack(spacing: 10) {
+                        ForEach(upcomingAnimeAirings.prefix(10)) { entry in
+                            Button {
+                                Task {
+                                    if let alId = entry.anilistId,
+                                       let fetched = await store.fetchAniListItem(id: alId) {
+                                        detailToOpen = fetched
+                                    }
                                 }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    PosterImage(urlString: entry.coverURL, cornerRadius: 9)
+                                        .frame(width: 42, height: 58)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.title)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(entry.episodeLabel)
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(store.selectedTheme.accentColor)
+                                        Text(entry.airingAt, style: .relative)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(9)
+                                .frame(width: 214, alignment: .leading)
+                                .komaEditorialCard(cornerRadius: 14)
                             }
-                            .padding(10)
-                            .frame(width: 210, alignment: .leading)
-                            .liquidGlass(cornerRadius: 16)
+                            .buttonStyle(KomaPressStyle())
                         }
                     }
                     .padding(.horizontal, 16)
                 }
             }
 
-            if !store.seasonalAnime.isEmpty {
+            if store.isLoadingDiscover && store.seasonalAnime.isEmpty {
+                KomaSkeletonPosterRail()
+            } else if !store.seasonalAnime.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(store.seasonalAnime.prefix(12)) { item in
+                    LazyHStack(spacing: 12) {
+                        ForEach(store.seasonalAnime.prefix(14)) { item in
                             NavigationLink(destination: MediaDetailView(item: item)) {
-                                CompactPosterCard(item: item)
+                                KomaPosterCard(item: item)
                             }
                             .buttonStyle(.plain)
                         }
@@ -251,7 +375,7 @@ struct AnimeHubView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("My Anime Library")
-                    .font(.title3.weight(.bold))
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
                 Spacer()
                 Menu {
                     ForEach(SortOption.allCases) { option in
@@ -262,11 +386,15 @@ struct AnimeHubView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                        Text(store.selectedSort.rawValue)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .komaEditorialCard(cornerRadius: 999)
+                    .foregroundStyle(.primary)
                 }
             }
             .padding(.horizontal, 16)
@@ -276,7 +404,8 @@ struct AnimeHubView: View {
                     ForEach([TrackStatus.current, .planning, .completed, .paused], id: \.self) { st in
                         let active = selectedStatus == st
                         Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.easeOut(duration: 0.18)) {
                                 selectedStatus = st
                             }
                         } label: {
@@ -287,7 +416,7 @@ struct AnimeHubView: View {
                                 .background(
                                     active
                                         ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                                        : AnyShapeStyle(.ultraThinMaterial),
+                                        : AnyShapeStyle(Color.primary.opacity(0.07)),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(active ? .white : .primary)
@@ -300,8 +429,9 @@ struct AnimeHubView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                TextField("Filter my anime...", text: $localSearch)
+                TextField("Search my anime...", text: $localSearch)
                     .textFieldStyle(.plain)
                 if !localSearch.isEmpty {
                     Button { localSearch = "" } label: {
@@ -309,8 +439,8 @@ struct AnimeHubView: View {
                     }
                 }
             }
-            .padding(12)
-            .liquidGlass(cornerRadius: 16)
+            .padding(11)
+            .komaEditorialCard(cornerRadius: 14)
             .padding(.horizontal, 16)
 
             if libraryItems.isEmpty {
@@ -320,10 +450,10 @@ struct AnimeHubView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
             } else {
-                LazyVGrid(columns: gridColumns, spacing: 16) {
+                LazyVGrid(columns: gridColumns, spacing: 14) {
                     ForEach(libraryItems) { item in
                         NavigationLink(destination: MediaDetailView(item: item)) {
-                            LibraryGridCard(item: item) {
+                            KomaLibraryCell(item: item) {
                                 Task { await store.quickIncrement(item) }
                             }
                         }
@@ -335,8 +465,24 @@ struct AnimeHubView: View {
         }
     }
 
-    private func launchAnimePlayer(for item: MediaItem) async {
-        guard let mediaId = item.anilistId else {
+    private func launchMergedAnime(_ entry: MergedContinueWatchingItem) async {
+        let savedDub = entry.localRecord?.prefersDub
+        let savedProv = entry.localRecord?.preferredProvider
+        await launchAnimePlayer(
+            for: entry.item,
+            episodeOverride: entry.targetEpisodeNumber,
+            dubOverride: savedDub,
+            providerOverride: savedProv
+        )
+    }
+
+    private func launchAnimePlayer(
+        for item: MediaItem,
+        episodeOverride: Int? = nil,
+        dubOverride: Bool? = nil,
+        providerOverride: String? = nil
+    ) async {
+        guard item.anilistId != nil else {
             store.showToast("Missing AniList ID for \(item.title)")
             return
         }
@@ -345,29 +491,44 @@ struct AnimeHubView: View {
             return
         }
 
-        let targetEp = max(1, item.progress + 1)
+        let localRec = store.watchHistory.record(for: item.anilistId)
+        let targetEp = episodeOverride ?? localRec?.nextTargetEpisodeNumber ?? max(1, item.progress + 1)
+        let chosenDub = dubOverride ?? localRec?.prefersDub ?? store.seanimePreferDub
+        let chosenProv = providerOverride ?? localRec?.preferredProvider ?? store.seanimeDefaultProvider
 
         switch store.defaultAnimePlayer {
         case .koma:
-            await openInternalHubPlayer(for: item, targetEp: targetEp)
+            await openInternalHubPlayer(
+                for: item,
+                targetEp: targetEp,
+                preferredProvider: chosenProv,
+                dub: chosenDub
+            )
         case .vlc, .infuse, .outplayer:
             isLaunchingPlayer = true
+            defer { isLaunchingPlayer = false }
             await store.launchExternalAnimePlayer(
                 item: item,
                 episodeNumber: targetEp,
-                preferredProvider: store.seanimeDefaultProvider,
-                dub: store.seanimePreferDub,
+                preferredProvider: chosenProv,
+                dub: chosenDub,
                 player: store.defaultAnimePlayer
             )
-            isLaunchingPlayer = false
         case .ask:
             askPlayItem = item
             askPlayEpisode = targetEp
+            askPlayProvider = chosenProv
+            askPlayDub = chosenDub
             showAskPlayerDialog = true
         }
     }
 
-    private func openInternalHubPlayer(for item: MediaItem, targetEp: Int) async {
+    private func openInternalHubPlayer(
+        for item: MediaItem,
+        targetEp: Int,
+        preferredProvider: String,
+        dub: Bool
+    ) async {
         guard let mediaId = item.anilistId else { return }
         isLaunchingPlayer = true
         defer { isLaunchingPlayer = false }
@@ -376,12 +537,12 @@ struct AnimeHubView: View {
         let fallbackResult = try? await store.seanime.fetchEpisodesWithFallback(
             config: store.seanimeConfig,
             anilistId: mediaId,
-            preferredProvider: store.seanimeDefaultProvider,
+            preferredProvider: preferredProvider.isEmpty ? store.seanimeDefaultProvider : preferredProvider,
             allProviders: store.seanimeProviders,
-            dub: store.seanimePreferDub
+            dub: dub
         )
 
-        let chosenProvider = fallbackResult?.providerId ?? store.seanimeDefaultProvider
+        let resolvedProvider = fallbackResult?.providerId ?? (preferredProvider.isEmpty ? store.seanimeDefaultProvider : preferredProvider)
         let episodes = (fallbackResult?.episodes.isEmpty == false)
             ? fallbackResult!.episodes
             : [SeanimeEpisode(number: targetEp, title: nil, image: nil, description: nil)]
@@ -394,14 +555,14 @@ struct AnimeHubView: View {
             item: item,
             episodes: episodes,
             initialEpisodeNumber: resolvedEp,
-            initialProvider: chosenProvider,
-            initialDub: store.seanimePreferDub,
+            initialProvider: resolvedProvider,
+            initialDub: dub,
             providers: store.seanimeProviders
         )
     }
 }
 
-// MARK: - Dedicated Manga & Manhwa Hub
+// MARK: - Dedicated Manga & Manhwa Hub (Editorial Showcase + 120Hz Rails)
 struct MangaHubView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
@@ -413,7 +574,7 @@ struct MangaHubView: View {
     @State private var showDownloads = false
     @State private var showAIAssistant = false
     @State private var readerContext: ReaderLaunchContext?
-    @State private var selectedDropItem: MediaItem?
+    @State private var detailToOpen: MediaItem?
     @State private var isLaunchingReader = false
 
     private let gridColumns = [
@@ -423,6 +584,10 @@ struct MangaHubView: View {
 
     private var continueReading: [MediaItem] {
         store.filteredItems(status: .current, categoryOverride: .manga)
+    }
+
+    private var featuredManga: MediaItem? {
+        continueReading.first ?? store.displayedTrendingManga.first ?? store.mangaRecommendations.first?.item
     }
 
     private var libraryItems: [MediaItem] {
@@ -436,13 +601,31 @@ struct MangaHubView: View {
         NavigationStack {
             ZStack {
                 AmbientGlassBackground(
-                    imageURL: continueReading.first?.coverURL ?? store.trendingManga.first?.coverURL,
-                    accentHex: continueReading.first?.accentHex
+                    imageURL: featuredManga?.coverURL,
+                    accentHex: featuredManga?.accentHex
                 )
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         headerRow
+
+                        if let hero = featuredManga {
+                            let isCurrent = hero.status == .current
+                            let targetCh = max(1, hero.progress + 1)
+                            KomaHeroBanner(
+                                item: hero,
+                                eyebrow: isCurrent ? "Continue Reading" : "Trending Manga & Manhwa",
+                                primaryLabel: isCurrent ? "Continue Ch. \(targetCh)" : "Read Ch. 1",
+                                primaryIcon: "book.fill",
+                                subtitleInfo: isCurrent ? hero.progressText : nil,
+                                onPrimaryAction: {
+                                    Task { await launchMangaReader(for: hero) }
+                                },
+                                onOpenDetail: {
+                                    detailToOpen = hero
+                                }
+                            )
+                        }
 
                         if !continueReading.isEmpty {
                             continueReadingSection
@@ -450,12 +633,17 @@ struct MangaHubView: View {
 
                         if !store.mangaRecommendations.isEmpty {
                             recommendationsSection(
-                                title: "Because You Recently Read",
+                                title: "Because You Read",
                                 items: store.mangaRecommendations
                             )
+                        } else if store.isLoadingRecommendations {
+                            VStack(alignment: .leading, spacing: 12) {
+                                KomaSectionHeader(title: "Because You Read", subtitle: "Curating...")
+                                KomaSkeletonPosterRail()
+                            }
                         }
 
-                        if !store.filteredMangaDrops.isEmpty || !store.displayedTrendingManga.isEmpty {
+                        if !store.filteredMangaDrops.isEmpty || !store.displayedTrendingManga.isEmpty || store.isLoadingDiscover {
                             dropsAndTrendingSection
                         }
 
@@ -471,7 +659,7 @@ struct MangaHubView: View {
                 }
 
                 if isLaunchingReader {
-                    Color.black.opacity(0.35).ignoresSafeArea()
+                    Color.black.opacity(0.38).ignoresSafeArea()
                     ProgressView("Opening reader...")
                         .padding(20)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -483,7 +671,7 @@ struct MangaHubView: View {
                 await store.loadDiscoverIfNeeded()
                 await store.loadRecommendationsIfNeeded()
             }
-            .navigationDestination(item: $selectedDropItem) { item in
+            .navigationDestination(item: $detailToOpen) { item in
                 MediaDetailView(item: item)
             }
             .sheet(isPresented: $showStudio) {
@@ -508,7 +696,7 @@ struct MangaHubView: View {
     private var headerRow: some View {
         HStack(spacing: 8) {
             Text("Manga")
-                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .font(.system(size: 32, weight: .bold, design: .rounded))
             Spacer()
             if store.isLoading {
                 ProgressView().scaleEffect(0.85)
@@ -520,7 +708,6 @@ struct MangaHubView: View {
                     ? store.selectedTheme.accentColor
                     : .primary
             ) { showDownloads = true }
-            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
             hubCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
             hubCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
             hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
@@ -531,18 +718,46 @@ struct MangaHubView: View {
 
     private var continueReadingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            hubSectionHeader("Continue Reading", subtitle: "\(continueReading.count) reading")
+            KomaSectionHeader(title: "Continue Reading", subtitle: "\(continueReading.count) reading")
+
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(continueReading.prefix(15)) { item in
-                        NavigationLink(destination: MediaDetailView(item: item)) {
-                            MangaContinueCard(
-                                item: item,
-                                onRead: { Task { await launchMangaReader(for: item) } },
-                                onQuickPlus: { Task { await store.quickIncrement(item) } }
-                            )
+                LazyHStack(spacing: 12) {
+                    ForEach(continueReading.prefix(20)) { item in
+                        let offlineCount = store.offlineChapters.chapters(for: item.id).count
+                        let subLabel = offlineCount > 0
+                            ? "\(item.progressText) • \(offlineCount) offline"
+                            : item.progressText
+
+                        KomaContinueCard(
+                            title: item.title,
+                            badgeText: item.badgeText,
+                            imageURL: item.bannerURL ?? item.coverURL,
+                            progressSubtitle: subLabel,
+                            ctaText: "Ch. \(max(1, item.progress + 1))",
+                            ctaIcon: "book.fill",
+                            progressFraction: item.progressFraction,
+                            onPrimaryTap: {
+                                Task { await launchMangaReader(for: item) }
+                            },
+                            onOpenDetail: {
+                                detailToOpen = item
+                            },
+                            onQuickPlus: {
+                                Task { await store.quickIncrement(item) }
+                            }
+                        )
+                        .contextMenu {
+                            Button {
+                                detailToOpen = item
+                            } label: {
+                                Label("Open Details", systemImage: "info.circle")
+                            }
+                            Button {
+                                Task { await store.quickIncrement(item) }
+                            } label: {
+                                Label("+1 Chapter on AniList", systemImage: "plus.circle")
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -552,55 +767,58 @@ struct MangaHubView: View {
 
     private var dropsAndTrendingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            hubSectionHeader("Latest Drops & Trending", subtitle: "MangaDex & AniList")
+            KomaSectionHeader(title: "Latest Drops & Trending", subtitle: "MangaDex & AniList")
 
             if !store.filteredMangaDrops.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(store.filteredMangaDrops.prefix(8)) { drop in
+                    LazyHStack(spacing: 10) {
+                        ForEach(store.filteredMangaDrops.prefix(10)) { drop in
                             Button {
                                 Task {
                                     if let alId = drop.anilistId,
                                        let fetched = await store.fetchAniListItem(id: alId) {
-                                        selectedDropItem = fetched
+                                        detailToOpen = fetched
                                     } else {
                                         WatchReadLauncher.openMangaDrop(drop)
                                     }
                                 }
                             } label: {
                                 HStack(spacing: 10) {
-                                    PosterImage(urlString: drop.coverURL, cornerRadius: 10)
-                                        .frame(width: 40, height: 56)
+                                    PosterImage(urlString: drop.coverURL, cornerRadius: 9)
+                                        .frame(width: 42, height: 58)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(drop.title)
                                             .font(.caption.weight(.bold))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                                         Text(drop.chapterLabel)
-                                            .font(.caption2.weight(.semibold))
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
                                             .foregroundStyle(store.selectedTheme.accentColor)
                                         Text(drop.publishedAt, style: .relative)
-                                            .font(.caption2)
+                                            .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(10)
+                                .padding(9)
                                 .frame(width: 220, alignment: .leading)
-                                .liquidGlass(cornerRadius: 16)
+                                .komaEditorialCard(cornerRadius: 14)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(KomaPressStyle())
                         }
                     }
                     .padding(.horizontal, 16)
                 }
             }
 
-            if !store.displayedTrendingManga.isEmpty {
+            if store.isLoadingDiscover && store.displayedTrendingManga.isEmpty {
+                KomaSkeletonPosterRail()
+            } else if !store.displayedTrendingManga.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(store.displayedTrendingManga.prefix(12)) { item in
+                    LazyHStack(spacing: 12) {
+                        ForEach(store.displayedTrendingManga.prefix(14)) { item in
                             NavigationLink(destination: MediaDetailView(item: item)) {
-                                CompactPosterCard(item: item)
+                                KomaPosterCard(item: item)
                             }
                             .buttonStyle(.plain)
                         }
@@ -615,7 +833,7 @@ struct MangaHubView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("My Manga Library")
-                    .font(.title3.weight(.bold))
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
                 Spacer()
                 Menu {
                     ForEach(SortOption.allCases) { option in
@@ -626,11 +844,15 @@ struct MangaHubView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                        Text(store.selectedSort.rawValue)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .komaEditorialCard(cornerRadius: 999)
+                    .foregroundStyle(.primary)
                 }
             }
             .padding(.horizontal, 16)
@@ -641,7 +863,8 @@ struct MangaHubView: View {
                     ForEach(MangaSubFilter.allCases) { sub in
                         let isSub = store.selectedMangaSubFilter == sub
                         Button {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.easeOut(duration: 0.18)) {
                                 store.selectedMangaSubFilter = sub
                             }
                         } label: {
@@ -651,7 +874,7 @@ struct MangaHubView: View {
                                 .padding(.vertical, 6)
                                 .background(
                                     Capsule()
-                                        .fill(isSub ? store.selectedTheme.accentColor.opacity(0.9) : Color.primary.opacity(0.08))
+                                        .fill(isSub ? store.selectedTheme.accentColor : Color.primary.opacity(0.07))
                                 )
                                 .foregroundStyle(isSub ? .white : .secondary)
                         }
@@ -667,7 +890,8 @@ struct MangaHubView: View {
                     ForEach([TrackStatus.current, .planning, .completed, .paused], id: \.self) { st in
                         let active = selectedStatus == st
                         Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.easeOut(duration: 0.18)) {
                                 selectedStatus = st
                             }
                         } label: {
@@ -678,7 +902,7 @@ struct MangaHubView: View {
                                 .background(
                                     active
                                         ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                                        : AnyShapeStyle(.ultraThinMaterial),
+                                        : AnyShapeStyle(Color.primary.opacity(0.07)),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(active ? .white : .primary)
@@ -691,8 +915,9 @@ struct MangaHubView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                TextField("Filter my manga...", text: $localSearch)
+                TextField("Search my manga & manhwa...", text: $localSearch)
                     .textFieldStyle(.plain)
                 if !localSearch.isEmpty {
                     Button { localSearch = "" } label: {
@@ -700,21 +925,21 @@ struct MangaHubView: View {
                     }
                 }
             }
-            .padding(12)
-            .liquidGlass(cornerRadius: 16)
+            .padding(11)
+            .komaEditorialCard(cornerRadius: 14)
             .padding(.horizontal, 16)
 
             if libraryItems.isEmpty {
-                Text("No manga in \(selectedStatus.displayName(for: .manga)).")
+                Text("No titles in \(selectedStatus.displayName(for: .manga)).")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
             } else {
-                LazyVGrid(columns: gridColumns, spacing: 16) {
+                LazyVGrid(columns: gridColumns, spacing: 14) {
                     ForEach(libraryItems) { item in
                         NavigationLink(destination: MediaDetailView(item: item)) {
-                            LibraryGridCard(item: item) {
+                            KomaLibraryCell(item: item) {
                                 Task { await store.quickIncrement(item) }
                             }
                         }
@@ -727,7 +952,6 @@ struct MangaHubView: View {
     }
 
     private func launchMangaReader(for item: MediaItem) async {
-        // 1. Check offline downloaded chapters first
         let offline = store.offlineChapters.chapters(for: item.id)
         if !offline.isEmpty && !store.suwayomiConfig.isConfigured {
             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
@@ -736,7 +960,6 @@ struct MangaHubView: View {
             return
         }
 
-        // 2. Try Suwayomi if configured
         if store.suwayomiConfig.isConfigured {
             isLaunchingReader = true
             defer { isLaunchingReader = false }
@@ -753,7 +976,7 @@ struct MangaHubView: View {
                             readerContext = ReaderLaunchContext(item: item, chapters: asc, initialIndex: 0)
                             return
                         }
-                        store.showToast("No match in Suwayomi. Open detail to match manually.")
+                        store.showToast("No match in Suwayomi. Open Details to match manually.")
                         return
                     }
                     mangaId = best.id
@@ -796,225 +1019,40 @@ struct MangaHubView: View {
     }
 }
 
-// MARK: - Shared Hub Components
+// MARK: - Shared Hub Helpers
 private func hubCircleButton(icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
+    Button {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        action()
+    } label: {
         Image(systemName: icon)
             .font(.subheadline.weight(.semibold))
             .frame(width: 36, height: 36)
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+            .komaEditorialCard(cornerRadius: 999)
             .foregroundStyle(tint)
     }
-    .buttonStyle(.plain)
-}
-
-private func hubSectionHeader(_ title: String, subtitle: String) -> some View {
-    HStack(alignment: .firstTextBaseline) {
-        Text(title)
-            .font(.title3.weight(.bold))
-        Spacer()
-        Text(subtitle)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-    }
-    .padding(.horizontal, 16)
+    .buttonStyle(KomaPressStyle())
 }
 
 @ViewBuilder
 private func recommendationsSection(title: String, items: [RecommendedMediaItem]) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-        hubSectionHeader(title, subtitle: "Personalized")
+        KomaSectionHeader(title: title, subtitle: "Personalized")
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
+            LazyHStack(spacing: 12) {
                 ForEach(items) { rec in
                     NavigationLink(destination: MediaDetailView(item: rec.item)) {
-                        RecommendationCard(rec: rec)
+                        KomaPosterCard(
+                            item: rec.item,
+                            captionOverride: rec.reason,
+                            accentCaption: true,
+                            width: 132
+                        )
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
         }
-    }
-}
-
-private struct RecommendationCard: View {
-    let rec: RecommendedMediaItem
-    @EnvironmentObject var store: KomaStore
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .topLeading) {
-                PosterImage(urlString: rec.item.coverURL, cornerRadius: 16)
-                    .frame(width: 136, height: 194)
-
-                Text(rec.item.badgeText)
-                    .font(.system(size: 9, weight: .heavy))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .foregroundStyle(.white)
-                    .padding(8)
-            }
-
-            Text(rec.item.title)
-                .font(.caption.weight(.bold))
-                .lineLimit(2)
-                .frame(width: 136, alignment: .leading)
-                .foregroundStyle(.primary)
-
-            Text(rec.reason)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(store.selectedTheme.accentColor)
-                .lineLimit(2)
-                .frame(width: 136, alignment: .leading)
-        }
-    }
-}
-
-private struct AnimeContinueCard: View {
-    let item: MediaItem
-    let onPlay: () -> Void
-    let onQuickPlus: () -> Void
-    @EnvironmentObject var store: KomaStore
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: 24)
-                .frame(width: 300, height: 192)
-
-            LinearGradient(
-                colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.9)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(item.badgeText)
-                        .font(.system(size: 10, weight: .heavy))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Button(action: onPlay) {
-                        Label("Play Ep. \(max(1, item.progress + 1))", systemImage: "play.fill")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(store.selectedTheme.accentGradient, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(item.progressText)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.82))
-                    }
-                    Spacer()
-                    Button(action: onQuickPlus) {
-                        Text("+1 Ep")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ProgressView(value: item.progressFraction)
-                    .tint(store.selectedTheme.accentColor)
-            }
-            .padding(14)
-        }
-        .frame(width: 300, height: 192)
-        .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
-    }
-}
-
-private struct MangaContinueCard: View {
-    let item: MediaItem
-    let onRead: () -> Void
-    let onQuickPlus: () -> Void
-    @EnvironmentObject var store: KomaStore
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: 24)
-                .frame(width: 300, height: 192)
-
-            LinearGradient(
-                colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.9)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(item.badgeText)
-                        .font(.system(size: 10, weight: .heavy))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Button(action: onRead) {
-                        Label("Read Ch. \(max(1, item.progress + 1))", systemImage: "book.fill")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(store.selectedTheme.accentGradient, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(item.progressText)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.82))
-                    }
-                    Spacer()
-                    Button(action: onQuickPlus) {
-                        Text("+1 Ch")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ProgressView(value: item.progressFraction)
-                    .tint(store.selectedTheme.accentColor)
-            }
-            .padding(14)
-        }
-        .frame(width: 300, height: 192)
-        .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
     }
 }

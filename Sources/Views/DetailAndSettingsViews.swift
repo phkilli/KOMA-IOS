@@ -1,8 +1,10 @@
 import SwiftUI
+import UIKit
 
-// MARK: - Media Detail Screen (Apple Music Full-Bleed Glass Style)
+// MARK: - Editorial Media Detail Screen (Stretching Artwork Header + Local Timestamp Resume)
 struct MediaDetailView: View {
     @EnvironmentObject var store: KomaStore
+    @Environment(\.colorScheme) private var scheme
     let item: MediaItem
 
     @State private var status: TrackStatus
@@ -11,6 +13,13 @@ struct MediaDetailView: View {
     @State private var relatedToOpen: MediaItem?
     @State private var showAIAssistant = false
 
+    // Direct Hero Resume Launchers
+    @State private var heroPlayerContext: AnimePlayerLaunchContext?
+    @State private var heroReaderContext: ReaderLaunchContext?
+    @State private var isLaunchingHeroMedia = false
+    @State private var showHeroAskPlayer = false
+    @State private var heroAskEpisode = 1
+
     init(item: MediaItem) {
         self.item = item
         _status = State(initialValue: item.status ?? .planning)
@@ -18,252 +27,156 @@ struct MediaDetailView: View {
         _score = State(initialValue: Double(item.score))
     }
 
+    private var liveItem: MediaItem {
+        store.library.first(where: { $0.id == item.id }) ?? item
+    }
+
+    private var localWatchRecord: LocalAnimeWatchRecord? {
+        store.watchHistory.record(for: item.anilistId)
+    }
+
+    private var primaryHeroCTA: (label: String, icon: String) {
+        switch item.category {
+        case .anime:
+            if let rec = localWatchRecord {
+                return (rec.primaryCTALabel, "play.fill")
+            }
+            return ("Watch Ep. \(max(1, progress + 1))", "play.fill")
+        case .manga:
+            return (progress > 0 ? "Continue Ch. \(progress + 1)" : "Read Ch. 1", "book.fill")
+        case .tv, .movie, .all:
+            return ("Watch Now", "play.tv.fill")
+        }
+    }
+
     var body: some View {
+        let canvasColor = KomaSurface.canvas(for: scheme, theme: store.selectedTheme)
+
         ZStack {
-            AmbientGlassBackground(imageURL: item.coverURL, accentHex: item.accentHex)
+            canvasColor.ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 20) {
-                    // Full-bleed Header Artwork
-                    ZStack(alignment: .bottomLeading) {
-                        PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: 28)
-                            .frame(height: 290)
-                            .frame(maxWidth: .infinity)
+                    stretchingHeroHeader(canvasColor: canvasColor)
 
-                        LinearGradient(
-                            colors: [.clear, Color.black.opacity(0.55), Color.black.opacity(0.92)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-
-                        HStack(alignment: .bottom, spacing: 14) {
-                            PosterImage(urlString: item.coverURL, cornerRadius: 14)
-                                .frame(width: 92, height: 132)
-                                .shadow(radius: 10)
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.badgeText)
-                                    .font(.system(size: 10, weight: .heavy))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color(hex: item.accentHex), in: Capsule())
-                                    .foregroundStyle(.white)
-
-                                Text(item.title)
-                                    .font(.title3.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(3)
-
-                                HStack(spacing: 10) {
-                                    if let year = item.year {
-                                        Text(String(year))
-                                    }
-                                    if let avg = item.averageScore, avg > 0 {
-                                        Label("\(avg)%", systemImage: "star.fill")
-                                            .foregroundStyle(.yellow)
-                                    }
-                                    Text(item.source == .anilist ? "AniList" : "Trakt · TMDB")
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.82))
-                            }
-                        }
-                        .padding(16)
-                    }
-                    .padding(.horizontal, 16)
-
-                    // Tracking Controls Glass Card
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            Text("Your Progress")
-                                .font(.headline)
-                            Spacer()
-                            Menu {
-                                ForEach(TrackStatus.allCases) { st in
-                                    Button(st.displayName(for: item.category)) {
-                                        status = st
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: status.icon)
-                                    Text(status.displayName(for: item.category))
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.caption2)
-                                }
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color.pink.opacity(0.22), in: Capsule())
-                                .foregroundStyle(.pink)
-                            }
-                        }
-
-                        if item.category != .movie {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.category == .manga ? "Chapters Read" : "Episodes Watched")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text("\(progress)" + (item.totalCount.map { " / \($0)" } ?? ""))
-                                        .font(.title3.weight(.bold))
-                                }
-                                Spacer()
-                                HStack(spacing: 10) {
-                                    Button {
-                                        if progress > 0 { progress -= 1 }
-                                    } label: {
-                                        Image(systemName: "minus")
-                                            .frame(width: 38, height: 38)
-                                            .background(.ultraThinMaterial, in: Circle())
-                                    }
-                                    Button {
-                                        progress += 1
-                                        if let total = item.totalCount, progress >= total {
-                                            status = .completed
-                                        } else if status == .planning {
-                                            status = .current
-                                        }
-                                    } label: {
-                                        Image(systemName: "plus")
-                                            .frame(width: 38, height: 38)
-                                            .background(Color(hex: item.accentHex), in: Circle())
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Rating")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(score > 0 ? String(format: "%.1f / 10", score / 10.0) : "Not rated")
-                                    .font(.subheadline.weight(.bold))
-                            }
-                            Slider(value: $score, in: 0...100, step: 5)
-                                .tint(Color(hex: item.accentHex))
-                        }
-
-                        Button {
-                            Task {
-                                await store.saveItemUpdate(
-                                    item,
-                                    status: status,
-                                    progress: progress,
-                                    score: Int(score)
-                                )
-                            }
-                        } label: {
-                            Text("Save Changes")
-                                .font(.subheadline.weight(.bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(Color(hex: item.accentHex).gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .padding(18)
-                    .liquidGlass(cornerRadius: 24)
-                    .padding(.horizontal, 16)
+                    primaryActionBlock
+                        .padding(.horizontal, 16)
 
                     if item.category == .anime {
-                        SeanimeAnimeSection(item: item)
+                        SeanimeAnimeSection(item: liveItem)
                             .padding(.horizontal, 16)
                     }
 
                     if item.category == .manga {
-                        SuwayomiMangaSection(item: item)
+                        SuwayomiMangaSection(item: liveItem)
                             .padding(.horizontal, 16)
                     }
 
-                    // Synopsis & Genres
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Overview")
-                            .font(.headline)
-                        Text(item.synopsis)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    trackingControlsCard
+                        .padding(.horizontal, 16)
 
-                        if !item.genres.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(item.genres, id: \.self) { genre in
-                                        Text(genre)
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(.ultraThinMaterial, in: Capsule())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(18)
-                    .liquidGlass(cornerRadius: 24)
-                    .padding(.horizontal, 16)
+                    synopsisAndGenresCard
+                        .padding(.horizontal, 16)
 
-                    // Relations (Sequels, Prequels, Source Manga/Manhwa/Novels)
                     if !item.relations.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Related & Source")
-                                .font(.headline)
-                                .padding(.horizontal, 16)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(item.relations) { rel in
-                                        Button {
-                                            Task {
-                                                if let fetched = await store.fetchAniListItem(id: rel.id) {
-                                                    relatedToOpen = fetched
-                                                }
-                                            }
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                PosterImage(urlString: rel.coverURL, cornerRadius: 14)
-                                                    .frame(width: 112, height: 158)
-                                                Text(rel.formattedRelation)
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(.pink)
-                                                Text(rel.title)
-                                                    .font(.caption.weight(.semibold))
-                                                    .lineLimit(2)
-                                                    .frame(width: 112, alignment: .leading)
-                                                    .foregroundStyle(.primary)
-                                            }
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                            }
-                        }
+                        relationsSection
                     }
                 }
-                .padding(.top, 8)
                 .padding(.bottom, 160)
+            }
+            .ignoresSafeArea(edges: .top)
+
+            if isLaunchingHeroMedia {
+                Color.black.opacity(0.38).ignoresSafeArea()
+                ProgressView("Preparing playback...")
+                    .padding(18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showAIAssistant = true
-                } label: {
-                    Label("Ask AI", systemImage: "sparkles")
+                HStack(spacing: 8) {
+                    if item.category == .anime || item.category == .manga {
+                        let notifying = store.isNotifying(liveItem)
+                        Button {
+                            Task { await store.toggleNotifications(for: liveItem) }
+                        } label: {
+                            Image(systemName: notifying ? "bell.fill" : "bell")
+                                .font(.caption.weight(.bold))
+                        }
+                    }
+
+                    Button {
+                        showAIAssistant = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                            Text("Ask AI")
+                        }
                         .font(.caption.weight(.bold))
+                    }
                 }
             }
         }
         .sheet(isPresented: $showAIAssistant) {
-            KomaAIAssistantView(focusedItem: item)
+            KomaAIAssistantView(focusedItem: liveItem)
                 .environmentObject(store)
+        }
+        .fullScreenCover(item: $heroPlayerContext) { ctx in
+            AnimePlayerView(context: ctx)
+                .environmentObject(store)
+        }
+        .fullScreenCover(item: $heroReaderContext) { ctx in
+            MangaReaderView(context: ctx)
+                .environmentObject(store)
+        }
+        .confirmationDialog("Choose Player", isPresented: $showHeroAskPlayer, titleVisibility: .visible) {
+            let dub = localWatchRecord?.prefersDub ?? store.seanimePreferDub
+            let prov = localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
+            Button("Koma Player (Built-in)") {
+                Task { await launchHeroInternalAnime(episodeNumber: heroAskEpisode, dub: dub, provider: prov) }
+            }
+            if ExternalPlayerLauncher.isInstalled(.vlc) {
+                Button("VLC") {
+                    Task {
+                        await store.launchExternalAnimePlayer(
+                            item: liveItem,
+                            episodeNumber: heroAskEpisode,
+                            preferredProvider: prov,
+                            dub: dub,
+                            player: .vlc
+                        )
+                    }
+                }
+            }
+            if ExternalPlayerLauncher.isInstalled(.infuse) {
+                Button("Infuse") {
+                    Task {
+                        await store.launchExternalAnimePlayer(
+                            item: liveItem,
+                            episodeNumber: heroAskEpisode,
+                            preferredProvider: prov,
+                            dub: dub,
+                            player: .infuse
+                        )
+                    }
+                }
+            }
+            if ExternalPlayerLauncher.isInstalled(.outplayer) {
+                Button("Outplayer") {
+                    Task {
+                        await store.launchExternalAnimePlayer(
+                            item: liveItem,
+                            episodeNumber: heroAskEpisode,
+                            preferredProvider: prov,
+                            dub: dub,
+                            player: .outplayer
+                        )
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
         }
         .navigationDestination(item: $relatedToOpen) { nextItem in
             MediaDetailView(item: nextItem)
@@ -279,9 +192,442 @@ struct MediaDetailView: View {
             }
         }
     }
+
+    // MARK: - Full-Bleed Stretching Parallax Header (Zero Blur, Pure 120Hz GPU Transform)
+    private func stretchingHeroHeader(canvasColor: Color) -> some View {
+        GeometryReader { geo in
+            let minY = geo.frame(in: .global).minY
+            let baseHeight: CGFloat = 340
+            let stretchedHeight = minY > 0 ? baseHeight + minY : baseHeight
+            let offsetY = minY > 0 ? -minY : 0
+
+            ZStack(alignment: .bottomLeading) {
+                PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: 0)
+                    .frame(width: geo.size.width, height: stretchedHeight)
+
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.25),
+                        Color.black.opacity(0.35),
+                        Color.black.opacity(0.85),
+                        canvasColor
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(width: geo.size.width, height: stretchedHeight)
+
+                HStack(alignment: .bottom, spacing: 14) {
+                    PosterImage(urlString: item.coverURL, cornerRadius: KomaTokens.Radius.poster)
+                        .frame(width: 96, height: 142)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                        )
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Text(item.badgeText)
+                                .font(.system(size: 9.5, weight: .heavy))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(store.selectedTheme.accentColor, in: Capsule())
+                                .foregroundStyle(.white)
+
+                            if let year = item.year {
+                                Text(String(year))
+                                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+
+                            if let avg = item.averageScore, avg > 0 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.yellow)
+                                    Text("\(avg)%")
+                                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                            }
+                        }
+
+                        Text(item.title)
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+
+                        HStack(spacing: 8) {
+                            Text(status.displayName(for: item.category))
+                                .foregroundStyle(store.selectedTheme.accentColor)
+                            Text("•")
+                                .foregroundStyle(.white.opacity(0.45))
+                            Text(liveItem.progressText)
+                                .monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+            .offset(y: offsetY)
+        }
+        .frame(height: 340)
+    }
+
+    // MARK: - Primary CTA & Quick Actions
+    private var primaryActionBlock: some View {
+        VStack(spacing: 10) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Task { await handlePrimaryHeroAction() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: primaryHeroCTA.icon)
+                        .font(.subheadline.weight(.bold))
+                    Text(primaryHeroCTA.label)
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .opacity(0.85)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(KomaPressStyle())
+
+            HStack(spacing: 10) {
+                if item.category != .movie {
+                    Button {
+                        Task { await store.quickIncrement(liveItem) }
+                    } label: {
+                        Label(liveItem.quickActionLabel, systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .komaEditorialCard(cornerRadius: 12)
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(KomaPressStyle())
+                }
+
+                Button {
+                    showAIAssistant = true
+                } label: {
+                    Label("Ask AI", systemImage: "sparkles")
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .komaEditorialCard(cornerRadius: 12)
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                }
+                .buttonStyle(KomaPressStyle())
+
+                Menu {
+                    ForEach(TrackStatus.allCases) { st in
+                        Button {
+                            status = st
+                            Task {
+                                await store.saveItemUpdate(
+                                    liveItem,
+                                    status: st,
+                                    progress: progress,
+                                    score: Int(score)
+                                )
+                            }
+                        } label: {
+                            Label(st.displayName(for: item.category), systemImage: status == st ? "checkmark" : st.icon)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: status.icon)
+                        Text(status.shortLabel)
+                    }
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .komaEditorialCard(cornerRadius: 12)
+                    .foregroundStyle(.primary)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tracking Controls Card
+    private var trackingControlsCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Tracker & Score")
+                    .font(.headline)
+                Spacer()
+                Text(item.source == .anilist ? "AniList" : "Trakt · TMDB")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            if item.category != .movie {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.category == .manga ? "Chapters Read" : "Episodes Watched")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(progress)" + (item.totalCount.map { " / \($0)" } ?? ""))
+                            .font(.title3.weight(.bold).monospacedDigit())
+                    }
+                    Spacer()
+                    HStack(spacing: 10) {
+                        Button {
+                            if progress > 0 { progress -= 1 }
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.subheadline.weight(.bold))
+                                .frame(width: 38, height: 38)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                        }
+                        Button {
+                            progress += 1
+                            if let total = item.totalCount, progress >= total {
+                                status = .completed
+                            } else if status == .planning {
+                                status = .current
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.subheadline.weight(.bold))
+                                .frame(width: 38, height: 38)
+                                .background(store.selectedTheme.accentColor, in: Circle())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Your Rating")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(score > 0 ? String(format: "%.1f / 10", score / 10.0) : "Not rated")
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                }
+                Slider(value: $score, in: 0...100, step: 5)
+                    .tint(store.selectedTheme.accentColor)
+            }
+
+            Button {
+                Task {
+                    await store.saveItemUpdate(
+                        liveItem,
+                        status: status,
+                        progress: progress,
+                        score: Int(score)
+                    )
+                }
+            } label: {
+                Text("Save to \(item.source == .anilist ? "AniList" : "Trakt")")
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(KomaPressStyle())
+        }
+        .padding(16)
+        .komaEditorialCard(cornerRadius: 18)
+    }
+
+    private var synopsisAndGenresCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Synopsis")
+                .font(.headline)
+            Text(item.synopsis)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !item.genres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(item.genres, id: \.self) { genre in
+                            Text(genre)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .komaEditorialCard(cornerRadius: 18)
+    }
+
+    private var relationsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            KomaSectionHeader(title: "Related & Source")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(item.relations) { rel in
+                        Button {
+                            Task {
+                                if let fetched = await store.fetchAniListItem(id: rel.id) {
+                                    relatedToOpen = fetched
+                                }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                PosterImage(urlString: rel.coverURL, cornerRadius: KomaTokens.Radius.poster)
+                                    .frame(width: 112, height: 164)
+                                Text(rel.formattedRelation.uppercased())
+                                    .font(.system(size: 9.5, weight: .heavy))
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                Text(rel.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(2)
+                                    .frame(width: 112, alignment: .leading)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    // MARK: - Primary Hero Launchers
+    private func handlePrimaryHeroAction() async {
+        switch item.category {
+        case .anime:
+            guard store.seanimeConfig.isConfigured else {
+                store.showToast("Configure Seanime server in Settings to stream.")
+                return
+            }
+            let targetEp: Int
+            if let rec = localWatchRecord {
+                targetEp = rec.hasResumableLastEpisode ? rec.lastEpisodeNumber : rec.nextTargetEpisodeNumber
+            } else {
+                targetEp = max(1, progress + 1)
+            }
+            let dub = localWatchRecord?.prefersDub ?? store.seanimePreferDub
+            let prov = localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
+
+            switch store.defaultAnimePlayer {
+            case .koma:
+                await launchHeroInternalAnime(episodeNumber: targetEp, dub: dub, provider: prov)
+            case .vlc, .infuse, .outplayer:
+                isLaunchingHeroMedia = true
+                defer { isLaunchingHeroMedia = false }
+                await store.launchExternalAnimePlayer(
+                    item: liveItem,
+                    episodeNumber: targetEp,
+                    preferredProvider: prov,
+                    dub: dub,
+                    player: store.defaultAnimePlayer
+                )
+            case .ask:
+                heroAskEpisode = targetEp
+                showHeroAskPlayer = true
+            }
+
+        case .manga:
+            await launchHeroMangaReader()
+
+        case .tv, .movie, .all:
+            WatchReadLauncher.open(liveItem)
+        }
+    }
+
+    private func launchHeroInternalAnime(episodeNumber: Int, dub: Bool, provider: String) async {
+        guard let mediaId = item.anilistId else { return }
+        isLaunchingHeroMedia = true
+        defer { isLaunchingHeroMedia = false }
+
+        await store.loadSeanimeProvidersIfNeeded()
+        let fallback = try? await store.seanime.fetchEpisodesWithFallback(
+            config: store.seanimeConfig,
+            anilistId: mediaId,
+            preferredProvider: provider.isEmpty ? store.seanimeDefaultProvider : provider,
+            allProviders: store.seanimeProviders,
+            dub: dub
+        )
+        let resolvedProvider = fallback?.providerId ?? (provider.isEmpty ? store.seanimeDefaultProvider : provider)
+        let eps = (fallback?.episodes.isEmpty == false)
+            ? fallback!.episodes
+            : [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
+
+        heroPlayerContext = AnimePlayerLaunchContext(
+            item: liveItem,
+            episodes: eps,
+            initialEpisodeNumber: episodeNumber,
+            initialProvider: resolvedProvider,
+            initialDub: dub,
+            providers: store.seanimeProviders
+        )
+    }
+
+    private func launchHeroMangaReader() async {
+        let offline = store.offlineChapters.chapters(for: item.id)
+        if !offline.isEmpty && !store.suwayomiConfig.isConfigured {
+            let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
+            let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
+            heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
+            return
+        }
+
+        if store.suwayomiConfig.isConfigured {
+            isLaunchingHeroMedia = true
+            defer { isLaunchingHeroMedia = false }
+
+            if let mangaId = store.suwayomiMangaId(for: item.id),
+               let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: mangaId, refreshOnline: false),
+               !fetched.isEmpty {
+                let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
+                let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
+                heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
+                return
+            }
+
+            if let matches = try? await store.searchSuwayomiManga(query: item.title),
+               let best = matches.first,
+               let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: best.id, refreshOnline: false),
+               !fetched.isEmpty {
+                store.saveSuwayomiMangaId(best.id, for: item.id)
+                let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
+                let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
+                heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
+                return
+            }
+        }
+
+        if !offline.isEmpty {
+            let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
+            heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: 0)
+        } else {
+            store.showToast("Configure Suwayomi in Settings or match chapters below.")
+        }
+    }
 }
 
-// MARK: - Settings Screen (Dark/Light Toggle + Accounts + API Keys)
+// MARK: - Settings Screen (Grouped Inset Sections + Health Dots + Local Watch History)
 struct SettingsView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
@@ -296,303 +642,365 @@ struct SettingsView: View {
     @State private var suwayomiTestMessage: String?
     @State private var suwayomiTestSuccess = false
     @State private var showDownloads = false
+    @State private var showClearHistoryConfirm = false
+
+    private var aniListHealth: KomaHealthState {
+        store.auth.aniListToken != nil ? .connected : .inactive
+    }
+
+    private var traktHealth: KomaHealthState {
+        if store.auth.traktToken != nil { return .connected }
+        if !store.tmdbApiKey.isEmpty { return .warning }
+        return .inactive
+    }
+
+    private var aiHealth: KomaHealthState {
+        if let msg = aiTestMessage, !msg.isEmpty {
+            return aiTestSuccess ? .connected : .warning
+        }
+        return store.aiConfig.isConfigured ? .connected : .warning
+    }
+
+    private var seanimeHealth: KomaHealthState {
+        if let msg = seanimeTestMessage, !msg.isEmpty {
+            return seanimeTestSuccess ? .connected : .warning
+        }
+        return store.seanimeConfig.isConfigured ? .connected : .inactive
+    }
+
+    private var suwayomiHealth: KomaHealthState {
+        if let msg = suwayomiTestMessage, !msg.isEmpty {
+            return suwayomiTestSuccess ? .connected : .warning
+        }
+        return store.suwayomiConfig.isConfigured ? .connected : .inactive
+    }
 
     var body: some View {
-        ZStack {
-            AmbientGlassBackground(imageURL: nil, accentHex: "#E84393")
+        Form {
+            Section("Appearance") {
+                Picker("Theme Mode", selection: $store.themeMode) {
+                    ForEach(AppThemeMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
 
-            Form {
-                // Appearance Switch
-                Section("Appearance") {
-                    Picker("Glass Theme", selection: $store.themeMode) {
-                        ForEach(AppThemeMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+            // AniList Connection
+            Section {
+                TextField("AniList Client ID", text: $store.aniListClientId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                if store.auth.aniListToken != nil {
+                    HStack {
+                        Label(store.auth.aniListUsername ?? "Connected", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("Sign Out", role: .destructive) {
+                            store.auth.logoutAniList()
+                            Task { await store.refreshAll() }
+                        }
+                    }
+                } else {
+                    Button {
+                        Task { await store.connectAniList() }
+                    } label: {
+                        Label("Sign in with AniList", systemImage: "person.badge.key.fill")
+                            .font(.headline)
+                    }
+                }
+            } header: {
+                sectionHeaderWithDot("AniList (Anime & Manga)", state: aniListHealth)
+            }
+
+            // Koma AI Assistant
+            Section {
+                Picker("Provider", selection: $store.aiProvider) {
+                    ForEach(KomaAIProvider.allCases) { prov in
+                        Text(prov.rawValue).tag(prov)
+                    }
+                }
+
+                switch store.aiProvider {
+                case .gemini:
+                    SecureField("Gemini API Key (AI Studio)", text: $store.geminiApiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        TextField("Model (e.g. gemini-3.5-flash-lite)", text: $store.geminiModel)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Menu("Presets") {
+                            Button("gemini-3.5-flash-lite (Fast · Default)") {
+                                store.geminiModel = "gemini-3.5-flash-lite"
+                            }
+                            Button("gemini-3.8-flash") {
+                                store.geminiModel = "gemini-3.8-flash"
+                            }
+                            Button("gemini-4-hydrogen") {
+                                store.geminiModel = "gemini-4-hydrogen"
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                    }
+
+                    Picker("Thinking Level", selection: $store.geminiThinkingLevel) {
+                        ForEach(KomaAIThinkingLevel.allCases) { level in
+                            Text(level.displayName).tag(level)
                         }
                     }
                     .pickerStyle(.segmented)
-                }
 
-                // AniList Connection
-                Section("AniList (Anime, Manga, Manhwa, Novels)") {
-                    TextField("AniList Client ID", text: $store.aniListClientId)
+                case .openAICompatible:
+                    TextField("Base URL (e.g. http://100.x.y.z:11434)", text: $store.openAIBaseURL)
+                        .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    if store.auth.aniListToken != nil {
-                        HStack {
-                            Label(store.auth.aniListUsername ?? "Connected", systemImage: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                            Spacer()
-                            Button("Sign Out", role: .destructive) {
-                                store.auth.logoutAniList()
-                                Task { await store.refreshAll() }
-                            }
+                    SecureField("API Key (Optional)", text: $store.openAIAPIKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    TextField("Model Name", text: $store.openAIModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                case .appleOnDevice:
+                    Text("Uses Apple Foundation Models on iOS 26+ when available on your device.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle("Spoiler Shield by Default", isOn: $store.aiSpoilerShieldDefault)
+
+                Button {
+                    Task {
+                        isTestingAI = true
+                        aiTestMessage = nil
+                        let started = Date()
+                        defer { isTestingAI = false }
+                        do {
+                            let reply = try await store.testAIConnection()
+                            let ms = Int(Date().timeIntervalSince(started) * 1000)
+                            aiTestSuccess = true
+                            aiTestMessage = "Connected in \(ms)ms: \(reply)"
+                        } catch {
+                            aiTestSuccess = false
+                            aiTestMessage = error.localizedDescription
                         }
-                    } else {
-                        Button {
-                            Task { await store.connectAniList() }
-                        } label: {
-                            Label("Sign in with AniList", systemImage: "person.badge.key.fill")
-                                .font(.headline)
+                    }
+                } label: {
+                    HStack {
+                        Label("Test AI Connection", systemImage: "sparkles")
+                        Spacer()
+                        if isTestingAI {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(!store.aiConfig.isConfigured || isTestingAI)
+
+                if let aiTestMessage {
+                    Text(aiTestMessage)
+                        .font(.caption)
+                        .foregroundStyle(aiTestSuccess ? .green : .red)
+                        .textSelection(.enabled)
+                }
+            } header: {
+                sectionHeaderWithDot("Koma AI Assistant", state: aiHealth)
+            }
+
+            // Seanime Server
+            Section {
+                TextField("Server URL (e.g. http://100.x.y.z:43211)", text: $store.seanimeServerURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                SecureField("Password / Auth Token (Optional)", text: $store.seanimeAuthToken)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                Toggle("Prefer Dubbed Audio", isOn: $store.seanimePreferDub)
+
+                Picker("Default Anime Player", selection: $store.defaultAnimePlayer) {
+                    ForEach(AnimePlayerPreference.allCases) { pref in
+                        Text(pref.rawValue).tag(pref)
+                    }
+                }
+
+                if !store.seanimeProviders.isEmpty {
+                    Picker("Default Provider", selection: $store.seanimeDefaultProvider) {
+                        ForEach(store.seanimeProviders) { prov in
+                            Text(prov.supportsDubAudio ? "\(prov.name) · DUB" : prov.name)
+                                .tag(prov.id)
                         }
                     }
                 }
 
-                // Trakt + TMDB Connection
-                Section("Trakt & TMDB (TV Shows & Movies)") {
-                    TextField("Trakt Client ID", text: $store.traktClientId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Trakt Client Secret", text: $store.traktClientSecret)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    TextField("TMDB API Key (v3)", text: $store.tmdbApiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    if store.auth.traktToken != nil {
-                        HStack {
-                            Label(store.auth.traktUsername ?? "Connected", systemImage: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                            Spacer()
-                            Button("Sign Out", role: .destructive) {
-                                store.auth.logoutTrakt()
-                                Task { await store.refreshAll() }
-                            }
+                Button {
+                    Task {
+                        isTestingSeanime = true
+                        seanimeTestMessage = nil
+                        defer { isTestingSeanime = false }
+                        do {
+                            let res = try await store.testSeanimeConnection()
+                            seanimeTestSuccess = true
+                            seanimeTestMessage = "Connected to Seanime v\(res.status.version) · \(res.providers.count) providers"
+                        } catch {
+                            seanimeTestSuccess = false
+                            seanimeTestMessage = error.localizedDescription
                         }
-                    } else {
-                        Button {
-                            Task { await store.connectTrakt() }
-                        } label: {
-                            Label("Sign in with Trakt", systemImage: "tv.fill")
-                                .font(.headline)
+                    }
+                } label: {
+                    HStack {
+                        Label("Test Seanime Connection", systemImage: "play.tv")
+                        Spacer()
+                        if isTestingSeanime {
+                            ProgressView()
                         }
                     }
                 }
+                .disabled(!store.seanimeConfig.isConfigured || isTestingSeanime)
 
-                if let err = store.auth.authError {
-                    Section("Auth Status") {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                if let seanimeTestMessage {
+                    Text(seanimeTestMessage)
+                        .font(.caption)
+                        .foregroundStyle(seanimeTestSuccess ? .green : .red)
+                }
+            } header: {
+                sectionHeaderWithDot("Seanime Server (Anime Streaming)", state: seanimeHealth)
+            }
+
+            // Suwayomi Server
+            Section {
+                TextField("Server URL (e.g. http://100.x.y.z:4567)", text: $store.suwayomiServerURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                TextField("Username (Optional)", text: $store.suwayomiUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                SecureField("Password (Optional)", text: $store.suwayomiPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                Button {
+                    Task {
+                        isTestingSuwayomi = true
+                        suwayomiTestMessage = nil
+                        defer { isTestingSuwayomi = false }
+                        do {
+                            let info = try await store.testSuwayomiConnection()
+                            suwayomiTestSuccess = true
+                            suwayomiTestMessage = "Connected to \(info.name) v\(info.version)"
+                        } catch {
+                            suwayomiTestSuccess = false
+                            suwayomiTestMessage = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("Test Suwayomi Connection", systemImage: "antenna.radiowaves.left.and.right")
+                        Spacer()
+                        if isTestingSuwayomi {
+                            ProgressView()
+                        }
                     }
                 }
+                .disabled(!store.suwayomiConfig.isConfigured || isTestingSuwayomi)
 
-                // Koma AI Assistant
-                Section("Koma AI Assistant") {
-                    Picker("Provider", selection: $store.aiProvider) {
-                        ForEach(KomaAIProvider.allCases) { prov in
-                            Text(prov.rawValue).tag(prov)
-                        }
-                    }
+                if let suwayomiTestMessage {
+                    Text(suwayomiTestMessage)
+                        .font(.caption)
+                        .foregroundStyle(suwayomiTestSuccess ? .green : .red)
+                }
 
-                    switch store.aiProvider {
-                    case .gemini:
-                        SecureField("Gemini API Key", text: $store.geminiApiKey)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        HStack {
-                            TextField("Model (e.g. gemini-3.8-flash)", text: $store.geminiModel)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-
-                            Menu("Presets") {
-                                Button("gemini-3.8-flash") { store.geminiModel = "gemini-3.8-flash" }
-                                Button("gemini-4-hydrogen") { store.geminiModel = "gemini-4-hydrogen" }
-                                Button("gemini-3.5-flash-lite") { store.geminiModel = "gemini-3.5-flash-lite" }
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
-
-                        Picker("Thinking Level", selection: $store.geminiThinkingLevel) {
-                            ForEach(KomaAIThinkingLevel.allCases) { level in
-                                Text(level.displayName).tag(level)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                    case .openAICompatible:
-                        TextField("Base URL (e.g. http://100.x.y.z:11434)", text: $store.openAIBaseURL)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        SecureField("API Key (Optional)", text: $store.openAIAPIKey)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        TextField("Model Name", text: $store.openAIModel)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                    case .appleOnDevice:
-                        Text("Uses Apple Foundation Models on iOS 26+ when available on your device.")
-                            .font(.caption)
+                Button {
+                    showDownloads = true
+                } label: {
+                    HStack {
+                        Label("Offline Manga Downloads", systemImage: "arrow.down.circle.fill")
+                        Spacer()
+                        Text("\(store.offlineChapters.downloadedChapters.count) ch · \(store.offlineChapters.formattedTotalSize)")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                }
+            } header: {
+                sectionHeaderWithDot("Suwayomi Server (Reader & Downloads)", state: suwayomiHealth)
+            }
 
-                    Toggle("Spoiler Shield by Default", isOn: $store.aiSpoilerShieldDefault)
-
-                    Button {
-                        Task {
-                            isTestingAI = true
-                            aiTestMessage = nil
-                            do {
-                                let reply = try await store.testAIConnection()
-                                aiTestSuccess = true
-                                aiTestMessage = "Connected: \(reply)"
-                            } catch {
-                                aiTestSuccess = false
-                                aiTestMessage = error.localizedDescription
-                            }
-                            isTestingAI = false
-                        }
-                    } label: {
-                        HStack {
-                            Label("Test AI Connection", systemImage: "sparkles")
-                            Spacer()
-                            if isTestingAI {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(!store.aiConfig.isConfigured || isTestingAI)
-
-                    if let aiTestMessage {
-                        Text(aiTestMessage)
-                            .font(.caption)
-                            .foregroundStyle(aiTestSuccess ? .green : .red)
-                    }
+            // Local Watch History
+            Section("On-Device Watch Memory") {
+                HStack {
+                    Label("Local Watch History", systemImage: "clock.arrow.circlepath")
+                    Spacer()
+                    Text("\(store.watchHistory.trackedCount) anime")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
 
-                // Seanime Server
-                Section("Seanime Server (Anime Streaming)") {
-                    TextField("Server URL (e.g. http://100.x.y.z:43211)", text: $store.seanimeServerURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Password / Auth Token (Optional)", text: $store.seanimeAuthToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Toggle("Prefer Dubbed Audio", isOn: $store.seanimePreferDub)
-
-                    Picker("Default Anime Player", selection: $store.defaultAnimePlayer) {
-                        ForEach(AnimePlayerPreference.allCases) { pref in
-                            Text(pref.rawValue).tag(pref)
-                        }
+                if store.watchHistory.trackedCount > 0 {
+                    Button("Clear Watch History", role: .destructive) {
+                        showClearHistoryConfirm = true
                     }
-
-                    if !store.seanimeProviders.isEmpty {
-                        Picker("Default Provider", selection: $store.seanimeDefaultProvider) {
-                            ForEach(store.seanimeProviders) { prov in
-                                Text(prov.supportsDubAudio ? "\(prov.name) · DUB" : prov.name)
-                                    .tag(prov.id)
-                            }
-                        }
-                    }
-
-                    Button {
-                        Task {
-                            isTestingSeanime = true
-                            seanimeTestMessage = nil
-                            do {
-                                let res = try await store.testSeanimeConnection()
-                                seanimeTestSuccess = true
-                                seanimeTestMessage = "Connected to Seanime v\(res.status.version) · \(res.providers.count) providers"
-                            } catch {
-                                seanimeTestSuccess = false
-                                seanimeTestMessage = error.localizedDescription
-                            }
-                            isTestingSeanime = false
-                        }
-                    } label: {
-                        HStack {
-                            Label("Test Seanime Connection", systemImage: "play.tv")
-                            Spacer()
-                            if isTestingSeanime {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(!store.seanimeConfig.isConfigured || isTestingSeanime)
-
-                    if let seanimeTestMessage {
-                        Text(seanimeTestMessage)
-                            .font(.caption)
-                            .foregroundStyle(seanimeTestSuccess ? .green : .red)
-                    }
-                }
-
-                // Suwayomi Server
-                Section("Suwayomi Server (Reader & Downloads)") {
-                    TextField("Server URL (e.g. http://100.x.y.z:4567)", text: $store.suwayomiServerURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    TextField("Username (Optional)", text: $store.suwayomiUsername)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Password (Optional)", text: $store.suwayomiPassword)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button {
-                        Task {
-                            isTestingSuwayomi = true
-                            suwayomiTestMessage = nil
-                            do {
-                                let info = try await store.testSuwayomiConnection()
-                                suwayomiTestSuccess = true
-                                suwayomiTestMessage = "Connected to \(info.name) v\(info.version)"
-                            } catch {
-                                suwayomiTestSuccess = false
-                                suwayomiTestMessage = error.localizedDescription
-                            }
-                            isTestingSuwayomi = false
-                        }
-                    } label: {
-                        HStack {
-                            Label("Test Suwayomi Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            Spacer()
-                            if isTestingSuwayomi {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(!store.suwayomiConfig.isConfigured || isTestingSuwayomi)
-
-                    if let suwayomiTestMessage {
-                        Text(suwayomiTestMessage)
-                            .font(.caption)
-                            .foregroundStyle(suwayomiTestSuccess ? .green : .red)
-                    }
-
-                    Button {
-                        showDownloads = true
-                    } label: {
-                        HStack {
-                            Label("Offline Downloads", systemImage: "arrow.down.circle.fill")
-                            Spacer()
-                            Text("\(store.offlineChapters.downloadedChapters.count) ch · \(store.offlineChapters.formattedTotalSize)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Section("Redirect URIs (For Developer Dashboards)") {
-                    LabeledContent("AniList", value: AppConfig.aniListRedirectURI)
-                    LabeledContent("Trakt", value: AppConfig.traktRedirectURI)
                 }
             }
-            .scrollContentBackground(.hidden)
+
+            // Trakt + TMDB Connection
+            Section {
+                TextField("Trakt Client ID", text: $store.traktClientId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                SecureField("Trakt Client Secret", text: $store.traktClientSecret)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                TextField("TMDB API Key (v3)", text: $store.tmdbApiKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                if store.auth.traktToken != nil {
+                    HStack {
+                        Label(store.auth.traktUsername ?? "Connected", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("Sign Out", role: .destructive) {
+                            store.auth.logoutTrakt()
+                            Task { await store.refreshAll() }
+                        }
+                    }
+                } else {
+                    Button {
+                        Task { await store.connectTrakt() }
+                    } label: {
+                        Label("Sign in with Trakt", systemImage: "tv.fill")
+                            .font(.headline)
+                    }
+                }
+            } header: {
+                sectionHeaderWithDot("Trakt & TMDB (TV Shows & Movies)", state: traktHealth)
+            }
+
+            if let err = store.auth.authError {
+                Section("Auth Status") {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Section("Redirect URIs (Developer Dashboards)") {
+                LabeledContent("AniList", value: AppConfig.aniListRedirectURI)
+                LabeledContent("Trakt", value: AppConfig.traktRedirectURI)
+            }
         }
         .navigationTitle("Settings")
         .toolbar {
@@ -605,10 +1013,28 @@ struct SettingsView: View {
             DownloadsSheet()
                 .environmentObject(store)
         }
+        .confirmationDialog(
+            "Clear all local episode timestamps and watch history on this iPhone?",
+            isPresented: $showClearHistoryConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Local Watch History", role: .destructive) {
+                store.watchHistory.clearAll()
+                store.showToast("Cleared local watch history")
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func sectionHeaderWithDot(_ title: String, state: KomaHealthState) -> some View {
+        HStack(spacing: 6) {
+            KomaStatusDot(state: state)
+            Text(title)
+        }
     }
 }
 
-// MARK: - Seanime Anime Streaming Section
+// MARK: - Seanime Anime Streaming Section (16:9 Stills + Local Timestamp Progress Overlay)
 private struct SeanimeAnimeSection: View {
     @EnvironmentObject var store: KomaStore
     let item: MediaItem
@@ -631,7 +1057,14 @@ private struct SeanimeAnimeSection: View {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
     }
 
+    private var localWatchRecord: LocalAnimeWatchRecord? {
+        store.watchHistory.record(for: item.anilistId)
+    }
+
     private var nextEpisodeNumber: Int {
+        if let rec = localWatchRecord {
+            return rec.hasResumableLastEpisode ? rec.lastEpisodeNumber : rec.nextTargetEpisodeNumber
+        }
         let target = currentProgress + 1
         if episodes.contains(where: { $0.number == target }) {
             return target
@@ -676,7 +1109,7 @@ private struct SeanimeAnimeSection: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Watch & Episodes")
+                    Text("Episodes")
                         .font(.headline)
                     if !selectedProvider.isEmpty {
                         Text("Seanime · \(activeProviderName) (\(isDub ? "Dub" : "Sub"))")
@@ -701,7 +1134,7 @@ private struct SeanimeAnimeSection: View {
                             .background(
                                 isDub
                                     ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                                    : AnyShapeStyle(.ultraThinMaterial),
+                                    : AnyShapeStyle(Color.primary.opacity(0.08)),
                                 in: Capsule()
                             )
                             .foregroundStyle(isDub ? .white : .primary)
@@ -726,7 +1159,7 @@ private struct SeanimeAnimeSection: View {
                             Image(systemName: "server.rack")
                                 .font(.caption.weight(.bold))
                                 .frame(width: 28, height: 28)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .background(Color.primary.opacity(0.08), in: Circle())
                         }
                     }
 
@@ -736,40 +1169,14 @@ private struct SeanimeAnimeSection: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.bold))
                             .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .background(Color.primary.opacity(0.08), in: Circle())
                     }
                     .disabled(isLoading)
                 }
             }
 
-            if store.seanimeConfig.isConfigured && item.anilistId != nil {
-                Button {
-                    launchPlayer(episodeNumber: nextEpisodeNumber)
-                } label: {
-                    HStack {
-                        Image(systemName: "play.fill")
-                        Text("Watch Ep. \(nextEpisodeNumber)")
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.bold))
-                    }
-                    .font(.subheadline.weight(.bold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-            }
-
             if isLoading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Loading episodes from Seanime...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 6)
+                KomaSkeletonEpisodeList(count: 4)
             } else if !store.seanimeConfig.isConfigured {
                 Text("Configure your Seanime server in Settings to stream episodes directly in Koma.")
                     .font(.caption)
@@ -779,7 +1186,6 @@ private struct SeanimeAnimeSection: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if !episodes.isEmpty {
-                // Search, Sort & Spoiler-Blur Controls
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -836,7 +1242,7 @@ private struct SeanimeAnimeSection: View {
                                     selectedRangeIndex = idx
                                 } label: {
                                     Text(episodeRanges[idx].label)
-                                        .font(.caption2.weight(.bold))
+                                        .font(.caption2.weight(.bold).monospacedDigit())
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(
@@ -860,10 +1266,17 @@ private struct SeanimeAnimeSection: View {
                 }
             }
         }
-        .padding(18)
-        .liquidGlass(cornerRadius: 24)
+        .padding(16)
+        .komaEditorialCard(cornerRadius: 18)
         .task(id: item.id) {
-            isDub = store.seanimePreferDub
+            if let saved = store.watchHistory.record(for: item.anilistId) {
+                isDub = saved.prefersDub
+                if let savedProv = saved.preferredProvider, !savedProv.isEmpty {
+                    selectedProvider = savedProv
+                }
+            } else {
+                isDub = store.seanimePreferDub
+            }
             await store.loadSeanimeProvidersIfNeeded()
             if selectedProvider.isEmpty {
                 selectedProvider = store.seanimeDefaultProvider
@@ -901,7 +1314,8 @@ private struct SeanimeAnimeSection: View {
     }
 
     private func episodeRow(_ ep: SeanimeEpisode) -> some View {
-        let watched = ep.number <= currentProgress
+        let localEp = store.watchHistory.episodeProgress(anilistId: item.anilistId, episodeNumber: ep.number)
+        let watched = ep.number <= currentProgress || (localEp?.isCompleted == true)
         let rich = richMetadata[ep.number]
         let thumbURL = rich?.thumbnailURL ?? ep.image ?? item.bannerURL ?? item.coverURL
         let epTitle = (rich?.title?.isEmpty == false ? rich?.title : ep.title) ?? "Episode \(ep.number)"
@@ -909,22 +1323,63 @@ private struct SeanimeAnimeSection: View {
 
         return HStack(spacing: 12) {
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 launchPlayer(episodeNumber: ep.number)
             } label: {
                 HStack(spacing: 12) {
                     ZStack(alignment: .bottomLeading) {
-                        PosterImage(urlString: thumbURL, cornerRadius: 10)
-                            .frame(width: 112, height: 64)
-                            .blur(radius: shouldBlur ? 8 : 0)
-                            .clipped()
+                        Group {
+                            if shouldBlur {
+                                PosterImage(urlString: thumbURL, cornerRadius: 10)
+                                    .frame(width: 116, height: 66)
+                                    .blur(radius: 8)
+                            } else {
+                                PosterImage(urlString: thumbURL, cornerRadius: 10)
+                                    .frame(width: 116, height: 66)
+                            }
+                        }
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                        Text("E\(ep.number)")
-                            .font(.system(size: 10, weight: .heavy).monospacedDigit())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.75), in: Capsule())
-                            .foregroundStyle(.white)
-                            .padding(5)
+                        HStack(spacing: 4) {
+                            Text("E\(ep.number)")
+                                .font(.system(size: 10, weight: .heavy).monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.76), in: Capsule())
+                                .foregroundStyle(.white)
+
+                            Spacer(minLength: 2)
+
+                            if let localEp, localEp.hasResumableOffset {
+                                Text(LocalAnimeWatchRecord.formatTimestamp(localEp.positionSeconds))
+                                    .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(store.selectedTheme.accentColor, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .padding(.horizontal, 5)
+                        .padding(.bottom, (localEp != nil && localEp!.progressFraction > 0) ? 6 : 5)
+
+                        if let localEp, localEp.progressFraction > 0 {
+                            VStack {
+                                Spacer()
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Rectangle()
+                                            .fill(Color.black.opacity(0.5))
+                                        Rectangle()
+                                            .fill(watched ? Color.green : store.selectedTheme.accentColor)
+                                            .frame(width: geo.size.width * localEp.progressFraction)
+                                    }
+                                }
+                                .frame(height: 3)
+                            }
+                            .frame(width: 116, height: 66)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -941,14 +1396,20 @@ private struct SeanimeAnimeSection: View {
                         }
 
                         HStack(spacing: 6) {
-                            if let mins = rich?.runtimeMinutes, mins > 0 {
-                                Text("\(mins)m")
-                            }
-                            if let air = rich?.airDate, !air.isEmpty {
-                                Text(air)
+                            if let localEp, localEp.hasResumableOffset {
+                                Text("Resume at \(LocalAnimeWatchRecord.formatTimestamp(localEp.positionSeconds))")
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                    .fontWeight(.semibold)
+                            } else {
+                                if let mins = rich?.runtimeMinutes, mins > 0 {
+                                    Text("\(mins)m")
+                                }
+                                if let air = rich?.airDate, !air.isEmpty {
+                                    Text(air)
+                                }
                             }
                         }
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     }
@@ -994,7 +1455,23 @@ private struct SeanimeAnimeSection: View {
                 } label: {
                     Label("Copy Stream URL", systemImage: "doc.on.doc")
                 }
+                if let localEp, localEp.hasResumableOffset, let alId = item.anilistId {
+                    Button {
+                        store.watchHistory.resetTimestamp(anilistId: alId, episodeNumber: ep.number)
+                        store.showToast("Reset Ep. \(ep.number) timestamp")
+                    } label: {
+                        Label("Reset Timestamp", systemImage: "arrow.counterclockwise")
+                    }
+                }
                 Button {
+                    store.watchHistory.markEpisodeCompleted(
+                        item: item,
+                        episodeNumber: ep.number,
+                        episodeTitle: ep.title,
+                        durationSeconds: localEp?.durationSeconds ?? 0,
+                        isDub: isDub,
+                        provider: selectedProvider
+                    )
                     Task { await store.completeAnimeEpisode(item: item, episodeNumber: ep.number) }
                 } label: {
                     Label("Mark Watched", systemImage: "checkmark.circle")
@@ -1008,7 +1485,7 @@ private struct SeanimeAnimeSection: View {
             }
         }
         .padding(8)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func launchPlayer(episodeNumber: Int) {
@@ -1077,6 +1554,14 @@ private struct SeanimeAnimeSection: View {
             if selectedProvider != result.providerId {
                 selectedProvider = result.providerId
             }
+
+            // Auto-jump range filter to user's next episode
+            if !episodeRanges.isEmpty {
+                let nextEp = nextEpisodeNumber
+                if let rIdx = episodeRanges.firstIndex(where: { $0.range.contains(nextEp) }) {
+                    selectedRangeIndex = rIdx
+                }
+            }
         } catch {
             episodes = []
             errorMessage = error.localizedDescription
@@ -1086,7 +1571,7 @@ private struct SeanimeAnimeSection: View {
     }
 }
 
-// MARK: - Suwayomi Reader & Chapters Section
+// MARK: - Suwayomi Reader & Chapters Section (120Hz Typographic Cards)
 private struct SuwayomiMangaSection: View {
     @EnvironmentObject var store: KomaStore
     let item: MediaItem
@@ -1099,6 +1584,26 @@ private struct SuwayomiMangaSection: View {
     @State private var selectedRangeIndex = 0
     @State private var showMatchPicker = false
     @State private var readerContext: ReaderLaunchContext?
+
+    private var offlineRecords: [DownloadedChapterRecord] {
+        store.offlineChapters.chapters(for: item.id)
+    }
+
+    private var effectiveChaptersDescending: [SuwayomiChapter] {
+        if !chapters.isEmpty {
+            return chapters
+        }
+        return offlineRecords.map { $0.asSuwayomiChapter }
+    }
+
+    private var ascendingChapters: [SuwayomiChapter] {
+        effectiveChaptersDescending.sorted {
+            if $0.chapterNumber != $1.chapterNumber {
+                return $0.chapterNumber < $1.chapterNumber
+            }
+            return $0.id < $1.id
+        }
+    }
 
     private var chapterRanges: [(label: String, slice: ArraySlice<SuwayomiChapter>)] {
         let sorted = sortDescending ? effectiveChaptersDescending : ascendingChapters
@@ -1124,37 +1629,11 @@ private struct SuwayomiMangaSection: View {
         return sorted
     }
 
-    private var offlineRecords: [DownloadedChapterRecord] {
-        store.offlineChapters.chapters(for: item.id)
-    }
-
-    private var effectiveChaptersDescending: [SuwayomiChapter] {
-        if !chapters.isEmpty {
-            return chapters
-        }
-        return offlineRecords.map { $0.asSuwayomiChapter }
-    }
-
-    private var ascendingChapters: [SuwayomiChapter] {
-        effectiveChaptersDescending.sorted {
-            if $0.chapterNumber != $1.chapterNumber {
-                return $0.chapterNumber < $1.chapterNumber
-            }
-            return $0.id < $1.id
-        }
-    }
-
-    private var nextChapterToRead: SuwayomiChapter? {
-        let currentProg = store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
-        let unread = ascendingChapters.first { $0.chapterNumber > Double(currentProg) && !$0.isRead }
-        return unread ?? ascendingChapters.first
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Reader & Chapters")
+                    Text("Chapters")
                         .font(.headline)
                     if let matchedManga {
                         Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
@@ -1177,7 +1656,7 @@ private struct SuwayomiMangaSection: View {
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Color.primary.opacity(0.08), in: Capsule())
 
                     Button {
                         Task { await loadChapters(refreshOnline: true) }
@@ -1185,40 +1664,18 @@ private struct SuwayomiMangaSection: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.bold))
                             .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .background(Color.primary.opacity(0.08), in: Circle())
                     }
                     .disabled(isLoading)
                 }
             }
 
-            if let nextCh = nextChapterToRead {
-                Button {
-                    openChapter(nextCh)
-                } label: {
-                    HStack {
-                        Image(systemName: "book.fill")
-                        Text("Read Ch. \(nextCh.formattedChapterNumber)")
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.bold))
-                    }
-                    .font(.subheadline.weight(.bold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-            }
-
             if isLoading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Loading chapters from Suwayomi...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        KomaShimmerBlock(height: 46, cornerRadius: 12)
+                    }
                 }
-                .padding(.vertical, 6)
             } else if !store.suwayomiConfig.isConfigured && offlineRecords.isEmpty {
                 Text("Configure your Suwayomi server in Settings to read and download chapters.")
                     .font(.caption)
@@ -1240,7 +1697,7 @@ private struct SuwayomiMangaSection: View {
             if !effectiveChaptersDescending.isEmpty {
                 HStack {
                     Text("\(effectiveChaptersDescending.count) Chapters")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
@@ -1267,7 +1724,7 @@ private struct SuwayomiMangaSection: View {
                                     selectedRangeIndex = idx
                                 } label: {
                                     Text(chapterRanges[idx].label)
-                                        .font(.caption2.weight(.bold))
+                                        .font(.caption2.weight(.bold).monospacedDigit())
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(
@@ -1291,8 +1748,8 @@ private struct SuwayomiMangaSection: View {
                 }
             }
         }
-        .padding(18)
-        .liquidGlass(cornerRadius: 24)
+        .padding(16)
+        .komaEditorialCard(cornerRadius: 18)
         .task(id: item.id) {
             if store.suwayomiConfig.isConfigured && chapters.isEmpty {
                 await loadChapters(refreshOnline: false)
@@ -1322,6 +1779,7 @@ private struct SuwayomiMangaSection: View {
 
         HStack(spacing: 12) {
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 openChapter(ch)
             } label: {
                 HStack(spacing: 10) {
@@ -1333,7 +1791,7 @@ private struct SuwayomiMangaSection: View {
                         .background(
                             ch.isRead
                                 ? Color.primary.opacity(0.06)
-                                : store.selectedTheme.accentColor.opacity(0.18),
+                                : store.selectedTheme.accentColor.opacity(0.16),
                             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                         )
                         .foregroundStyle(ch.isRead ? Color.secondary : store.selectedTheme.accentColor)
@@ -1359,7 +1817,7 @@ private struct SuwayomiMangaSection: View {
                                 Text("· \(ch.pageCount)p")
                             }
                         }
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     }
@@ -1405,7 +1863,7 @@ private struct SuwayomiMangaSection: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contextMenu {
             Button {
                 openChapter(ch)
@@ -1546,7 +2004,7 @@ private struct SuwayomiMatchPickerSheet: View {
                                                     .foregroundStyle(.green)
                                             }
                                         }
-                                        .font(.caption)
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                     }
                                 }
@@ -1571,11 +2029,11 @@ private struct SuwayomiMatchPickerSheet: View {
     private func runSearch() async {
         isSearching = true
         errorMessage = nil
+        defer { isSearching = false }
         do {
             results = try await store.searchSuwayomiManga(query: query)
         } catch {
             errorMessage = error.localizedDescription
         }
-        isSearching = false
     }
 }

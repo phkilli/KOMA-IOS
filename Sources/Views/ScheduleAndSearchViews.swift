@@ -276,7 +276,7 @@ struct ScheduleView: View {
             }
         }
         .padding(10)
-        .liquidGlass(cornerRadius: 18)
+        .komaEditorialCard(cornerRadius: 16)
         .contextMenu {
             Button {
                 WatchReadLauncher.openMangaDrop(drop)
@@ -411,7 +411,7 @@ struct ScheduleView: View {
             }
         }
         .padding(10)
-        .liquidGlass(cornerRadius: 18)
+        .komaEditorialCard(cornerRadius: 16)
     }
 
     private func dayHeader(_ date: Date) -> String {
@@ -553,8 +553,8 @@ struct SearchView: View {
                 }
             }
         }
-        .padding(14)
-        .liquidGlass(cornerRadius: 18)
+        .padding(13)
+        .komaEditorialCard(cornerRadius: 16)
         .padding(.horizontal, 16)
     }
 
@@ -720,56 +720,19 @@ struct SearchView: View {
             }
         }
         .padding(10)
-        .liquidGlass(cornerRadius: 18)
+        .komaEditorialCard(cornerRadius: 16)
     }
 }
 
 private struct DiscoverPosterCard: View {
     let item: MediaItem
-    @EnvironmentObject var store: KomaStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .topLeading) {
-                PosterImage(urlString: item.coverURL, cornerRadius: 16)
-                    .frame(width: 128, height: 184)
-
-                HStack {
-                    Text(item.badgeText)
-                        .font(.system(size: 9, weight: .heavy))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.white)
-                    Spacer()
-                    if let avg = item.averageScore, avg > 0 {
-                        Text("\(avg)%")
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.6), in: Capsule())
-                            .foregroundStyle(.yellow)
-                    }
-                }
-                .padding(7)
-            }
-            .frame(width: 128, height: 184)
-
-            Text(item.title)
-                .font(.caption.weight(.semibold))
-                .lineLimit(2)
-                .frame(width: 128, alignment: .leading)
-                .foregroundStyle(.primary)
-
-            if let status = item.status {
-                Text(status.displayName(for: item.category))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(store.selectedTheme.accentColor)
-            } else if let year = item.year {
-                Text(String(year))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
+        KomaPosterCard(
+            item: item,
+            captionOverride: item.status?.displayName(for: item.category) ?? item.year.map(String.init),
+            accentCaption: item.status != nil,
+            width: 128
+        )
     }
 }

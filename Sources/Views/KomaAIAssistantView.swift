@@ -9,8 +9,10 @@ struct KomaAIAssistantView: View {
 
     @State private var messages: [KomaAIChatMessage] = []
     @State private var inputText = ""
-    @State private var isSending = false
+    @State private var isStreaming = false
+    @State private var streamingTask: Task<Void, Never>?
     @State private var errorMessage: String?
+    @State private var lastFailedPrompt: String?
     @State private var spoilerShield = true
     @State private var selectedRecommendedItem: MediaItem?
     @State private var isResolvingTitle = false
@@ -41,7 +43,7 @@ struct KomaAIAssistantView: View {
                 )
 
                 VStack(spacing: 0) {
-                    headerBanner
+                    statusHeaderBar
 
                     ScrollViewReader { proxy in
                         ScrollView(showsIndicators: false) {
@@ -51,55 +53,55 @@ struct KomaAIAssistantView: View {
                                 }
 
                                 if messages.isEmpty {
-                                    starterSection
+                                    starterHeroSection
                                 } else {
                                     ForEach(messages) { msg in
-                                        messageBubble(msg)
+                                        messageRow(msg)
                                             .id(msg.id)
                                     }
                                 }
 
-                                if isSending {
+                                if isStreaming && (messages.last?.role != .assistant || messages.last?.displayText.isEmpty == true) {
                                     HStack(spacing: 10) {
                                         ProgressView()
                                             .tint(store.selectedTheme.accentColor)
-                                        Text("Thinking...")
+                                            .scaleEffect(0.85)
+                                        Text("Thinking with \(store.aiConfig.activeModelDisplay)...")
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(.secondary)
                                         Spacer()
                                     }
                                     .padding(14)
-                                    .liquidGlass(cornerRadius: 18)
-                                    .id("typing-indicator")
+                                    .komaEditorialCard(cornerRadius: 16)
+                                    .id("thinking-bar")
                                 }
 
                                 if let errorMessage {
-                                    Text(errorMessage)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(12)
-                                        .liquidGlass(cornerRadius: 14)
+                                    diagnosticErrorCard(errorMessage)
+                                        .id("error-card")
                                 }
                             }
                             .padding(.horizontal, 16)
-                            .padding(.top, 12)
-                            .padding(.bottom, 20)
+                            .padding(.top, 14)
+                            .padding(.bottom, 22)
                         }
                         .onChange(of: messages.count) { _, _ in
-                            if let lastId = messages.last?.id {
-                                withAnimation(.easeOut(duration: 0.25)) {
-                                    proxy.scrollTo(lastId, anchor: .bottom)
-                                }
-                            }
+                            scrollToBottom(proxy: proxy)
                         }
+                        .onChange(of: messages.last?.displayText) { _, _ in
+                            scrollToBottom(proxy: proxy)
+                        }
+                    }
+
+                    if messages.isEmpty && store.aiConfig.isConfigured {
+                        horizontalStarterStrip
                     }
 
                     composerBar
                 }
 
                 if isResolvingTitle {
-                    Color.black.opacity(0.28).ignoresSafeArea()
+                    Color.black.opacity(0.32).ignoresSafeArea()
                     ProgressView("Opening title...")
                         .padding(18)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -111,14 +113,19 @@ struct KomaAIAssistantView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     if !messages.isEmpty {
                         Button("Clear") {
+                            stopStreaming()
                             messages.removeAll()
                             errorMessage = nil
+                            lastFailedPrompt = nil
                         }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button("Done") {
+                        stopStreaming()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .navigationDestination(item: $selectedRecommendedItem) { item in
@@ -127,25 +134,36 @@ struct KomaAIAssistantView: View {
             .onAppear {
                 spoilerShield = store.aiSpoilerShieldDefault
             }
+            .onDisappear {
+                stopStreaming()
+            }
         }
     }
 
-    private var headerBanner: some View {
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        if let lastId = messages.last?.id {
+            proxy.scrollTo(lastId, anchor: .bottom)
+        }
+    }
+
+    private var statusHeaderBar: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+            KomaStatusDot(state: store.aiConfig.isConfigured ? .connected : .warning)
+
+            VStack(alignment: .leading, spacing: 1) {
                 if let focused = focusedItem {
                     Text(focused.title)
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                     Text("\(focused.progressText) · \(store.aiConfig.activeModelDisplay)")
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text("AniList-Grounded Assistant")
+                    Text("AniList Taste Engine")
                         .font(.caption.weight(.bold))
-                    Text("\(store.library.filter { $0.source == .anilist }.count) titles in context · \(store.aiConfig.activeModelDisplay)")
-                        .font(.caption2)
+                    Text("\(store.library.filter { $0.source == .anilist }.count) titles · \(store.aiConfig.activeModelDisplay)")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -183,32 +201,42 @@ struct KomaAIAssistantView: View {
 
     private var notConfiguredCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("API Key Needed", systemImage: "key.fill")
+            Label("Gemini API Key Required", systemImage: "key.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(store.selectedTheme.accentColor)
-            Text("Add your Google Gemini API key (or OpenAI-compatible endpoint) in Settings → Koma AI Assistant to start chatting.")
+            Text("Open Settings → Koma AI Assistant and paste your Google AI Studio key (defaults to ultra-fast gemini-3.5-flash-lite).")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .liquidGlass(cornerRadius: 18)
+        .komaEditorialCard(cornerRadius: 16)
     }
 
-    private var starterSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(focusedItem == nil ? "Ask about your taste or get picks" : "Ask safely about this title")
-                .font(.subheadline.weight(.semibold))
+    private var starterHeroSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(focusedItem == nil ? "What are we watching or reading next?" : "Ask anything about \(focusedItem?.title ?? "this title")")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                Text(
+                    focusedItem == nil
+                        ? "Grounded in your live AniList scores, active progress, and favorite genres."
+                        : (spoilerShield
+                            ? "Spoiler Shield is active — answers strictly stop at \(focusedItem?.progressText ?? "your progress")."
+                            : "Spoiler Shield is off — full story discussion enabled.")
+                )
+                .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.top, 8)
+            }
+            .padding(.top, 10)
 
             ForEach(starterPrompts, id: \.self) { prompt in
                 Button {
                     send(text: prompt)
                 } label: {
-                    HStack {
+                    HStack(spacing: 10) {
                         Image(systemName: "sparkles")
-                            .font(.caption)
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(store.selectedTheme.accentColor)
                         Text(prompt)
                             .font(.subheadline.weight(.medium))
@@ -220,16 +248,39 @@ struct KomaAIAssistantView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(14)
-                    .liquidGlass(cornerRadius: 16)
+                    .komaEditorialCard(cornerRadius: 14)
                 }
-                .buttonStyle(.plain)
-                .disabled(isSending || !store.aiConfig.isConfigured)
+                .buttonStyle(KomaPressStyle())
+                .disabled(isStreaming || !store.aiConfig.isConfigured)
             }
         }
     }
 
+    private var horizontalStarterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(starterPrompts, id: \.self) { prompt in
+                    Button {
+                        send(text: prompt)
+                    } label: {
+                        Text(prompt)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .komaEditorialCard(cornerRadius: 999)
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStreaming)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+
     @ViewBuilder
-    private func messageBubble(_ msg: KomaAIChatMessage) -> some View {
+    private func messageRow(_ msg: KomaAIChatMessage) -> some View {
         if msg.role == .user {
             HStack {
                 Spacer(minLength: 48)
@@ -240,8 +291,8 @@ struct KomaAIAssistantView: View {
                     .padding(.vertical, 10)
                     .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
+        } else if !msg.displayText.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
                 Text(.init(msg.displayText))
                     .font(.subheadline)
                     .foregroundStyle(.primary)
@@ -249,34 +300,73 @@ struct KomaAIAssistantView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !msg.recommendedTitles.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(msg.recommendedTitles, id: \.self) { title in
-                                Button {
-                                    openTitle(title)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "sparkle.magnifyingglass")
-                                            .font(.caption2)
-                                        Text(title)
-                                            .font(.caption.weight(.bold))
-                                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("MENTIONED TITLES")
+                            .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                            .tracking(0.5)
+                            .foregroundStyle(.secondary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(msg.recommendedTitles, id: \.self) { title in
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        openTitle(title)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "play.square.stack.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(store.selectedTheme.accentColor)
+                                            Text(title)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(store.selectedTheme.accentColor.opacity(0.14), in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(store.selectedTheme.accentColor.opacity(0.35), lineWidth: 0.5)
+                                        )
                                     }
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
-                                    .overlay(Capsule().strokeBorder(store.selectedTheme.accentColor.opacity(0.45), lineWidth: 0.8))
-                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                    .buttonStyle(KomaPressStyle())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
             }
             .padding(14)
-            .liquidGlass(cornerRadius: 20)
+            .komaEditorialCard(cornerRadius: 18)
         }
+    }
+
+    private func diagnosticErrorCard(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Request Failed", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.red)
+                Spacer()
+                if let retryPrompt = lastFailedPrompt {
+                    Button("Retry") {
+                        send(text: retryPrompt, isRetry: true)
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(store.selectedTheme.accentColor)
+                }
+            }
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .komaEditorialCard(cornerRadius: 14)
     }
 
     private var composerBar: some View {
@@ -290,31 +380,41 @@ struct KomaAIAssistantView: View {
             .textFieldStyle(.plain)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-            )
+            .komaEditorialCard(cornerRadius: 20)
             .onSubmit {
                 sendCurrentInput()
             }
 
-            Button {
-                sendCurrentInput()
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.subheadline.weight(.bold))
-                    .frame(width: 40, height: 40)
-                    .background(
-                        canSend
-                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                            : AnyShapeStyle(Color.primary.opacity(0.12)),
-                        in: Circle()
-                    )
-                    .foregroundStyle(canSend ? .white : .secondary)
+            if isStreaming {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    stopStreaming()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 40, height: 40)
+                        .background(Color.red.opacity(0.88), in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    sendCurrentInput()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 40, height: 40)
+                        .background(
+                            canSend
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.12)),
+                            in: Circle()
+                        )
+                        .foregroundStyle(canSend ? .white : .secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -322,55 +422,105 @@ struct KomaAIAssistantView: View {
     }
 
     private var canSend: Bool {
-        !isSending
+        !isStreaming
             && store.aiConfig.isConfigured
             && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func stopStreaming() {
+        streamingTask?.cancel()
+        streamingTask = nil
+        isStreaming = false
+    }
+
     private func sendCurrentInput() {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isStreaming else { return }
         inputText = ""
         send(text: trimmed)
     }
 
-    private func send(text: String) {
-        guard !isSending else { return }
+    private func send(text: String, isRetry: Bool = false) {
+        guard !isStreaming else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         errorMessage = nil
+        lastFailedPrompt = nil
 
-        let userMsg = KomaAIChatMessage(role: .user, displayText: text)
-        messages.append(userMsg)
-        isSending = true
+        if !isRetry {
+            let userMsg = KomaAIChatMessage(role: .user, displayText: text)
+            messages.append(userMsg)
+        } else if messages.last?.role != .user {
+            messages.append(KomaAIChatMessage(role: .user, displayText: text))
+        }
 
-        let historySnapshot = messages
+        let historyForRequest = messages
+        let placeholderId = UUID()
+        messages.append(KomaAIChatMessage(id: placeholderId, role: .assistant, displayText: ""))
+        isStreaming = true
+
+        let configSnapshot = store.aiConfig
         let systemPrompt = KomaAIContextBuilder.buildSystemPrompt(
             library: store.library,
             focusedItem: focusedItem,
             spoilerShield: spoilerShield
         )
+        let aiService = store.aiService
 
-        Task {
+        streamingTask = Task {
+            defer {
+                isStreaming = false
+                streamingTask = nil
+            }
+
             do {
-                let reply = try await store.aiService.sendMessage(
-                    config: store.aiConfig,
+                let finalReply = try await aiService.streamMessage(
+                    config: configSnapshot,
                     systemInstruction: systemPrompt,
-                    history: historySnapshot
+                    history: historyForRequest,
+                    onPartialText: { partial in
+                        await MainActor.run {
+                            if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
+                                messages[idx].displayText = partial
+                            }
+                        }
+                    }
                 )
+
+                if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
+                    messages[idx] = KomaAIChatMessage(
+                        id: placeholderId,
+                        role: .assistant,
+                        displayText: finalReply.displayText,
+                        recommendedTitles: finalReply.recommendedTitles,
+                        rawGeminiPartsJSON: finalReply.rawGeminiPartsJSON
+                    )
+                }
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                messages.append(reply)
+            } catch is CancellationError {
+                // Keep whatever partial text already streamed; remove empty placeholder if stopped before first token
+                if let idx = messages.firstIndex(where: { $0.id == placeholderId }),
+                   messages[idx].displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.remove(at: idx)
+                } else if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
+                    let parsed = aiService.parseRecommendedTitles(from: messages[idx].displayText)
+                    messages[idx].recommendedTitles = parsed.titles
+                }
             } catch {
+                if let idx = messages.firstIndex(where: { $0.id == placeholderId }),
+                   messages[idx].displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.remove(at: idx)
+                }
+                lastFailedPrompt = text
                 errorMessage = error.localizedDescription
             }
-            isSending = false
         }
     }
 
     private func openTitle(_ title: String) {
         isResolvingTitle = true
         Task {
+            defer { isResolvingTitle = false }
             let found = await store.findAniListTitleForAI(title)
-            isResolvingTitle = false
             if let found {
                 selectedRecommendedItem = found
             } else {

@@ -12,6 +12,7 @@ enum KomaAIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 enum KomaAIThinkingLevel: String, CaseIterable, Identifiable, Codable, Sendable {
+    case minimal = "MINIMAL"
     case low = "LOW"
     case medium = "MEDIUM"
     case high = "HIGH"
@@ -20,14 +21,29 @@ enum KomaAIThinkingLevel: String, CaseIterable, Identifiable, Codable, Sendable 
 
     var displayName: String {
         switch self {
+        case .minimal: return "Minimal"
         case .low: return "Low"
         case .medium: return "Medium"
         case .high: return "High"
         }
     }
+
+    /// Clamps `"MINIMAL"` up to `"LOW"` on models that do not support `"MINIMAL"` (such as `gemini-3.8-flash` and `gemini-4-hydrogen`).
+    func effectiveLevel(for model: String) -> String {
+        if self != .minimal {
+            return rawValue
+        }
+        let lower = model.lowercased()
+        let supportsMinimal = lower.contains("gemini-3.5-flash-lite")
+            || lower.contains("gemini-3.6-flash")
+            || lower.contains("gemini-3.1-flash-lite")
+        return supportsMinimal ? "MINIMAL" : "LOW"
+    }
 }
 
 struct KomaAIConfig: Codable, Hashable, Sendable {
+    static let defaultGeminiModel = "gemini-3.5-flash-lite"
+
     var provider: KomaAIProvider
     var geminiAPIKey: String
     var geminiModel: String
@@ -36,15 +52,19 @@ struct KomaAIConfig: Codable, Hashable, Sendable {
     var openAIAPIKey: String
     var openAIModel: String
 
+    var sanitizedGeminiKey: String {
+        geminiAPIKey.components(separatedBy: .whitespacesAndNewlines).joined()
+    }
+
     var trimmedGeminiModel: String {
-        let m = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return m.isEmpty ? "gemini-3.8-flash" : m
+        let cleaned = geminiModel.components(separatedBy: .whitespacesAndNewlines).joined()
+        return cleaned.isEmpty ? Self.defaultGeminiModel : cleaned
     }
 
     var isConfigured: Bool {
         switch provider {
         case .gemini:
-            return !geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !sanitizedGeminiKey.isEmpty
         case .openAICompatible:
             let base = openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = openAIModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -56,11 +76,13 @@ struct KomaAIConfig: Codable, Hashable, Sendable {
 
     var activeModelDisplay: String {
         switch provider {
-        case .gemini: return trimmedGeminiModel
+        case .gemini:
+            return trimmedGeminiModel
         case .openAICompatible:
             let m = openAIModel.trimmingCharacters(in: .whitespacesAndNewlines)
             return m.isEmpty ? "OpenAI-Compatible" : m
-        case .appleOnDevice: return "Apple Foundation Models"
+        case .appleOnDevice:
+            return "Apple Foundation Models"
         }
     }
 }
@@ -73,9 +95,9 @@ enum KomaAIMessageRole: String, Codable, Sendable {
 struct KomaAIChatMessage: Identifiable, Hashable, Sendable {
     let id: UUID
     let role: KomaAIMessageRole
-    let displayText: String
-    let recommendedTitles: [String]
-    let rawGeminiPartsJSON: Data?
+    var displayText: String
+    var recommendedTitles: [String]
+    var rawGeminiPartsJSON: Data?
 
     init(
         id: UUID = UUID(),
@@ -96,10 +118,11 @@ enum KomaAIError: LocalizedError {
     case notConfigured
     case invalidURL
     case emptyPrompt
-    case http401
-    case http429
-    case http503
+    case http401(String?)
+    case http429(String?)
+    case http503(String?)
     case httpError(Int, String?)
+    case networkError(Int, String)
     case emptyResponse
     case appleOnDeviceUnavailable
 
@@ -111,17 +134,22 @@ enum KomaAIError: LocalizedError {
             return "Invalid AI endpoint URL."
         case .emptyPrompt:
             return "Enter a message before sending."
-        case .http401:
-            return "Invalid key — if you just created this key in AI Studio, wait 60 seconds and try again."
-        case .http429:
-            return "Free-tier rate limit reached. Wait a few seconds and try again."
-        case .http503:
-            return "AI service is temporarily at capacity. Please retry in a moment."
+        case .http401(let detail):
+            let base = "HTTP 401 Unauthorized — Invalid API key (if just created in AI Studio, wait 60s and retry)."
+            return detail.map { "\(base) [\($0)]" } ?? base
+        case .http429(let detail):
+            let base = "HTTP 429 Rate Limited — Free-tier quota reached. Wait a moment and retry."
+            return detail.map { "\(base) [\($0)]" } ?? base
+        case .http503(let detail):
+            let base = "HTTP 503 ServiceUnavailable — Model temporarily overloaded after retries."
+            return detail.map { "\(base) [\($0)]" } ?? base
         case .httpError(let code, let detail):
             if let detail, !detail.isEmpty {
-                return "AI error (HTTP \(code)): \(detail)"
+                return "HTTP \(code): \(detail)"
             }
             return "AI server returned HTTP \(code)."
+        case .networkError(let code, let description):
+            return "Network error (URLError \(code)): \(description)"
         case .emptyResponse:
             return "AI returned an empty response."
         case .appleOnDeviceUnavailable:
@@ -130,21 +158,144 @@ enum KomaAIError: LocalizedError {
     }
 }
 
-final class KomaAIService: Sendable {
-    func testConnection(config: KomaAIConfig) async throws -> String {
-        let testTurn = KomaAIChatMessage(role: .user, displayText: "Reply with: Connected")
-        let reply = try await sendMessage(
-            config: config,
-            systemInstruction: "You are a connectivity check. Reply concisely.",
-            history: [testTurn]
-        )
-        return reply.displayText
+final class KomaAIService: @unchecked Sendable {
+    private let chatSession: URLSession
+    private let testSession: URLSession
+
+    init() {
+        let chatCfg = URLSessionConfiguration.ephemeral
+        chatCfg.timeoutIntervalForRequest = 25
+        chatCfg.timeoutIntervalForResource = 75
+        chatCfg.waitsForConnectivity = false
+        self.chatSession = URLSession(configuration: chatCfg)
+
+        let testCfg = URLSessionConfiguration.ephemeral
+        testCfg.timeoutIntervalForRequest = 15
+        testCfg.timeoutIntervalForResource = 25
+        testCfg.waitsForConnectivity = false
+        self.testSession = URLSession(configuration: testCfg)
     }
 
-    func sendMessage(
+    // MARK: - Ultra-Lightweight Connection Test (No Library Context, 15s Timeout, 64 Max Tokens)
+    func testConnection(config: KomaAIConfig) async throws -> String {
+        guard config.isConfigured else { throw KomaAIError.notConfigured }
+
+        switch config.provider {
+        case .gemini:
+            return try await testGeminiConnection(config: config)
+        case .openAICompatible:
+            let turn = KomaAIChatMessage(role: .user, displayText: "Reply OK")
+            let reply = try await sendOpenAICompatible(
+                config: config,
+                systemInstruction: "",
+                history: [turn],
+                maxTokens: 64,
+                session: testSession
+            )
+            return reply.displayText
+        case .appleOnDevice:
+            let turn = KomaAIChatMessage(role: .user, displayText: "Reply OK")
+            let reply = try await sendAppleOnDevice(systemInstruction: "", history: [turn])
+            return reply.displayText
+        }
+    }
+
+    private func testGeminiConnection(config: KomaAIConfig) async throws -> String {
+        let apiKey = config.sanitizedGeminiKey
+        guard !apiKey.isEmpty else { throw KomaAIError.notConfigured }
+
+        let primaryModel = config.trimmedGeminiModel
+        do {
+            let text = try await executeGeminiSingleShotWith503Retry(
+                apiKey: apiKey,
+                model: primaryModel,
+                thinkingLevel: KomaAIThinkingLevel.minimal,
+                prompt: "Reply OK",
+                maxOutputTokens: 64,
+                session: testSession
+            )
+            return "\(text) (\(primaryModel))"
+        } catch KomaAIError.http503(let detail) {
+            if primaryModel.lowercased() != KomaAIConfig.defaultGeminiModel {
+                let fallbackText = try await executeGeminiSingleShotWith503Retry(
+                    apiKey: apiKey,
+                    model: KomaAIConfig.defaultGeminiModel,
+                    thinkingLevel: .minimal,
+                    prompt: "Reply OK",
+                    maxOutputTokens: 64,
+                    session: testSession,
+                    maxRetries: 1
+                )
+                return "\(fallbackText) (fallback: \(KomaAIConfig.defaultGeminiModel); \(primaryModel) was 503)"
+            }
+            throw KomaAIError.http503(detail)
+        }
+    }
+
+    private func executeGeminiSingleShotWith503Retry(
+        apiKey: String,
+        model: String,
+        thinkingLevel: KomaAIThinkingLevel,
+        prompt: String,
+        maxOutputTokens: Int,
+        session: URLSession,
+        maxRetries: Int = 2
+    ) async throws -> String {
+        let backoffs: [UInt64] = [1_500_000_000, 3_000_000_000]
+        var last503Detail: String?
+
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
+            let request = try buildGeminiRequest(
+                apiKey: apiKey,
+                model: model,
+                streaming: false,
+                systemInstruction: "",
+                contents: [["role": "user", "parts": [["text": prompt]]]],
+                thinkingLevel: thinkingLevel,
+                maxOutputTokens: maxOutputTokens,
+                timeout: 15
+            )
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                throw mapTransportError(error)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw KomaAIError.emptyResponse
+            }
+
+            if (200...299).contains(http.statusCode) {
+                let parsed = try decodeGeminiResponseData(data)
+                return parsed.displayText
+            }
+
+            let detail = extractGeminiErrorMessage(from: data)
+            if http.statusCode == 503 {
+                last503Detail = detail
+                if attempt < maxRetries {
+                    let delay = backoffs[min(attempt, backoffs.count - 1)]
+                    try await Task.sleep(nanoseconds: delay)
+                    continue
+                }
+                throw KomaAIError.http503(detail)
+            }
+            throw mapHTTPStatus(http.statusCode, detail: detail)
+        }
+
+        throw KomaAIError.http503(last503Detail)
+    }
+
+    // MARK: - Live Streaming Chat (SSE for Gemini + 503 Retry & Fallback)
+    func streamMessage(
         config: KomaAIConfig,
         systemInstruction: String,
-        history: [KomaAIChatMessage]
+        history: [KomaAIChatMessage],
+        onPartialText: @escaping @Sendable (String) async -> Void
     ) async throws -> KomaAIChatMessage {
         guard config.isConfigured else { throw KomaAIError.notConfigured }
 
@@ -155,12 +306,43 @@ final class KomaAIService: Sendable {
 
         switch config.provider {
         case .gemini:
-            return try await sendGemini(config: config, systemInstruction: systemInstruction, history: cleanedHistory)
+            return try await streamGeminiWithRecovery(
+                config: config,
+                systemInstruction: systemInstruction,
+                history: cleanedHistory,
+                onPartialText: onPartialText
+            )
         case .openAICompatible:
-            return try await sendOpenAICompatible(config: config, systemInstruction: systemInstruction, history: cleanedHistory)
+            let reply = try await sendOpenAICompatible(
+                config: config,
+                systemInstruction: systemInstruction,
+                history: cleanedHistory,
+                maxTokens: 4096,
+                session: chatSession
+            )
+            await onPartialText(reply.displayText)
+            return reply
         case .appleOnDevice:
-            return try await sendAppleOnDevice(systemInstruction: systemInstruction, history: cleanedHistory)
+            let reply = try await sendAppleOnDevice(
+                systemInstruction: systemInstruction,
+                history: cleanedHistory
+            )
+            await onPartialText(reply.displayText)
+            return reply
         }
+    }
+
+    func sendMessage(
+        config: KomaAIConfig,
+        systemInstruction: String,
+        history: [KomaAIChatMessage]
+    ) async throws -> KomaAIChatMessage {
+        try await streamMessage(
+            config: config,
+            systemInstruction: systemInstruction,
+            history: history,
+            onPartialText: { _ in }
+        )
     }
 
     private func sanitizedHistory(_ history: [KomaAIChatMessage]) -> [KomaAIChatMessage] {
@@ -176,21 +358,7 @@ final class KomaAIService: Sendable {
         return filtered
     }
 
-    // MARK: - Google Gemini REST API (Strict gemini-3.8-flash Compliance)
-    private func sendGemini(
-        config: KomaAIConfig,
-        systemInstruction: String,
-        history: [KomaAIChatMessage]
-    ) async throws -> KomaAIChatMessage {
-        let apiKey = config.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty else { throw KomaAIError.notConfigured }
-
-        let model = config.trimmedGeminiModel
-        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
-            throw KomaAIError.invalidURL
-        }
-
+    private func buildGeminiContents(from history: [KomaAIChatMessage]) -> [[String: Any]] {
         var contents: [[String: Any]] = []
         for msg in history {
             let roleStr = msg.role == .user ? "user" : "model"
@@ -203,12 +371,31 @@ final class KomaAIService: Sendable {
                 contents.append(["role": roleStr, "parts": [["text": msg.displayText]]])
             }
         }
+        return contents
+    }
 
-        // Strict gemini-3.8-flash generationConfig: NO temperature/topP/topK/penalties/thinkingBudget/MINIMAL
+    private func buildGeminiRequest(
+        apiKey: String,
+        model: String,
+        streaming: Bool,
+        systemInstruction: String,
+        contents: [[String: Any]],
+        thinkingLevel: KomaAIThinkingLevel,
+        maxOutputTokens: Int,
+        timeout: TimeInterval
+    ) throws -> URLRequest {
+        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
+        let action = streaming ? "streamGenerateContent?alt=sse" : "generateContent"
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(action)") else {
+            throw KomaAIError.invalidURL
+        }
+
+        // Strict model-safe generationConfig: NO temperature/topP/topK/penalties/thinkingBudget
+        let safeThinking = thinkingLevel.effectiveLevel(for: model)
         let generationConfig: [String: Any] = [
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": maxOutputTokens,
             "thinkingConfig": [
-                "thinkingLevel": config.thinkingLevel.rawValue
+                "thinkingLevel": safeThinking
             ]
         ]
 
@@ -216,39 +403,203 @@ final class KomaAIService: Sendable {
             "contents": contents,
             "generationConfig": generationConfig
         ]
-        if !systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedSystem = systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSystem.isEmpty {
             payload["systemInstruction"] = [
-                "parts": [["text": systemInstruction]]
+                "parts": [["text": trimmedSystem]]
             ]
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(streaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return request
+    }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw KomaAIError.emptyResponse
+    private func streamGeminiWithRecovery(
+        config: KomaAIConfig,
+        systemInstruction: String,
+        history: [KomaAIChatMessage],
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> KomaAIChatMessage {
+        let apiKey = config.sanitizedGeminiKey
+        guard !apiKey.isEmpty else { throw KomaAIError.notConfigured }
+
+        let primaryModel = config.trimmedGeminiModel
+        let contents = buildGeminiContents(from: history)
+
+        do {
+            return try await streamGeminiAttemptLoop(
+                apiKey: apiKey,
+                model: primaryModel,
+                thinkingLevel: config.thinkingLevel,
+                systemInstruction: systemInstruction,
+                contents: contents,
+                maxRetries: 2,
+                onPartialText: onPartialText
+            )
+        } catch KomaAIError.http503(let detail) {
+            if primaryModel.lowercased() != KomaAIConfig.defaultGeminiModel {
+                return try await streamGeminiAttemptLoop(
+                    apiKey: apiKey,
+                    model: KomaAIConfig.defaultGeminiModel,
+                    thinkingLevel: config.thinkingLevel,
+                    systemInstruction: systemInstruction,
+                    contents: contents,
+                    maxRetries: 1,
+                    onPartialText: onPartialText
+                )
+            }
+            throw KomaAIError.http503(detail)
+        }
+    }
+
+    private func streamGeminiAttemptLoop(
+        apiKey: String,
+        model: String,
+        thinkingLevel: KomaAIThinkingLevel,
+        systemInstruction: String,
+        contents: [[String: Any]],
+        maxRetries: Int,
+        onPartialText: @escaping @Sendable (String) async -> Void
+    ) async throws -> KomaAIChatMessage {
+        let backoffs: [UInt64] = [1_500_000_000, 3_000_000_000]
+        var last503Detail: String?
+
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
+            let request = try buildGeminiRequest(
+                apiKey: apiKey,
+                model: model,
+                streaming: true,
+                systemInstruction: systemInstruction,
+                contents: contents,
+                thinkingLevel: thinkingLevel,
+                maxOutputTokens: 4096,
+                timeout: 25
+            )
+
+            let bytes: URLSession.AsyncBytes
+            let response: URLResponse
+            do {
+                (bytes, response) = try await chatSession.bytes(for: request)
+            } catch {
+                throw mapTransportError(error)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw KomaAIError.emptyResponse
+            }
+
+            if !(200...299).contains(http.statusCode) {
+                var errorData = Data()
+                do {
+                    for try await b in bytes {
+                        errorData.append(b)
+                        if errorData.count >= 16_384 { break }
+                    }
+                } catch {}
+
+                let detail = extractGeminiErrorMessage(from: errorData)
+                if http.statusCode == 503 {
+                    last503Detail = detail
+                    if attempt < maxRetries {
+                        let delay = backoffs[min(attempt, backoffs.count - 1)]
+                        try await Task.sleep(nanoseconds: delay)
+                        continue
+                    }
+                    throw KomaAIError.http503(detail)
+                }
+                throw mapHTTPStatus(http.statusCode, detail: detail)
+            }
+
+            var accumulatedVisible = ""
+            var accumulatedRawParts: [[String: Any]] = []
+
+            do {
+                for try await rawLine in bytes.lines {
+                    try Task.checkCancellation()
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("data:") else { continue }
+                    let jsonSlice = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if jsonSlice.isEmpty || jsonSlice == "[DONE]" { continue }
+
+                    guard let chunkData = jsonSlice.data(using: .utf8),
+                          let json = try? JSONSerialization.jsonObject(with: chunkData) as? [String: Any],
+                          let candidates = json["candidates"] as? [[String: Any]],
+                          let first = candidates.first,
+                          let content = first["content"] as? [String: Any],
+                          let parts = content["parts"] as? [[String: Any]] else {
+                        continue
+                    }
+
+                    var didAppendVisible = false
+                    for part in parts {
+                        accumulatedRawParts.append(part)
+                        if let isThought = part["thought"] as? Bool, isThought {
+                            continue
+                        }
+                        if let textChunk = part["text"] as? String, !textChunk.isEmpty {
+                            accumulatedVisible += textChunk
+                            didAppendVisible = true
+                        }
+                    }
+
+                    if didAppendVisible {
+                        let preview = parseRecommendedTitles(from: accumulatedVisible).cleanText
+                        await onPartialText(preview)
+                    }
+                }
+            } catch is CancellationError {
+                if !accumulatedVisible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let parsed = parseRecommendedTitles(from: accumulatedVisible)
+                    let rawData = try? JSONSerialization.data(withJSONObject: accumulatedRawParts)
+                    return KomaAIChatMessage(
+                        role: .assistant,
+                        displayText: parsed.cleanText,
+                        recommendedTitles: parsed.titles,
+                        rawGeminiPartsJSON: rawData
+                    )
+                }
+                throw CancellationError()
+            } catch {
+                if (error as NSError).code == NSURLErrorCancelled,
+                   !accumulatedVisible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let parsed = parseRecommendedTitles(from: accumulatedVisible)
+                    let rawData = try? JSONSerialization.data(withJSONObject: accumulatedRawParts)
+                    return KomaAIChatMessage(
+                        role: .assistant,
+                        displayText: parsed.cleanText,
+                        recommendedTitles: parsed.titles,
+                        rawGeminiPartsJSON: rawData
+                    )
+                }
+                throw mapTransportError(error)
+            }
+
+            let finalVisible = accumulatedVisible.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !finalVisible.isEmpty else {
+                throw KomaAIError.emptyResponse
+            }
+
+            let parsed = parseRecommendedTitles(from: finalVisible)
+            let rawData = accumulatedRawParts.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: accumulatedRawParts))
+            return KomaAIChatMessage(
+                role: .assistant,
+                displayText: parsed.cleanText,
+                recommendedTitles: parsed.titles,
+                rawGeminiPartsJSON: rawData
+            )
         }
 
-        switch http.statusCode {
-        case 200...299:
-            break
-        case 401:
-            throw KomaAIError.http401
-        case 429:
-            throw KomaAIError.http429
-        case 503:
-            throw KomaAIError.http503
-        default:
-            let detail = extractGeminiErrorMessage(from: data)
-            throw KomaAIError.httpError(http.statusCode, detail)
-        }
+        throw KomaAIError.http503(last503Detail)
+    }
 
+    private func decodeGeminiResponseData(_ data: Data) throws -> KomaAIChatMessage {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
               let firstCandidate = candidates.first,
@@ -280,19 +631,45 @@ final class KomaAIService: Sendable {
         )
     }
 
-    private func extractGeminiErrorMessage(from data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let err = json["error"] as? [String: Any] else {
-            return nil
+    private func mapHTTPStatus(_ code: Int, detail: String?) -> KomaAIError {
+        switch code {
+        case 401: return .http401(detail)
+        case 429: return .http429(detail)
+        case 503: return .http503(detail)
+        default: return .httpError(code, detail)
         }
-        return err["message"] as? String
+    }
+
+    private func mapTransportError(_ error: Error) -> Error {
+        if error is CancellationError { return error }
+        if let aiErr = error as? KomaAIError { return aiErr }
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return CancellationError() }
+        return KomaAIError.networkError(ns.code, error.localizedDescription)
+    }
+
+    private func extractGeminiErrorMessage(from data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = json["error"] as? [String: Any],
+           let msg = err["message"] as? String {
+            let status = err["status"] as? String
+            return status.map { "\($0): \(msg)" } ?? msg
+        }
+        if let rawStr = String(data: data.prefix(240), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStr.isEmpty {
+            return rawStr
+        }
+        return nil
     }
 
     // MARK: - OpenAI-Compatible Endpoint (Ollama / Local / Custom)
     private func sendOpenAICompatible(
         config: KomaAIConfig,
         systemInstruction: String,
-        history: [KomaAIChatMessage]
+        history: [KomaAIChatMessage],
+        maxTokens: Int,
+        session: URLSession
     ) async throws -> KomaAIChatMessage {
         var base = config.openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
@@ -322,12 +699,12 @@ final class KomaAIService: Sendable {
         let payload: [String: Any] = [
             "model": config.openAIModel.trimmingCharacters(in: .whitespacesAndNewlines),
             "messages": messagesPayload,
-            "max_tokens": 4096
+            "max_tokens": maxTokens
         ]
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = maxTokens <= 64 ? 15 : 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let key = config.openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
@@ -335,15 +712,20 @@ final class KomaAIService: Sendable {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw mapTransportError(error)
+        }
+
         guard let http = response as? HTTPURLResponse else {
             throw KomaAIError.emptyResponse
         }
         guard (200...299).contains(http.statusCode) else {
-            if http.statusCode == 401 { throw KomaAIError.http401 }
-            if http.statusCode == 429 { throw KomaAIError.http429 }
-            if http.statusCode == 503 { throw KomaAIError.http503 }
-            throw KomaAIError.httpError(http.statusCode, nil)
+            let detail = extractGeminiErrorMessage(from: data)
+            throw mapHTTPStatus(http.statusCode, detail: detail)
         }
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -385,8 +767,12 @@ final class KomaAIService: Sendable {
     }
 
     // MARK: - [[Title Name]] Parser
+    private static let bracketRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "\\[\\[([^\\]]+)\\]\\]")
+    }()
+
     func parseRecommendedTitles(from rawText: String) -> (cleanText: String, titles: [String]) {
-        guard let regex = try? NSRegularExpression(pattern: "\\[\\[([^\\]]+)\\]\\]") else {
+        guard let regex = Self.bracketRegex else {
             return (rawText, [])
         }
         let ns = rawText as NSString
@@ -408,7 +794,7 @@ final class KomaAIService: Sendable {
     }
 }
 
-// MARK: - Live AniList Context & Spoiler Shield Builder
+// MARK: - Trimmed Token-Efficient AniList Context & Spoiler Shield Builder
 enum KomaAIContextBuilder {
     static func buildSystemPrompt(
         library: [MediaItem],
@@ -416,44 +802,37 @@ enum KomaAIContextBuilder {
         spoilerShield: Bool
     ) -> String {
         var lines: [String] = [
-            "You are Koma AI, a concise, knowledgeable anime, manga, and manhwa companion inside the Koma iOS app.",
-            "Whenever you recommend an anime, manga, manhwa, or light novel title, wrap its exact title in double brackets like [[Title Name]] so the user can tap it in the app.",
-            "NEVER recommend titles that are already in the user's library or dropped list below."
+            "You are Koma AI, a sharp, concise anime, manga, and manhwa companion inside the Koma iOS app.",
+            "Wrap every recommended anime, manga, manhwa, or light novel title in double brackets like [[Title Name]] so Koma renders tappable cards.",
+            "NEVER recommend any title listed below as active, seen, or dropped."
         ]
 
         let aniListItems = library.filter { $0.source == .anilist }
 
+        // 1. Currently watching / reading with exact progress
         let currentItems = aniListItems
             .filter { $0.status == .current }
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(12)
+            .prefix(16)
         if !currentItems.isEmpty {
-            let summary = currentItems.map { "\($0.title) (\($0.badgeText), \($0.progressText))" }.joined(separator: "; ")
-            lines.append("Currently watching/reading: \(summary).")
+            let summary = currentItems.map { "\($0.title) (\($0.unitLabel) \($0.progress)\($0.totalCount.map { "/\($0)" } ?? ""))" }
+                .joined(separator: "; ")
+            lines.append("Active now: \(summary).")
         }
 
-        let topAnime = aniListItems
-            .filter { $0.category == .anime && $0.status == .completed }
+        // 2. Top 20 favorites (scored/completed)
+        let topFavorites = aniListItems
+            .filter { $0.status == .completed || $0.score >= 80 }
             .sorted { ($0.score, $0.updatedAt) > ($1.score, $1.updatedAt) }
-            .prefix(8)
-        if !topAnime.isEmpty {
-            let summary = topAnime.map { item in
-                item.score > 0 ? "\(item.title) (\(item.score)/100)" : item.title
+            .prefix(20)
+        if !topFavorites.isEmpty {
+            let summary = topFavorites.map { item in
+                item.score > 0 ? "\(item.title) [\(item.score)]" : item.title
             }.joined(separator: ", ")
-            lines.append("Top completed anime: \(summary).")
+            lines.append("Top 20 favorites: \(summary).")
         }
 
-        let topManga = aniListItems
-            .filter { $0.category == .manga && $0.status == .completed }
-            .sorted { ($0.score, $0.updatedAt) > ($1.score, $1.updatedAt) }
-            .prefix(8)
-        if !topManga.isEmpty {
-            let summary = topManga.map { item in
-                item.score > 0 ? "\(item.title) (\(item.score)/100)" : item.title
-            }.joined(separator: ", ")
-            lines.append("Top completed manga/manhwa: \(summary).")
-        }
-
+        // 3. Favorite genres
         var genreCounts: [String: Int] = [:]
         for item in aniListItems where item.status == .completed || item.status == .current {
             for g in item.genres {
@@ -465,9 +844,21 @@ enum KomaAIContextBuilder {
             lines.append("Favorite genres: \(topGenres.joined(separator: ", ")).")
         }
 
-        let dropped = aniListItems.filter { $0.status == .dropped }.prefix(12).map(\.title)
+        // 4. Dropped titles
+        let dropped = aniListItems.filter { $0.status == .dropped }.prefix(20).map(\.title)
         if !dropped.isEmpty {
-            lines.append("Dropped titles (do not recommend): \(dropped.joined(separator: ", ")).")
+            lines.append("Dropped: \(dropped.joined(separator: ", ")).")
+        }
+
+        // 5. Compact comma-separated seen-title list capped at 150 names (zero synopses)
+        let excludedInTop = Set(topFavorites.map(\.id) + currentItems.map(\.id))
+        let seenNames = aniListItems
+            .filter { !excludedInTop.contains($0.id) && ($0.status == .completed || $0.status == .paused || $0.status == .planning) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(150)
+            .map(\.title)
+        if !seenNames.isEmpty {
+            lines.append("Already in library (do not recommend): \(seenNames.joined(separator: ", ")).")
         }
 
         if let focused = focusedItem {
@@ -479,13 +870,13 @@ enum KomaAIContextBuilder {
                 lines.append("Genres: \(focused.genres.joined(separator: ", "))")
             }
             if !focused.synopsis.isEmpty {
-                lines.append("Synopsis: \(String(focused.synopsis.prefix(500)))")
+                lines.append("Synopsis: \(String(focused.synopsis.prefix(340)))")
             }
             lines.append("User's exact progress: \(unit) \(focused.progress)\(totalStr).")
             if spoilerShield {
-                lines.append("SPOILER SHIELD ACTIVE: STRICTLY DO NOT spoil any plot points, twists, character deaths, or reveals past \(unit) \(focused.progress). Only discuss events up to \(unit) \(focused.progress).")
+                lines.append("SPOILER SHIELD ACTIVE: STRICTLY DO NOT spoil any plot points, twists, character deaths, or reveals past \(unit) \(focused.progress).")
             } else {
-                lines.append("Spoiler Shield is OFF: You may discuss the full story if the user asks.")
+                lines.append("Spoiler Shield OFF: Full story discussion permitted if asked.")
             }
         }
 

@@ -2,6 +2,59 @@ import SwiftUI
 import UIKit
 import Combine
 
+struct MergedContinueWatchingItem: Identifiable, Hashable {
+    var id: String { "cw-anime-\(anilistId)" }
+    let anilistId: Int
+    let item: MediaItem
+    let localRecord: LocalAnimeWatchRecord?
+
+    var targetEpisodeNumber: Int {
+        if let localRecord {
+            if localRecord.hasResumableLastEpisode {
+                return localRecord.lastEpisodeNumber
+            }
+            let next = max(localRecord.nextTargetEpisodeNumber, item.progress + 1)
+            if let total = item.totalCount ?? localRecord.totalEpisodes, total > 0 {
+                return min(next, total)
+            }
+            return max(1, next)
+        }
+        let next = max(1, item.progress + 1)
+        if let total = item.totalCount, total > 0 {
+            return min(next, total)
+        }
+        return next
+    }
+
+    var subtitleText: String {
+        if let localRecord {
+            return localRecord.formattedResumeLabel
+        }
+        return item.progressText
+    }
+
+    var ctaText: String {
+        if let localRecord, localRecord.hasResumableLastEpisode {
+            return "Resume"
+        }
+        return "Ep. \(targetEpisodeNumber)"
+    }
+
+    var heroCTALabel: String {
+        if let localRecord {
+            return localRecord.primaryCTALabel
+        }
+        return "Watch Ep. \(targetEpisodeNumber)"
+    }
+
+    var progressFraction: Double {
+        if let localRecord {
+            return localRecord.activeProgressFraction
+        }
+        return item.progressFraction
+    }
+}
+
 @MainActor
 final class KomaStore: ObservableObject {
     let auth = AuthManager()
@@ -9,6 +62,7 @@ final class KomaStore: ObservableObject {
     let suwayomi = SuwayomiService()
     let seanime = SeanimeService()
     let offlineChapters = OfflineChapterStore()
+    let watchHistory = LocalWatchHistoryStore()
     let aiService = KomaAIService()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
@@ -183,10 +237,24 @@ final class KomaStore: ObservableObject {
 
         let savedAIProv = UserDefaults.standard.string(forKey: "koma_ai_provider") ?? KomaAIProvider.gemini.rawValue
         self.aiProvider = KomaAIProvider(rawValue: savedAIProv) ?? .gemini
-        self.geminiApiKey = KeychainHelper.read(for: "cfg_gemini_api_key") ?? ""
-        self.geminiModel = UserDefaults.standard.string(forKey: "koma_gemini_model") ?? "gemini-3.8-flash"
-        let savedThink = UserDefaults.standard.string(forKey: "koma_gemini_thinking_level") ?? KomaAIThinkingLevel.low.rawValue
-        self.geminiThinkingLevel = KomaAIThinkingLevel(rawValue: savedThink) ?? .low
+        self.geminiApiKey = (KeychainHelper.read(for: "cfg_gemini_api_key") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawSavedModel = UserDefaults.standard.string(forKey: "koma_gemini_model")
+        let didMigrate35 = UserDefaults.standard.bool(forKey: "koma_gemini_model_default_35")
+        if !didMigrate35 {
+            UserDefaults.standard.set(true, forKey: "koma_gemini_model_default_35")
+            if rawSavedModel == nil || rawSavedModel == "gemini-3.8-flash" || rawSavedModel?.isEmpty == true {
+                self.geminiModel = KomaAIConfig.defaultGeminiModel
+                UserDefaults.standard.set(KomaAIConfig.defaultGeminiModel, forKey: "koma_gemini_model")
+            } else {
+                self.geminiModel = rawSavedModel ?? KomaAIConfig.defaultGeminiModel
+            }
+        } else {
+            self.geminiModel = rawSavedModel ?? KomaAIConfig.defaultGeminiModel
+        }
+
+        let savedThink = UserDefaults.standard.string(forKey: "koma_gemini_thinking_level") ?? KomaAIThinkingLevel.minimal.rawValue
+        self.geminiThinkingLevel = KomaAIThinkingLevel(rawValue: savedThink) ?? .minimal
         self.openAIBaseURL = UserDefaults.standard.string(forKey: "koma_openai_base_url") ?? ""
         self.openAIAPIKey = KeychainHelper.read(for: "cfg_openai_api_key") ?? ""
         self.openAIModel = UserDefaults.standard.string(forKey: "koma_openai_model") ?? ""
@@ -206,6 +274,12 @@ final class KomaStore: ObservableObject {
             .store(in: &cancellables)
 
         offlineChapters.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        watchHistory.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
@@ -259,6 +333,50 @@ final class KomaStore: ObservableObject {
 
     var activeItems: [MediaItem] {
         filteredItems(status: .current)
+    }
+
+    var mergedContinueWatchingAnime: [MergedContinueWatchingItem] {
+        let libraryAnimeById: [Int: MediaItem] = Dictionary(
+            library.compactMap { item -> (Int, MediaItem)? in
+                guard item.category == .anime, let alId = item.anilistId else { return nil }
+                return (alId, item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var seenAniListIds = Set<Int>()
+        var merged: [MergedContinueWatchingItem] = []
+
+        // 1. Locally watched anime first (sorted by lastWatchedAt descending)
+        for rec in watchHistory.sortedRecords {
+            let libMatch = libraryAnimeById[rec.anilistId]
+            if rec.isFullyFinishedSeries && libMatch?.status == .completed {
+                continue
+            }
+            guard seenAniListIds.insert(rec.anilistId).inserted else { continue }
+            let resolvedItem = libMatch ?? rec.toFallbackMediaItem()
+            merged.append(
+                MergedContinueWatchingItem(
+                    anilistId: rec.anilistId,
+                    item: resolvedItem,
+                    localRecord: rec
+                )
+            )
+        }
+
+        // 2. Remaining AniList CURRENT anime
+        for item in filteredItems(status: .current, categoryOverride: .anime) {
+            guard let alId = item.anilistId, seenAniListIds.insert(alId).inserted else { continue }
+            merged.append(
+                MergedContinueWatchingItem(
+                    anilistId: alId,
+                    item: item,
+                    localRecord: nil
+                )
+            )
+        }
+
+        return merged
     }
 
     var quickTrackItem: MediaItem? {
@@ -1206,6 +1324,13 @@ final class KomaStore: ObservableObject {
             )
 
             if opened {
+                watchHistory.recordEpisodeStart(
+                    item: item,
+                    episodeNumber: episodeNumber,
+                    episodeTitle: resolved.episodes.first(where: { $0.number == episodeNumber })?.title,
+                    isDub: dub,
+                    provider: resolved.providerId
+                )
                 pendingExternalMark = ExternalPlaybackPendingMark(
                     item: item,
                     episodeNumber: episodeNumber,
