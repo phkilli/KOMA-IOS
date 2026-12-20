@@ -9,14 +9,16 @@
 ## Tech Stack & Architecture
 - **Language / UI:** Pure Swift / SwiftUI (iOS), Liquid Glass visual design system.
 - **Central State:** `Sources/KomaStore.swift` (`@MainActor final class KomaStore: ObservableObject`).
-- **Models:** `Sources/Models.swift` (`MediaItem`, `ScheduleItem`, `MangaDropItem`, `MediaCategory`, `MangaSubFilter`, `TrackStatus`, `SortOption`).
+- **Models:** `Sources/Models.swift` (`MediaItem`, `RecommendedMediaItem`, `ScheduleItem`, `MangaDropItem`, `MediaCategory`, `MangaSubFilter`, `TrackStatus`, `SortOption`).
 - **Theming & Image Caching:** `Sources/GlassTheme.swift` (`ImageCacheManager` memory + disk cache in `Caches/KomaImageCache`, `CachedAsyncImage`, `AmbientGlassBackground`, `LiquidGlassCard`, swipe-down `QuickTrackPill`).
 - **Themes & Extras:** `Sources/KomaExtras.swift` (8 themes including icon-matching `Prism Glass` and `Prism Frost`, `OfflineLibraryCache`, `StreakManager`, `UndoSnapshot` + `komaUndoBanner`, `WatchReadLauncher`, `KomaStudioSheet`, `StatsDashboardSheet`, `PickForMeSheet`, `DiscoverService`).
 - **APIs & Services:**
-  - `Sources/Services/AniListService.swift` — AniList GraphQL for Anime, Manga, Manhwa, Manhua, Light Novels, airing schedule, seasonal anime, trending manga.
+  - `Sources/Services/AniListService.swift` — AniList GraphQL for Anime, Manga, Manhwa, Manhua, Light Novels, airing schedule, seasonal anime, trending manga, and personalized recommendations.
+  - `Sources/Services/SeanimeService.swift` — Seanime v3.10.5 REST API (`:43211`) for online streaming providers, episode lists by AniList ID, and `.m3u8`/`.mp4` stream sources with headers/subtitles.
+  - `Sources/Services/SuwayomiService.swift` & `Sources/Services/OfflineChapterStore.swift` — Suwayomi GraphQL (`:4567`) and persistent offline chapter downloads in `Application Support/KomaChapters/`.
   - `Sources/Services/TraktTMDBService.swift` — Trakt + TMDB for TV Shows & Movies (strictly filters out Japanese animation so there is zero overlap with AniList).
   - `Sources/Services/MangaDropsAndNotifications.swift` — Public MangaDex API for "Latest Drops" + `UNUserNotificationCenter` local notifications (daily watch anime reminder + per-title episode/chapter alerts).
-- **Views:** `Sources/Views/HomeAndLibraryViews.swift`, `Sources/Views/ScheduleAndSearchViews.swift`, `Sources/Views/DetailAndSettingsViews.swift`.
+- **Views:** `Sources/Views/RootTabView.swift`, `Sources/Views/HomeAndLibraryViews.swift`, `Sources/Views/AnimeAndMangaHubViews.swift`, `Sources/Views/AnimePlayerView.swift`, `Sources/Views/MangaReaderView.swift`, `Sources/Views/ScheduleAndSearchViews.swift`, `Sources/Views/DetailAndSettingsViews.swift`.
 
 ## Strict Coding Invariants
 - Keep pull-to-refresh wrapped in `await Task { @MainActor in ... }.value` to avoid `-999 cancelled` errors.

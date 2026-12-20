@@ -7,6 +7,7 @@ final class KomaStore: ObservableObject {
     let auth = AuthManager()
     let notifications = NotificationManager()
     let suwayomi = SuwayomiService()
+    let seanime = SeanimeService()
     let offlineChapters = OfflineChapterStore()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
@@ -27,6 +28,11 @@ final class KomaStore: ObservableObject {
     @Published var trendingManga: [MediaItem] = []
     @Published var trendingTVMovies: [MediaItem] = []
     @Published var isLoadingDiscover = false
+
+    // Personalized Recommendations
+    @Published var animeRecommendations: [RecommendedMediaItem] = []
+    @Published var mangaRecommendations: [RecommendedMediaItem] = []
+    @Published var isLoadingRecommendations = false
 
     // Filters & Sorting
     @Published var selectedCategory: MediaCategory = .all
@@ -88,6 +94,28 @@ final class KomaStore: ObservableObject {
         )
     }
 
+    // Seanime Server (LAN / Tailscale)
+    @Published var seanimeServerURL: String {
+        didSet { KeychainHelper.save(seanimeServerURL, for: "cfg_seanime_url") }
+    }
+    @Published var seanimeAuthToken: String {
+        didSet { KeychainHelper.save(seanimeAuthToken, for: "cfg_seanime_token") }
+    }
+    @Published var seanimeDefaultProvider: String {
+        didSet { UserDefaults.standard.set(seanimeDefaultProvider, forKey: "koma_seanime_provider") }
+    }
+    @Published var seanimePreferDub: Bool {
+        didSet { UserDefaults.standard.set(seanimePreferDub, forKey: "koma_seanime_prefer_dub") }
+    }
+    @Published var seanimeProviders: [SeanimeProvider] = []
+
+    var seanimeConfig: SeanimeConfig {
+        SeanimeConfig(
+            serverURL: seanimeServerURL,
+            authToken: seanimeAuthToken
+        )
+    }
+
     init() {
         let savedThemeKey = UserDefaults.standard.string(forKey: "koma_selected_theme") ?? KomaTheme.prismGlass.rawValue
         let loadedTheme = KomaTheme(rawValue: savedThemeKey) ?? .prismGlass
@@ -103,6 +131,10 @@ final class KomaStore: ObservableObject {
         self.suwayomiServerURL = KeychainHelper.read(for: "cfg_suwayomi_url") ?? ""
         self.suwayomiUsername = KeychainHelper.read(for: "cfg_suwayomi_username") ?? ""
         self.suwayomiPassword = KeychainHelper.read(for: "cfg_suwayomi_password") ?? ""
+        self.seanimeServerURL = KeychainHelper.read(for: "cfg_seanime_url") ?? ""
+        self.seanimeAuthToken = KeychainHelper.read(for: "cfg_seanime_token") ?? ""
+        self.seanimeDefaultProvider = UserDefaults.standard.string(forKey: "koma_seanime_provider") ?? ""
+        self.seanimePreferDub = UserDefaults.standard.bool(forKey: "koma_seanime_prefer_dub")
 
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
@@ -482,6 +514,7 @@ final class KomaStore: ObservableObject {
 
         await refreshMangaDrops()
         await flushPendingOfflineSyncs()
+        await loadRecommendationsIfNeeded(force: true)
         syncNotifications()
     }
 
@@ -966,6 +999,100 @@ final class KomaStore: ObservableObject {
                     syncedSuwayomi: syncedSuwayomi
                 )
             }
+        }
+    }
+
+    // MARK: - Seanime Streaming & Recommendations
+    func testSeanimeConnection() async throws -> (status: SeanimeServerStatus, providers: [SeanimeProvider]) {
+        let status = try await seanime.testConnection(config: seanimeConfig)
+        let providers = (try? await seanime.fetchProviders(config: seanimeConfig)) ?? []
+        seanimeProviders = providers
+        if seanimeDefaultProvider.isEmpty || !providers.contains(where: { $0.id == seanimeDefaultProvider }) {
+            seanimeDefaultProvider = preferredSeanimeProviderId(from: providers)
+        }
+        return (status, providers)
+    }
+
+    func loadSeanimeProvidersIfNeeded(force: Bool = false) async {
+        guard seanimeConfig.isConfigured else { return }
+        if !force && !seanimeProviders.isEmpty { return }
+        if let fetched = try? await seanime.fetchProviders(config: seanimeConfig) {
+            seanimeProviders = fetched
+            if seanimeDefaultProvider.isEmpty || !fetched.contains(where: { $0.id == seanimeDefaultProvider }) {
+                seanimeDefaultProvider = preferredSeanimeProviderId(from: fetched)
+            }
+        }
+    }
+
+    private func preferredSeanimeProviderId(from providers: [SeanimeProvider]) -> String {
+        let preferredOrder = ["aq-anizone", "animeheaven", "hianime", "miruro-v2", "animo"]
+        for id in preferredOrder {
+            if providers.contains(where: { $0.id == id }) {
+                return id
+            }
+        }
+        return providers.first(where: { !$0.id.contains("18") && !$0.name.contains("18+") })?.id ?? providers.first?.id ?? ""
+    }
+
+    func completeAnimeEpisode(item: MediaItem, episodeNumber: Int) async {
+        StreakManager.shared.recordActivity()
+        let existingItem = library.first(where: { $0.id == item.id }) ?? item
+        guard episodeNumber > existingItem.progress else {
+            showToast("Finished Ep. \(episodeNumber)")
+            return
+        }
+
+        let isDone = existingItem.totalCount != nil && episodeNumber >= existingItem.totalCount!
+        let nextStatus: TrackStatus = isDone ? .completed : .current
+        upsertLocalItem(existingItem, status: nextStatus, progress: episodeNumber, score: existingItem.score)
+
+        if existingItem.source == .anilist,
+           let token = auth.aniListToken,
+           let mediaId = existingItem.anilistId {
+            do {
+                try await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: nextStatus,
+                    progress: episodeNumber,
+                    score: existingItem.score
+                )
+                showToast("Synced Ep. \(episodeNumber) to AniList")
+            } catch {
+                showToast("Saved Ep. \(episodeNumber) locally (AniList sync failed)")
+            }
+        } else {
+            showToast("Watched Ep. \(episodeNumber)")
+        }
+    }
+
+    func loadRecommendationsIfNeeded(force: Bool = false) async {
+        if !force && !animeRecommendations.isEmpty && !mangaRecommendations.isEmpty {
+            return
+        }
+
+        let animeSeeds = library
+            .filter { $0.source == .anilist && $0.category == .anime && ($0.status == .current || $0.status == .completed) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        let mangaSeeds = library
+            .filter { $0.source == .anilist && $0.category == .manga && ($0.status == .current || $0.status == .completed) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+
+        guard !animeSeeds.isEmpty || !mangaSeeds.isEmpty else { return }
+
+        let excludingIds = Set(library.compactMap { $0.anilistId })
+        isLoadingRecommendations = true
+        defer { isLoadingRecommendations = false }
+
+        async let fetchedAnime = aniList.fetchRecommendations(for: animeSeeds, category: .anime, excludingIds: excludingIds)
+        async let fetchedManga = aniList.fetchRecommendations(for: mangaSeeds, category: .manga, excludingIds: excludingIds)
+
+        let (animeRecs, mangaRecs) = await (fetchedAnime, fetchedManga)
+        if !animeRecs.isEmpty {
+            animeRecommendations = animeRecs
+        }
+        if !mangaRecs.isEmpty {
+            mangaRecommendations = mangaRecs
         }
     }
 }

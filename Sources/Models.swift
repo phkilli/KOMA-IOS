@@ -273,3 +273,11 @@ struct MangaDropItem: Identifiable, Hashable {
         return ch > Double(prog)
     }
 }
+
+struct RecommendedMediaItem: Identifiable, Hashable, Codable {
+    var id: String { item.id }
+    let item: MediaItem
+    let reason: String
+    let sourceTitle: String
+    let rating: Int
+}

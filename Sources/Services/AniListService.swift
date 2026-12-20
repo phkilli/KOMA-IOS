@@ -8,6 +8,7 @@ final class AniListService {
     type
     format
     countryOfOrigin
+    isAdult
     episodes
     chapters
     averageScore
@@ -272,6 +273,84 @@ final class AniListService {
         }
     }
 
+    func fetchRecommendations(
+        for seeds: [MediaItem],
+        category: MediaCategory,
+        excludingIds: Set<Int>
+    ) async -> [RecommendedMediaItem] {
+        let validSeeds = Array(seeds.filter { $0.anilistId != nil }.prefix(4))
+        guard !validSeeds.isEmpty else { return [] }
+
+        var collected: [Int: RecommendedMediaItem] = [:]
+
+        await withTaskGroup(of: [RecommendedMediaItem].self) { group in
+            for seed in validSeeds {
+                guard let seedId = seed.anilistId else { continue }
+                let seedTitle = seed.title
+                group.addTask {
+                    let query = """
+                    query ($id: Int) {
+                      Media(id: $id) {
+                        id
+                        recommendations(sort: RATING_DESC, perPage: 10) {
+                          nodes {
+                            rating
+                            mediaRecommendation {
+                              \(self.mediaFields)
+                            }
+                          }
+                        }
+                      }
+                    }
+                    """
+                    guard let data = try? await self.execute(query: query, variables: ["id": seedId], token: nil),
+                          let decoded = try? JSONDecoder().decode(ALRecommendationsResponse.self, from: data),
+                          let nodes = decoded.data.Media.recommendations?.nodes else {
+                        return []
+                    }
+
+                    let reason = category == .anime
+                        ? "Because you watched \(seedTitle)"
+                        : "Because you read \(seedTitle)"
+
+                    return nodes.compactMap { node in
+                        guard let recMedia = node.mediaRecommendation else { return nil }
+                        if recMedia.isAdult == true { return nil }
+                        if excludingIds.contains(recMedia.id) { return nil }
+
+                        let mapped = self.mapMedia(recMedia, entry: nil, fallbackCategory: category)
+                        guard mapped.category == category else { return nil }
+
+                        return RecommendedMediaItem(
+                            item: mapped,
+                            reason: reason,
+                            sourceTitle: seedTitle,
+                            rating: node.rating ?? 0
+                        )
+                    }
+                }
+            }
+
+            for await batch in group {
+                for rec in batch {
+                    guard let recId = rec.item.anilistId else { continue }
+                    if let existing = collected[recId] {
+                        if rec.rating > existing.rating {
+                            collected[recId] = rec
+                        }
+                    } else {
+                        collected[recId] = rec
+                    }
+                }
+            }
+        }
+
+        return collected.values
+            .sorted { $0.rating > $1.rating }
+            .prefix(20)
+            .map { $0 }
+    }
+
     private func execute(query: String, variables: [String: Any], token: String?) async throws -> Data {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -430,6 +509,7 @@ private struct ALMedia: Decodable {
     let type: String?
     let format: String?
     let countryOfOrigin: String?
+    let isAdult: Bool?
     let episodes: Int?
     let chapters: Int?
     let averageScore: Int?
@@ -458,4 +538,20 @@ private struct ALRelationNode: Decodable {
     let countryOfOrigin: String?
     let title: ALTitle
     let coverImage: ALCover?
+}
+
+private struct ALRecommendationsResponse: Decodable {
+    struct Payload: Decodable { let Media: ALRecommendationMedia }
+    struct ALRecommendationMedia: Decodable {
+        let id: Int
+        let recommendations: ALRecommendationConnection?
+    }
+    struct ALRecommendationConnection: Decodable {
+        let nodes: [ALRecommendationNode]
+    }
+    struct ALRecommendationNode: Decodable {
+        let rating: Int?
+        let mediaRecommendation: ALMedia?
+    }
+    let data: Payload
 }

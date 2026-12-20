@@ -38,3 +38,5 @@ targets:
               - koma
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        UIBackgroundModes:
+          - audio

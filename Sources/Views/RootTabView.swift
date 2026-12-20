@@ -2,7 +2,8 @@ import SwiftUI
 
 enum KomaTab: String, CaseIterable, Identifiable {
     case home = "Home"
-    case library = "Library"
+    case anime = "Anime"
+    case manga = "Manga"
     case schedule = "Schedule"
     case search = "Search"
 
@@ -11,7 +12,8 @@ enum KomaTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .home: return "house.fill"
-        case .library: return "square.stack.fill"
+        case .anime: return "play.tv.fill"
+        case .manga: return "book.closed.fill"
         case .schedule: return "calendar"
         case .search: return "magnifyingglass"
         }
@@ -32,8 +34,10 @@ struct RootTabView: View {
                 switch selectedTab {
                 case .home:
                     HomeView(showSettings: $showSettings)
-                case .library:
-                    LibraryView(showSettings: $showSettings)
+                case .anime:
+                    AnimeHubView(showSettings: $showSettings)
+                case .manga:
+                    MangaHubView(showSettings: $showSettings)
                 case .schedule:
                     ScheduleView(showSettings: $showSettings)
                 case .search:
@@ -106,7 +110,7 @@ struct RootTabView: View {
                             }
                         }
                     )
-                    .foregroundStyle(isSelected ? Color.pink : Color.secondary)
+                    .foregroundStyle(isSelected ? store.selectedTheme.accentColor : Color.secondary)
                 }
                 .buttonStyle(.plain)
             }

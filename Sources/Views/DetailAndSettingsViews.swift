@@ -170,6 +170,11 @@ struct MediaDetailView: View {
                     .liquidGlass(cornerRadius: 24)
                     .padding(.horizontal, 16)
 
+                    if item.category == .anime {
+                        SeanimeAnimeSection(item: item)
+                            .padding(.horizontal, 16)
+                    }
+
                     if item.category == .manga {
                         SuwayomiMangaSection(item: item)
                             .padding(.horizontal, 16)
@@ -266,6 +271,9 @@ struct SettingsView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var isTestingSeanime = false
+    @State private var seanimeTestMessage: String?
+    @State private var seanimeTestSuccess = false
     @State private var isTestingSuwayomi = false
     @State private var suwayomiTestMessage: String?
     @State private var suwayomiTestSuccess = false
@@ -354,6 +362,59 @@ struct SettingsView: View {
                     }
                 }
 
+                // Seanime Server
+                Section("Seanime Server (Anime Streaming)") {
+                    TextField("Server URL (e.g. http://100.x.y.z:43211)", text: $store.seanimeServerURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Password / Auth Token (Optional)", text: $store.seanimeAuthToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Toggle("Prefer Dubbed Audio", isOn: $store.seanimePreferDub)
+
+                    if !store.seanimeProviders.isEmpty {
+                        Picker("Default Provider", selection: $store.seanimeDefaultProvider) {
+                            ForEach(store.seanimeProviders) { prov in
+                                Text(prov.name).tag(prov.id)
+                            }
+                        }
+                    }
+
+                    Button {
+                        Task {
+                            isTestingSeanime = true
+                            seanimeTestMessage = nil
+                            do {
+                                let res = try await store.testSeanimeConnection()
+                                seanimeTestSuccess = true
+                                seanimeTestMessage = "Connected to Seanime v\(res.status.version) · \(res.providers.count) providers"
+                            } catch {
+                                seanimeTestSuccess = false
+                                seanimeTestMessage = error.localizedDescription
+                            }
+                            isTestingSeanime = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Test Seanime Connection", systemImage: "play.tv")
+                            Spacer()
+                            if isTestingSeanime {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(!store.seanimeConfig.isConfigured || isTestingSeanime)
+
+                    if let seanimeTestMessage {
+                        Text(seanimeTestMessage)
+                            .font(.caption)
+                            .foregroundStyle(seanimeTestSuccess ? .green : .red)
+                    }
+                }
+
                 // Suwayomi Server
                 Section("Suwayomi Server (Reader & Downloads)") {
                     TextField("Server URL (e.g. http://100.x.y.z:4567)", text: $store.suwayomiServerURL)
@@ -430,6 +491,273 @@ struct SettingsView: View {
         .sheet(isPresented: $showDownloads) {
             DownloadsSheet()
                 .environmentObject(store)
+        }
+    }
+}
+
+// MARK: - Seanime Anime Streaming Section
+private struct SeanimeAnimeSection: View {
+    @EnvironmentObject var store: KomaStore
+    let item: MediaItem
+
+    @State private var selectedProvider: String = ""
+    @State private var isDub: Bool = false
+    @State private var episodes: [SeanimeEpisode] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var showAllEpisodes = false
+    @State private var playerContext: AnimePlayerLaunchContext?
+
+    private var currentProgress: Int {
+        store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
+    }
+
+    private var nextEpisodeNumber: Int {
+        let target = currentProgress + 1
+        if episodes.contains(where: { $0.number == target }) {
+            return target
+        }
+        return episodes.first?.number ?? max(1, target)
+    }
+
+    private var activeProviderName: String {
+        store.seanimeProviders.first(where: { $0.id == selectedProvider })?.name ?? selectedProvider
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Watch & Episodes")
+                        .font(.headline)
+                    if !selectedProvider.isEmpty {
+                        Text("Seanime · \(activeProviderName) (\(isDub ? "Dub" : "Sub"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                if store.seanimeConfig.isConfigured {
+                    Button {
+                        isDub.toggle()
+                        Task { await loadEpisodes() }
+                    } label: {
+                        Text(isDub ? "DUB" : "SUB")
+                            .font(.caption2.weight(.heavy))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                isDub
+                                    ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                    : AnyShapeStyle(.ultraThinMaterial),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isDub ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if !store.seanimeProviders.isEmpty {
+                        Menu {
+                            ForEach(store.seanimeProviders) { prov in
+                                Button {
+                                    selectedProvider = prov.id
+                                    Task { await loadEpisodes() }
+                                } label: {
+                                    Label(
+                                        prov.name,
+                                        systemImage: selectedProvider == prov.id ? "checkmark" : "play.rectangle"
+                                    )
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "server.rack")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 28, height: 28)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                    }
+
+                    Button {
+                        Task { await loadEpisodes() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .disabled(isLoading)
+                }
+            }
+
+            if store.seanimeConfig.isConfigured && item.anilistId != nil {
+                Button {
+                    launchPlayer(episodeNumber: nextEpisodeNumber)
+                } label: {
+                    HStack {
+                        Image(systemName: "play.fill")
+                        Text("Watch Ep. \(nextEpisodeNumber)")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Loading episodes from Seanime...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else if !store.seanimeConfig.isConfigured {
+                Text("Configure your Seanime server in Settings to stream episodes directly in Koma.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let errorMessage, episodes.isEmpty {
+                Text("Couldn't reach Seanime or load episodes: \(errorMessage)")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if !episodes.isEmpty {
+                let displayed = showAllEpisodes ? episodes : Array(episodes.prefix(12))
+
+                VStack(spacing: 8) {
+                    ForEach(displayed) { ep in
+                        episodeRow(ep)
+                    }
+                }
+
+                if episodes.count > 12 {
+                    Button {
+                        withAnimation { showAllEpisodes.toggle() }
+                    } label: {
+                        Text(showAllEpisodes ? "Show Less" : "Show All \(episodes.count) Episodes")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(18)
+        .liquidGlass(cornerRadius: 24)
+        .task(id: item.id) {
+            isDub = store.seanimePreferDub
+            await store.loadSeanimeProvidersIfNeeded()
+            if selectedProvider.isEmpty {
+                selectedProvider = store.seanimeDefaultProvider
+            }
+            if store.seanimeConfig.isConfigured && !selectedProvider.isEmpty && episodes.isEmpty {
+                await loadEpisodes()
+            }
+        }
+        .fullScreenCover(item: $playerContext) { ctx in
+            AnimePlayerView(context: ctx)
+                .environmentObject(store)
+        }
+    }
+
+    private func episodeRow(_ ep: SeanimeEpisode) -> some View {
+        let watched = ep.number <= currentProgress
+        return Button {
+            launchPlayer(episodeNumber: ep.number)
+        } label: {
+            HStack(spacing: 10) {
+                if let img = ep.image {
+                    PosterImage(urlString: img, cornerRadius: 8)
+                        .frame(width: 64, height: 38)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Ep. \(ep.number)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(watched ? .secondary : .primary)
+                        if watched {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    if let title = ep.title, !title.isEmpty {
+                        Text(title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Image(systemName: "play.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func launchPlayer(episodeNumber: Int) {
+        let provider = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
+        guard !provider.isEmpty else {
+            store.showToast("Select a Seanime provider first.")
+            return
+        }
+        let epList = episodes.isEmpty
+            ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
+            : episodes
+
+        playerContext = AnimePlayerLaunchContext(
+            item: item,
+            episodes: epList,
+            initialEpisodeNumber: episodeNumber,
+            initialProvider: provider,
+            initialDub: isDub,
+            providers: store.seanimeProviders
+        )
+    }
+
+    private func loadEpisodes() async {
+        guard store.seanimeConfig.isConfigured,
+              let mediaId = item.anilistId else { return }
+        if selectedProvider.isEmpty {
+            await store.loadSeanimeProvidersIfNeeded()
+            selectedProvider = store.seanimeDefaultProvider
+        }
+        guard !selectedProvider.isEmpty else { return }
+
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            episodes = try await store.seanime.fetchEpisodes(
+                config: store.seanimeConfig,
+                anilistId: mediaId,
+                provider: selectedProvider,
+                dub: isDub
+            )
+            if episodes.isEmpty {
+                errorMessage = "No episodes returned by \(activeProviderName)."
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
