@@ -36,3 +36,5 @@ targets:
             CFBundleURLName: com.koma.auth
             CFBundleURLSchemes:
               - koma
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true

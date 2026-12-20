@@ -1,0 +1,928 @@
+import SwiftUI
+import UIKit
+
+struct ReaderLaunchContext: Identifiable {
+    let id = UUID()
+    let item: MediaItem
+    let chapters: [SuwayomiChapter] // Sorted ascending by chapterNumber
+    let initialIndex: Int
+}
+
+enum MangaReaderMode: String, CaseIterable, Identifiable {
+    case webtoon = "Webtoon Scroll"
+    case pagedRTL = "Manga (R→L)"
+    case pagedLTR = "Paged (L→R)"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .webtoon: return "arrow.up.arrow.down.square"
+        case .pagedRTL: return "book.pages"
+        case .pagedLTR: return "rectangle.split.2x1"
+        }
+    }
+}
+
+struct MangaReaderView: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    let context: ReaderLaunchContext
+
+    @State private var currentChapterIndex: Int
+    @State private var readerMode: MangaReaderMode
+    @State private var showHUD = true
+
+    @State private var pageCount = 0
+    @State private var currentPage = 0
+    @State private var remotePageURLs: [String] = []
+    @State private var pageImages: [Int: UIImage] = [:]
+    @State private var loadingPages: Set<Int> = []
+    @State private var failedPages: Set<Int> = []
+
+    @State private var isReadingOffline = false
+    @State private var isLoadingChapter = true
+    @State private var errorMessage: String?
+    @State private var syncedChapterIds: Set<Int> = []
+
+    init(context: ReaderLaunchContext) {
+        self.context = context
+        let clamped = min(max(0, context.initialIndex), max(0, context.chapters.count - 1))
+        _currentChapterIndex = State(initialValue: clamped)
+
+        let subType = context.item.mangaSubType
+        let defaultMode: MangaReaderMode = (subType == .manhwa || subType == .manhua) ? .webtoon : .pagedRTL
+        _readerMode = State(initialValue: defaultMode)
+    }
+
+    private var activeChapter: SuwayomiChapter? {
+        guard context.chapters.indices.contains(currentChapterIndex) else { return nil }
+        return context.chapters[currentChapterIndex]
+    }
+
+    private var hasPreviousChapter: Bool {
+        currentChapterIndex > 0
+    }
+
+    private var hasNextChapter: Bool {
+        currentChapterIndex + 1 < context.chapters.count
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if isLoadingChapter {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.2)
+                    Text("Loading Chapter \(activeChapter?.formattedChapterNumber ?? "")...")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            } else if let errorMessage {
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                    HStack(spacing: 12) {
+                        Button("Retry") {
+                            Task { await loadActiveChapter() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(store.selectedTheme.accentColor)
+
+                        Button("Close") {
+                            dismiss()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                    }
+                }
+            } else if pageCount == 0 {
+                VStack(spacing: 12) {
+                    Text("No pages found for this chapter.")
+                        .foregroundStyle(.white.opacity(0.8))
+                    Button("Close") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                }
+            } else {
+                readerCanvas
+            }
+
+            if showHUD {
+                hudOverlay
+                    .transition(.opacity)
+            }
+        }
+        .statusBarHidden(!showHUD)
+        .task(id: currentChapterIndex) {
+            await loadActiveChapter()
+        }
+        .onChange(of: currentPage) { _, newPage in
+            guard !isLoadingChapter, pageCount > 0 else { return }
+            prefetchAround(index: newPage)
+            if newPage >= pageCount - 1 {
+                markCurrentChapterComplete()
+            }
+        }
+    }
+
+    // MARK: - Reader Canvas
+    @ViewBuilder
+    private var readerCanvas: some View {
+        if readerMode == .webtoon {
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 0) {
+                    ForEach(0..<pageCount, id: \.self) { index in
+                        webtoonPageView(index: index)
+                            .onAppear {
+                                currentPage = index
+                                ensurePageLoaded(index: index)
+                                prefetchAround(index: index)
+                                if index >= pageCount - 1 {
+                                    markCurrentChapterComplete()
+                                }
+                            }
+                    }
+
+                    chapterEndFooter
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showHUD.toggle()
+                }
+            }
+        } else {
+            TabView(selection: $currentPage) {
+                ForEach(0..<pageCount, id: \.self) { index in
+                    ReaderZoomablePage(
+                        image: pageImages[index],
+                        isFailed: failedPages.contains(index),
+                        pageNumber: index + 1,
+                        onRetry: {
+                            failedPages.remove(index)
+                            ensurePageLoaded(index: index)
+                        },
+                        onTapCenter: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showHUD.toggle()
+                            }
+                        },
+                        onTapLeftEdge: {
+                            turnPage(isLeftEdge: true)
+                        },
+                        onTapRightEdge: {
+                            turnPage(isLeftEdge: false)
+                        }
+                    )
+                    .tag(index)
+                    .onAppear {
+                        ensurePageLoaded(index: index)
+                        prefetchAround(index: index)
+                    }
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .environment(\.layoutDirection, readerMode == .pagedRTL ? .rightToLeft : .leftToRight)
+            .ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private func webtoonPageView(index: Int) -> some View {
+        if let image = pageImages[index] {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity)
+        } else if failedPages.contains(index) {
+            VStack(spacing: 10) {
+                Text("Failed to load page \(index + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+                Button("Retry") {
+                    failedPages.remove(index)
+                    ensurePageLoaded(index: index)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 320)
+            .background(Color.white.opacity(0.05))
+        } else {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                Text("Page \(index + 1)")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 420)
+            .background(Color.white.opacity(0.03))
+        }
+    }
+
+    private var chapterEndFooter: some View {
+        VStack(spacing: 14) {
+            if let ch = activeChapter {
+                Text("Finished Ch. \(ch.formattedChapterNumber)")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+            }
+            HStack(spacing: 12) {
+                if hasNextChapter {
+                    Button {
+                        markCurrentChapterComplete()
+                        currentChapterIndex += 1
+                    } label: {
+                        Label("Next Chapter", systemImage: "arrow.right.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        markCurrentChapterComplete()
+                        dismiss()
+                    } label: {
+                        Label("Finish & Close", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 44)
+        .background(Color.black)
+    }
+
+    // MARK: - HUD Overlay
+    private var hudOverlay: some View {
+        VStack {
+            // Top Bar
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(context.item.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        if let ch = activeChapter {
+                            Text("Ch. \(ch.formattedChapterNumber)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                        if isReadingOffline {
+                            Text("OFFLINE")
+                                .font(.system(size: 9, weight: .heavy))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.85), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                if let ch = activeChapter,
+                   !store.offlineChapters.isDownloaded(suwayomiChapterId: ch.id),
+                   store.suwayomiConfig.isConfigured {
+                    let isDownloading = store.offlineChapters.activeDownloads[ch.id] != nil
+                    Button {
+                        Task {
+                            await store.downloadChapter(
+                                item: context.item,
+                                suwayomiMangaId: ch.mangaId,
+                                chapter: ch
+                            )
+                        }
+                    } label: {
+                        if isDownloading {
+                            ProgressView()
+                                .tint(.white)
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .disabled(isDownloading)
+                }
+
+                Menu {
+                    ForEach(MangaReaderMode.allCases) { mode in
+                        Button {
+                            readerMode = mode
+                        } label: {
+                            Label(
+                                mode.rawValue,
+                                systemImage: readerMode == mode ? "checkmark" : mode.icon
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: readerMode.icon)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.75), Color.clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .top)
+            )
+
+            Spacer()
+
+            // Bottom Bar
+            if pageCount > 0 {
+                VStack(spacing: 10) {
+                    if pageCount > 1 {
+                        Slider(
+                            value: Binding(
+                                get: { Double(currentPage) },
+                                set: { currentPage = min(max(0, Int($0.rounded())), pageCount - 1) }
+                            ),
+                            in: 0...Double(pageCount - 1),
+                            step: 1
+                        )
+                        .tint(store.selectedTheme.accentColor)
+                    }
+
+                    HStack {
+                        Button {
+                            if hasPreviousChapter {
+                                currentChapterIndex -= 1
+                            }
+                        } label: {
+                            Label("Prev Ch", systemImage: "chevron.left")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .foregroundStyle(hasPreviousChapter ? .white : .white.opacity(0.35))
+                        }
+                        .disabled(!hasPreviousChapter)
+
+                        Spacer()
+
+                        Text("Page \(min(currentPage + 1, pageCount)) / \(pageCount)")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+
+                        Spacer()
+
+                        Button {
+                            if hasNextChapter {
+                                markCurrentChapterComplete()
+                                currentChapterIndex += 1
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("Next Ch")
+                                Image(systemName: "chevron.right")
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .foregroundStyle(hasNextChapter ? .white : .white.opacity(0.35))
+                        }
+                        .disabled(!hasNextChapter)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: - Loading & Syncing
+    private func loadActiveChapter() async {
+        guard let chapter = activeChapter else {
+            isLoadingChapter = false
+            errorMessage = "Chapter not found."
+            return
+        }
+
+        isLoadingChapter = true
+        errorMessage = nil
+        pageImages = [:]
+        loadingPages = []
+        failedPages = []
+        remotePageURLs = []
+        currentPage = 0
+        pageCount = 0
+
+        if let localURLs = store.offlineChapters.localPageURLs(suwayomiChapterId: chapter.id) {
+            isReadingOffline = true
+            pageCount = localURLs.count
+            for (idx, fileURL) in localURLs.enumerated() {
+                if let img = UIImage(contentsOfFile: fileURL.path) {
+                    pageImages[idx] = img
+                } else {
+                    failedPages.insert(idx)
+                }
+            }
+            isLoadingChapter = false
+            return
+        }
+
+        isReadingOffline = false
+        guard store.suwayomiConfig.isConfigured else {
+            isLoadingChapter = false
+            errorMessage = "This chapter is not downloaded and Suwayomi server is not configured."
+            return
+        }
+
+        do {
+            let pages = try await store.suwayomi.fetchChapterPages(
+                config: store.suwayomiConfig,
+                chapterId: chapter.id
+            )
+            remotePageURLs = pages
+            pageCount = pages.count
+            isLoadingChapter = false
+
+            ensurePageLoaded(index: 0)
+            prefetchAround(index: 0)
+        } catch {
+            isLoadingChapter = false
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func ensurePageLoaded(index: Int) {
+        guard !isReadingOffline,
+              remotePageURLs.indices.contains(index),
+              pageImages[index] == nil,
+              !loadingPages.contains(index) else {
+            return
+        }
+
+        loadingPages.insert(index)
+        let urlString = remotePageURLs[index]
+        let config = store.suwayomiConfig
+        let service = store.suwayomi
+
+        Task {
+            do {
+                let data = try await service.downloadImageData(config: config, urlString: urlString)
+                if let img = UIImage(data: data) {
+                    pageImages[index] = img
+                    failedPages.remove(index)
+                } else {
+                    failedPages.insert(index)
+                }
+            } catch {
+                failedPages.insert(index)
+            }
+            loadingPages.remove(index)
+        }
+    }
+
+    private func prefetchAround(index: Int) {
+        guard !isReadingOffline else { return }
+        for offset in 1...2 {
+            let next = index + offset
+            if remotePageURLs.indices.contains(next) {
+                ensurePageLoaded(index: next)
+            }
+        }
+    }
+
+    private func turnPage(isLeftEdge: Bool) {
+        let goForward: Bool
+        if readerMode == .pagedRTL {
+            goForward = isLeftEdge
+        } else {
+            goForward = !isLeftEdge
+        }
+
+        if goForward {
+            if currentPage + 1 < pageCount {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    currentPage += 1
+                }
+            }
+        } else {
+            if currentPage > 0 {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    currentPage -= 1
+                }
+            }
+        }
+    }
+
+    private func markCurrentChapterComplete() {
+        guard let chapter = activeChapter,
+              !syncedChapterIds.contains(chapter.id) else {
+            return
+        }
+        syncedChapterIds.insert(chapter.id)
+        Task {
+            await store.completeChapter(item: context.item, chapter: chapter, pageCount: pageCount)
+        }
+    }
+}
+
+// MARK: - Zoomable Paged Reader Cell
+private struct ReaderZoomablePage: View {
+    let image: UIImage?
+    let isFailed: Bool
+    let pageNumber: Int
+    let onRetry: () -> Void
+    let onTapCenter: () -> Void
+    let onTapLeftEdge: () -> Void
+    let onTapRightEdge: () -> Void
+
+    @State private var scale: CGFloat = 1.0
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(scale)
+                        .animation(.spring(response: 0.25, dampingFraction: 0.85), value: scale)
+                } else if isFailed {
+                    VStack(spacing: 12) {
+                        Text("Failed to load page \(pageNumber)")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.8))
+                        Button("Retry", action: onRetry)
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("Page \(pageNumber)")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    scale = scale > 1.05 ? 1.0 : 2.2
+                }
+            }
+            .onTapGesture { location in
+                let width = max(geo.size.width, 1)
+                let relX = location.x / width
+                if relX < 0.25 {
+                    onTapLeftEdge()
+                } else if relX > 0.75 {
+                    onTapRightEdge()
+                } else {
+                    onTapCenter()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Offline Downloads Management Sheet
+struct DownloadsSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var readerContext: ReaderLaunchContext?
+
+    private struct MangaDownloadGroup: Identifiable {
+        let id: String
+        let title: String
+        let coverURL: String?
+        let records: [DownloadedChapterRecord]
+    }
+
+    private var groupedDownloads: [MangaDownloadGroup] {
+        let grouped = Dictionary(grouping: store.offlineChapters.downloadedChapters) { $0.mediaItemId }
+        return grouped.map { key, records in
+            let sorted = records.sorted { $0.chapterNumber > $1.chapterNumber }
+            let first = sorted.first
+            return MangaDownloadGroup(
+                id: key,
+                title: first?.mangaTitle ?? "Manga",
+                coverURL: first?.coverURL,
+                records: sorted
+            )
+        }
+        .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AmbientGlassBackground(imageURL: nil, accentHex: nil)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        summaryCard
+
+                        if groupedDownloads.isEmpty {
+                            emptyStateCard
+                        } else {
+                            ForEach(groupedDownloads) { group in
+                                mangaGroupCard(group)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                }
+            }
+            .navigationTitle("Downloads")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !store.offlineChapters.downloadedChapters.isEmpty {
+                        Button("Clear All", role: .destructive) {
+                            store.offlineChapters.deleteAllDownloads()
+                            store.showToast("Cleared all offline chapters")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .fullScreenCover(item: $readerContext) { ctx in
+                MangaReaderView(context: ctx)
+                    .environmentObject(store)
+            }
+        }
+    }
+
+    private var summaryCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Offline Storage")
+                        .font(.headline)
+                    Text("\(store.offlineChapters.downloadedChapters.count) chapters · \(store.offlineChapters.formattedTotalSize)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "internaldrive.fill")
+                    .font(.title2)
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+
+            if store.offlineChapters.pendingSyncCount > 0 {
+                Divider()
+                HStack {
+                    Label(
+                        "\(store.offlineChapters.pendingSyncCount) offline read(s) queued to sync",
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+
+                    Spacer()
+
+                    Button("Sync Now") {
+                        Task {
+                            await store.flushPendingOfflineSyncs()
+                            store.showToast("Sync attempt finished")
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(store.selectedTheme.accentGradient, in: Capsule())
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(16)
+        .liquidGlass(cornerRadius: 22)
+    }
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+            Text("No Offline Chapters")
+                .font(.headline)
+            Text("Open any manga in your library and tap Download next to a chapter to read it offline.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(28)
+        .liquidGlass(cornerRadius: 22)
+    }
+
+    private func mangaGroupCard(_ group: MangaDownloadGroup) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                PosterImage(urlString: group.coverURL, cornerRadius: 10)
+                    .frame(width: 44, height: 62)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(group.title)
+                        .font(.headline)
+                        .lineLimit(2)
+                    Text("\(group.records.count) chapter(s)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    store.offlineChapters.deleteAllForManga(mediaItemId: group.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.subheadline)
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+            }
+
+            Divider()
+
+            ForEach(group.records) { rec in
+                HStack(spacing: 10) {
+                    Button {
+                        openDownloadedChapter(rec, fromGroup: group)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("Ch. \(rec.formattedChapterNumber)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    if rec.isRead {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
+                                    if rec.needsAniListSync || rec.needsSuwayomiSync {
+                                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                Text("\(rec.chapterName) · \(rec.formattedSize)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "book.fill")
+                                .font(.caption)
+                                .foregroundStyle(store.selectedTheme.accentColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(role: .destructive) {
+                        store.offlineChapters.deleteChapter(recordId: rec.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(16)
+        .liquidGlass(cornerRadius: 22)
+    }
+
+    private func openDownloadedChapter(_ record: DownloadedChapterRecord, fromGroup group: MangaDownloadGroup) {
+        let ascending = group.records
+            .sorted { $0.chapterNumber < $1.chapterNumber }
+            .map { $0.asSuwayomiChapter }
+        let startIndex = ascending.firstIndex(where: { $0.id == record.suwayomiChapterId }) ?? 0
+
+        let resolvedItem = store.library.first(where: { $0.id == group.id }) ?? fallbackMediaItem(from: record)
+        readerContext = ReaderLaunchContext(
+            item: resolvedItem,
+            chapters: ascending,
+            initialIndex: startIndex
+        )
+    }
+
+    private func fallbackMediaItem(from record: DownloadedChapterRecord) -> MediaItem {
+        let subType = MangaSubFilter(rawValue: record.mangaSubTypeRaw)
+        let country: String?
+        let format: String?
+        switch subType {
+        case .manhwa:
+            country = "KR"
+            format = "MANGA"
+        case .manhua:
+            country = "CN"
+            format = "MANGA"
+        case .novel:
+            country = "JP"
+            format = "NOVEL"
+        default:
+            country = "JP"
+            format = "MANGA"
+        }
+
+        return MediaItem(
+            id: record.mediaItemId,
+            source: .anilist,
+            category: .manga,
+            anilistId: record.anilistId,
+            traktId: nil,
+            tmdbId: nil,
+            title: record.mangaTitle,
+            subtitle: nil,
+            synopsis: "",
+            coverURL: record.coverURL,
+            bannerURL: nil,
+            accentHex: nil,
+            status: .current,
+            progress: Int(floor(record.chapterNumber)),
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: format,
+            countryOfOrigin: country,
+            genres: [],
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: []
+        )
+    }
+}

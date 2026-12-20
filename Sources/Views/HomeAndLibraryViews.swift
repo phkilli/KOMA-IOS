@@ -52,6 +52,9 @@ struct HomeView: View {
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
             }
+            .sheet(isPresented: $showDownloads) {
+                DownloadsSheet().environmentObject(store)
+            }
         }
     }
 
@@ -236,6 +239,7 @@ struct LibraryView: View {
     @State private var showStudio = false
     @State private var showStats = false
     @State private var showPickForMe = false
+    @State private var showDownloads = false
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 14),
@@ -277,6 +281,9 @@ struct LibraryView: View {
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
             }
+            .sheet(isPresented: $showDownloads) {
+                DownloadsSheet().environmentObject(store)
+            }
         }
     }
 
@@ -295,6 +302,20 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
             }
+            Button { showDownloads = true } label: {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .foregroundStyle(
+                        (!store.offlineChapters.downloadedChapters.isEmpty || store.offlineChapters.pendingSyncCount > 0)
+                        ? store.selectedTheme.accentColor
+                        : .primary
+                    )
+            }
+            .buttonStyle(.plain)
+
             Button { showStats = true } label: {
                 Image(systemName: "chart.bar.fill")
                     .font(.subheadline.weight(.semibold))

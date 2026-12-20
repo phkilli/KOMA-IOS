@@ -170,6 +170,11 @@ struct MediaDetailView: View {
                     .liquidGlass(cornerRadius: 24)
                     .padding(.horizontal, 16)
 
+                    if item.category == .manga {
+                        SuwayomiMangaSection(item: item)
+                            .padding(.horizontal, 16)
+                    }
+
                     // Synopsis & Genres
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Overview")
@@ -243,6 +248,16 @@ struct MediaDetailView: View {
         .navigationDestination(item: $relatedToOpen) { nextItem in
             MediaDetailView(item: nextItem)
         }
+        .onChange(of: store.library.first(where: { $0.id == item.id })?.progress) { _, newProgress in
+            if let newProgress {
+                progress = newProgress
+            }
+        }
+        .onChange(of: store.library.first(where: { $0.id == item.id })?.status) { _, newStatus in
+            if let newStatus {
+                status = newStatus
+            }
+        }
     }
 }
 
@@ -250,6 +265,11 @@ struct MediaDetailView: View {
 struct SettingsView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
+
+    @State private var isTestingSuwayomi = false
+    @State private var suwayomiTestMessage: String?
+    @State private var suwayomiTestSuccess = false
+    @State private var showDownloads = false
 
     var body: some View {
         ZStack {
@@ -334,6 +354,65 @@ struct SettingsView: View {
                     }
                 }
 
+                // Suwayomi Server
+                Section("Suwayomi Server (Reader & Downloads)") {
+                    TextField("Server URL (e.g. http://100.x.y.z:4567)", text: $store.suwayomiServerURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    TextField("Username (Optional)", text: $store.suwayomiUsername)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Password (Optional)", text: $store.suwayomiPassword)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button {
+                        Task {
+                            isTestingSuwayomi = true
+                            suwayomiTestMessage = nil
+                            do {
+                                let info = try await store.testSuwayomiConnection()
+                                suwayomiTestSuccess = true
+                                suwayomiTestMessage = "Connected to \(info.name) v\(info.version)"
+                            } catch {
+                                suwayomiTestSuccess = false
+                                suwayomiTestMessage = error.localizedDescription
+                            }
+                            isTestingSuwayomi = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Test Suwayomi Connection", systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            if isTestingSuwayomi {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(!store.suwayomiConfig.isConfigured || isTestingSuwayomi)
+
+                    if let suwayomiTestMessage {
+                        Text(suwayomiTestMessage)
+                            .font(.caption)
+                            .foregroundStyle(suwayomiTestSuccess ? .green : .red)
+                    }
+
+                    Button {
+                        showDownloads = true
+                    } label: {
+                        HStack {
+                            Label("Offline Downloads", systemImage: "arrow.down.circle.fill")
+                            Spacer()
+                            Text("\(store.offlineChapters.downloadedChapters.count) ch · \(store.offlineChapters.formattedTotalSize)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Section("Redirect URIs (For Developer Dashboards)") {
                     LabeledContent("AniList", value: AppConfig.aniListRedirectURI)
                     LabeledContent("Trakt", value: AppConfig.traktRedirectURI)
@@ -348,5 +427,402 @@ struct SettingsView: View {
                     .fontWeight(.semibold)
             }
         }
+        .sheet(isPresented: $showDownloads) {
+            DownloadsSheet()
+                .environmentObject(store)
+        }
+    }
+}
+
+// MARK: - Suwayomi Reader & Chapters Section
+private struct SuwayomiMangaSection: View {
+    @EnvironmentObject var store: KomaStore
+    let item: MediaItem
+
+    @State private var matchedManga: SuwayomiManga?
+    @State private var chapters: [SuwayomiChapter] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var showAllChapters = false
+    @State private var showMatchPicker = false
+    @State private var readerContext: ReaderLaunchContext?
+
+    private var offlineRecords: [DownloadedChapterRecord] {
+        store.offlineChapters.chapters(for: item.id)
+    }
+
+    private var effectiveChaptersDescending: [SuwayomiChapter] {
+        if !chapters.isEmpty {
+            return chapters
+        }
+        return offlineRecords.map { $0.asSuwayomiChapter }
+    }
+
+    private var ascendingChapters: [SuwayomiChapter] {
+        effectiveChaptersDescending.sorted {
+            if $0.chapterNumber != $1.chapterNumber {
+                return $0.chapterNumber < $1.chapterNumber
+            }
+            return $0.id < $1.id
+        }
+    }
+
+    private var nextChapterToRead: SuwayomiChapter? {
+        let currentProg = store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
+        let unread = ascendingChapters.first { $0.chapterNumber > Double(currentProg) && !$0.isRead }
+        return unread ?? ascendingChapters.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Reader & Chapters")
+                        .font(.headline)
+                    if let matchedManga {
+                        Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if !offlineRecords.isEmpty {
+                        Text("\(offlineRecords.count) chapter(s) downloaded offline")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Spacer()
+
+                if store.suwayomiConfig.isConfigured {
+                    Button("Match") {
+                        showMatchPicker = true
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+
+                    Button {
+                        Task { await loadChapters(refreshOnline: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .disabled(isLoading)
+                }
+            }
+
+            if let nextCh = nextChapterToRead {
+                Button {
+                    openChapter(nextCh)
+                } label: {
+                    HStack {
+                        Image(systemName: "book.fill")
+                        Text("Read Ch. \(nextCh.formattedChapterNumber)")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Loading chapters from Suwayomi...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else if !store.suwayomiConfig.isConfigured && offlineRecords.isEmpty {
+                Text("Configure your Suwayomi server in Settings to read and download chapters.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let errorMessage, effectiveChaptersDescending.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    if store.suwayomiConfig.isConfigured {
+                        Button("Search Suwayomi Manually") {
+                            showMatchPicker = true
+                        }
+                        .font(.caption.weight(.bold))
+                    }
+                }
+            }
+
+            if !effectiveChaptersDescending.isEmpty {
+                let displayed = showAllChapters ? effectiveChaptersDescending : Array(effectiveChaptersDescending.prefix(10))
+
+                VStack(spacing: 8) {
+                    ForEach(displayed) { ch in
+                        chapterRow(ch)
+                    }
+                }
+
+                if effectiveChaptersDescending.count > 10 {
+                    Button {
+                        withAnimation { showAllChapters.toggle() }
+                    } label: {
+                        Text(showAllChapters ? "Show Less" : "Show All \(effectiveChaptersDescending.count) Chapters")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(18)
+        .liquidGlass(cornerRadius: 24)
+        .task(id: item.id) {
+            if store.suwayomiConfig.isConfigured && chapters.isEmpty {
+                await loadChapters(refreshOnline: false)
+            }
+        }
+        .sheet(isPresented: $showMatchPicker) {
+            SuwayomiMatchPickerSheet(
+                initialQuery: item.title,
+                onSelect: { selected in
+                    store.saveSuwayomiMangaId(selected.id, for: item.id)
+                    matchedManga = selected
+                    Task { await loadChapters(refreshOnline: false) }
+                }
+            )
+            .environmentObject(store)
+        }
+        .fullScreenCover(item: $readerContext) { ctx in
+            MangaReaderView(context: ctx)
+                .environmentObject(store)
+        }
+    }
+
+    @ViewBuilder
+    private func chapterRow(_ ch: SuwayomiChapter) -> some View {
+        let isOffline = store.offlineChapters.isDownloaded(suwayomiChapterId: ch.id)
+        let dlProgress = store.offlineChapters.activeDownloads[ch.id]
+
+        HStack(spacing: 10) {
+            Button {
+                openChapter(ch)
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Ch. \(ch.formattedChapterNumber)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ch.isRead ? .secondary : .primary)
+                            if ch.isRead {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        Text(ch.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let dlProgress {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                    Text("\(dlProgress.completedPages)/\(dlProgress.totalPages)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            } else if isOffline {
+                Image(systemName: "checkmark.icloud.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.green)
+                    .contextMenu {
+                        if let rec = store.offlineChapters.record(for: ch.id) {
+                            Button("Delete Offline Chapter", role: .destructive) {
+                                store.offlineChapters.deleteChapter(recordId: rec.id)
+                            }
+                        }
+                    }
+            } else if store.suwayomiConfig.isConfigured {
+                Button {
+                    Task {
+                        await store.downloadChapter(item: item, suwayomiMangaId: ch.mangaId, chapter: ch)
+                    }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func openChapter(_ chapter: SuwayomiChapter) {
+        let asc = ascendingChapters
+        let idx = asc.firstIndex(where: { $0.id == chapter.id }) ?? 0
+        readerContext = ReaderLaunchContext(
+            item: item,
+            chapters: asc,
+            initialIndex: idx
+        )
+    }
+
+    private func loadChapters(refreshOnline: Bool) async {
+        guard store.suwayomiConfig.isConfigured else { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            let mangaId: Int
+            if let savedId = store.suwayomiMangaId(for: item.id) {
+                mangaId = savedId
+            } else {
+                let matches = try await store.searchSuwayomiManga(query: item.title)
+                guard let best = matches.first else {
+                    errorMessage = "No match found in Suwayomi for \"\(item.title)\"."
+                    return
+                }
+                matchedManga = best
+                mangaId = best.id
+                store.saveSuwayomiMangaId(best.id, for: item.id)
+            }
+
+            let fetched = try await store.suwayomi.fetchChapters(
+                config: store.suwayomiConfig,
+                mangaId: mangaId,
+                refreshOnline: refreshOnline
+            )
+            chapters = fetched
+            if fetched.isEmpty {
+                errorMessage = "Matched manga has 0 chapters in Suwayomi."
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct SuwayomiMatchPickerSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var query: String
+    @State private var results: [SuwayomiManga] = []
+    @State private var isSearching = false
+    @State private var errorMessage: String?
+
+    let onSelect: (SuwayomiManga) -> Void
+
+    init(initialQuery: String, onSelect: @escaping (SuwayomiManga) -> Void) {
+        _query = State(initialValue: initialQuery)
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("Search Suwayomi...", text: $query)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await runSearch() } }
+                        Button("Search") {
+                            Task { await runSearch() }
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+
+                if isSearching {
+                    Section {
+                        HStack {
+                            ProgressView()
+                            Text("Searching Suwayomi...")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } else {
+                    Section("Matches (\(results.count))") {
+                        ForEach(results) { manga in
+                            Button {
+                                onSelect(manga)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: manga.thumbnailUrl, cornerRadius: 8)
+                                        .frame(width: 40, height: 56)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(manga.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            if let src = manga.sourceName {
+                                                Text(src)
+                                            }
+                                            if let count = manga.chaptersCount {
+                                                Text("· \(count) ch")
+                                            }
+                                            if manga.inLibrary {
+                                                Text("· In Library")
+                                                    .foregroundStyle(.green)
+                                            }
+                                        }
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Match Suwayomi Manga")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .task {
+                await runSearch()
+            }
+        }
+    }
+
+    private func runSearch() async {
+        isSearching = true
+        errorMessage = nil
+        do {
+            results = try await store.searchSuwayomiManga(query: query)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isSearching = false
     }
 }

@@ -6,6 +6,8 @@ import Combine
 final class KomaStore: ObservableObject {
     let auth = AuthManager()
     let notifications = NotificationManager()
+    let suwayomi = SuwayomiService()
+    let offlineChapters = OfflineChapterStore()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -67,6 +69,25 @@ final class KomaStore: ObservableObject {
         didSet { KeychainHelper.save(tmdbApiKey, for: "cfg_tmdb_api_key") }
     }
 
+    // Suwayomi Server (LAN / Tailscale)
+    @Published var suwayomiServerURL: String {
+        didSet { KeychainHelper.save(suwayomiServerURL, for: "cfg_suwayomi_url") }
+    }
+    @Published var suwayomiUsername: String {
+        didSet { KeychainHelper.save(suwayomiUsername, for: "cfg_suwayomi_username") }
+    }
+    @Published var suwayomiPassword: String {
+        didSet { KeychainHelper.save(suwayomiPassword, for: "cfg_suwayomi_password") }
+    }
+
+    var suwayomiConfig: SuwayomiConfig {
+        SuwayomiConfig(
+            serverURL: suwayomiServerURL,
+            username: suwayomiUsername,
+            password: suwayomiPassword
+        )
+    }
+
     init() {
         let savedThemeKey = UserDefaults.standard.string(forKey: "koma_selected_theme") ?? KomaTheme.prismGlass.rawValue
         let loadedTheme = KomaTheme(rawValue: savedThemeKey) ?? .prismGlass
@@ -79,11 +100,20 @@ final class KomaStore: ObservableObject {
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
         self.traktClientSecret = KeychainHelper.read(for: "cfg_trakt_client_secret") ?? AppConfig.defaultTraktClientSecret
         self.tmdbApiKey = KeychainHelper.read(for: "cfg_tmdb_api_key") ?? AppConfig.defaultTMDBApiKey
+        self.suwayomiServerURL = KeychainHelper.read(for: "cfg_suwayomi_url") ?? ""
+        self.suwayomiUsername = KeychainHelper.read(for: "cfg_suwayomi_username") ?? ""
+        self.suwayomiPassword = KeychainHelper.read(for: "cfg_suwayomi_password") ?? ""
 
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
 
         notifications.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        offlineChapters.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
@@ -451,6 +481,7 @@ final class KomaStore: ObservableObject {
         schedule = (finalAnimeSched + finalTVSched).sorted { $0.airingAt < $1.airingAt }
 
         await refreshMangaDrops()
+        await flushPendingOfflineSyncs()
         syncNotifications()
     }
 
@@ -758,6 +789,182 @@ final class KomaStore: ObservableObject {
                 withAnimation(.easeOut) {
                     toastMessage = nil
                 }
+            }
+        }
+    }
+
+    // MARK: - Suwayomi & Offline Reader
+    private static let suwayomiMapKey = "koma_suwayomi_manga_map"
+
+    func suwayomiMangaId(for mediaItemId: String) -> Int? {
+        let map = UserDefaults.standard.dictionary(forKey: Self.suwayomiMapKey) as? [String: Int]
+        return map?[mediaItemId]
+    }
+
+    func saveSuwayomiMangaId(_ suwayomiId: Int?, for mediaItemId: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.suwayomiMapKey) as? [String: Int]) ?? [:]
+        if let suwayomiId {
+            map[mediaItemId] = suwayomiId
+        } else {
+            map.removeValue(forKey: mediaItemId)
+        }
+        UserDefaults.standard.set(map, forKey: Self.suwayomiMapKey)
+        objectWillChange.send()
+    }
+
+    func testSuwayomiConnection() async throws -> SuwayomiServerInfo {
+        try await suwayomi.testConnection(config: suwayomiConfig)
+    }
+
+    func searchSuwayomiManga(query: String) async throws -> [SuwayomiManga] {
+        let direct = try await suwayomi.searchManga(config: suwayomiConfig, query: query)
+        if !direct.isEmpty {
+            return direct
+        }
+        let libraryList = try await suwayomi.fetchLibraryManga(config: suwayomiConfig)
+        let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty else { return libraryList }
+        return libraryList.filter { $0.title.lowercased().contains(lowered) }
+    }
+
+    func downloadChapter(item: MediaItem, suwayomiMangaId: Int, chapter: SuwayomiChapter) async {
+        guard suwayomiConfig.isConfigured else {
+            showToast("Configure Suwayomi server in Settings first.")
+            return
+        }
+        do {
+            _ = try await offlineChapters.downloadChapter(
+                item: item,
+                suwayomiMangaId: suwayomiMangaId,
+                chapter: chapter,
+                service: suwayomi,
+                config: suwayomiConfig
+            )
+            showToast("Downloaded Ch \(chapter.formattedChapterNumber)")
+        } catch {
+            if !isCancelledError(error) {
+                showToast("Download failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func completeChapter(item: MediaItem, chapter: SuwayomiChapter, pageCount: Int) async {
+        StreakManager.shared.recordActivity()
+        offlineChapters.markLocalRead(suwayomiChapterId: chapter.id)
+
+        let completedChapterNum = max(1, Int(floor(chapter.chapterNumber)))
+        let existingItem = library.first(where: { $0.id == item.id }) ?? item
+        let shouldAdvance = completedChapterNum > existingItem.progress
+
+        var needsAniListSync = false
+        var needsSuwayomiSync = false
+
+        if shouldAdvance {
+            let isDone = existingItem.totalCount != nil && completedChapterNum >= existingItem.totalCount!
+            let nextStatus: TrackStatus = isDone ? .completed : (existingItem.status == .planning || existingItem.status == nil ? .current : (existingItem.status ?? .current))
+            upsertLocalItem(existingItem, status: nextStatus, progress: completedChapterNum, score: existingItem.score)
+
+            if existingItem.source == .anilist,
+               let token = auth.aniListToken,
+               let mediaId = existingItem.anilistId {
+                do {
+                    try await aniList.updateEntry(
+                        token: token,
+                        mediaId: mediaId,
+                        status: nextStatus,
+                        progress: completedChapterNum,
+                        score: existingItem.score
+                    )
+                } catch {
+                    needsAniListSync = true
+                }
+            }
+        }
+
+        if suwayomiConfig.isConfigured {
+            do {
+                try await suwayomi.markChapterRead(
+                    config: suwayomiConfig,
+                    chapterId: chapter.id,
+                    isRead: true,
+                    lastPageRead: max(0, pageCount - 1)
+                )
+            } catch {
+                needsSuwayomiSync = true
+            }
+        } else {
+            needsSuwayomiSync = true
+        }
+
+        if needsAniListSync || needsSuwayomiSync {
+            offlineChapters.queueOfflineSync(
+                mediaItemId: existingItem.id,
+                anilistId: existingItem.anilistId,
+                mangaTitle: existingItem.title,
+                chapterNumber: completedChapterNum,
+                suwayomiChapterId: chapter.id,
+                needsAniListSync: needsAniListSync,
+                needsSuwayomiSync: needsSuwayomiSync
+            )
+            showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+        } else {
+            showToast("Completed Ch \(chapter.formattedChapterNumber)")
+        }
+    }
+
+    func flushPendingOfflineSyncs() async {
+        let queue = offlineChapters.pendingSyncs
+        guard !queue.isEmpty else { return }
+
+        for sync in queue {
+            var syncedAniList = false
+            var syncedSuwayomi = false
+
+            if sync.needsAniListSync,
+               let token = auth.aniListToken,
+               let mediaId = sync.anilistId {
+                let libItem = library.first(where: { $0.id == sync.mediaItemId || $0.anilistId == mediaId })
+                let targetProgress = max(sync.chapterNumber, libItem?.progress ?? 0)
+                let isDone = libItem?.totalCount != nil && targetProgress >= (libItem?.totalCount ?? Int.max)
+                let targetStatus: TrackStatus = isDone ? .completed : (libItem?.status ?? .current)
+                let targetScore = libItem?.score ?? 0
+
+                do {
+                    try await aniList.updateEntry(
+                        token: token,
+                        mediaId: mediaId,
+                        status: targetStatus,
+                        progress: targetProgress,
+                        score: targetScore
+                    )
+                    syncedAniList = true
+                } catch {
+                    syncedAniList = false
+                }
+            }
+
+            if sync.needsSuwayomiSync,
+               suwayomiConfig.isConfigured,
+               let swChapterId = sync.suwayomiChapterId {
+                do {
+                    try await suwayomi.markChapterRead(
+                        config: suwayomiConfig,
+                        chapterId: swChapterId,
+                        isRead: true,
+                        lastPageRead: 0
+                    )
+                    syncedSuwayomi = true
+                } catch {
+                    syncedSuwayomi = false
+                }
+            }
+
+            if syncedAniList || syncedSuwayomi {
+                offlineChapters.markSyncCompleted(
+                    syncId: sync.id,
+                    syncedAniList: syncedAniList,
+                    syncedSuwayomi: syncedSuwayomi
+                )
             }
         }
     }
