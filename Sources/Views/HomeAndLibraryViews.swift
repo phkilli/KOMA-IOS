@@ -52,9 +52,6 @@ struct HomeView: View {
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
             }
-            .sheet(isPresented: $showDownloads) {
-                DownloadsSheet().environmentObject(store)
-            }
         }
     }
 
