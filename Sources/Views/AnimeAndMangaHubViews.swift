@@ -12,6 +12,9 @@ struct AnimeHubView: View {
     @State private var showAlerts = false
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var isLaunchingPlayer = false
+    @State private var askPlayItem: MediaItem?
+    @State private var askPlayEpisode: Int = 1
+    @State private var showAskPlayerDialog = false
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 14),
@@ -99,6 +102,53 @@ struct AnimeHubView: View {
             .fullScreenCover(item: $playerContext) { ctx in
                 AnimePlayerView(context: ctx)
                     .environmentObject(store)
+            }
+            .confirmationDialog("Choose Player", isPresented: $showAskPlayerDialog, titleVisibility: .visible) {
+                if let item = askPlayItem {
+                    Button("Koma Player (Built-in)") {
+                        Task { await openInternalHubPlayer(for: item, targetEp: askPlayEpisode) }
+                    }
+                    if ExternalPlayerLauncher.isInstalled(.vlc) {
+                        Button("VLC") {
+                            Task {
+                                await store.launchExternalAnimePlayer(
+                                    item: item,
+                                    episodeNumber: askPlayEpisode,
+                                    preferredProvider: store.seanimeDefaultProvider,
+                                    dub: store.seanimePreferDub,
+                                    player: .vlc
+                                )
+                            }
+                        }
+                    }
+                    if ExternalPlayerLauncher.isInstalled(.infuse) {
+                        Button("Infuse") {
+                            Task {
+                                await store.launchExternalAnimePlayer(
+                                    item: item,
+                                    episodeNumber: askPlayEpisode,
+                                    preferredProvider: store.seanimeDefaultProvider,
+                                    dub: store.seanimePreferDub,
+                                    player: .infuse
+                                )
+                            }
+                        }
+                    }
+                    if ExternalPlayerLauncher.isInstalled(.outplayer) {
+                        Button("Outplayer") {
+                            Task {
+                                await store.launchExternalAnimePlayer(
+                                    item: item,
+                                    episodeNumber: askPlayEpisode,
+                                    preferredProvider: store.seanimeDefaultProvider,
+                                    dub: store.seanimePreferDub,
+                                    player: .outplayer
+                                )
+                            }
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
             }
         }
     }
@@ -290,27 +340,46 @@ struct AnimeHubView: View {
             return
         }
 
+        let targetEp = max(1, item.progress + 1)
+
+        switch store.defaultAnimePlayer {
+        case .koma:
+            await openInternalHubPlayer(for: item, targetEp: targetEp)
+        case .vlc, .infuse, .outplayer:
+            isLaunchingPlayer = true
+            await store.launchExternalAnimePlayer(
+                item: item,
+                episodeNumber: targetEp,
+                preferredProvider: store.seanimeDefaultProvider,
+                dub: store.seanimePreferDub,
+                player: store.defaultAnimePlayer
+            )
+            isLaunchingPlayer = false
+        case .ask:
+            askPlayItem = item
+            askPlayEpisode = targetEp
+            showAskPlayerDialog = true
+        }
+    }
+
+    private func openInternalHubPlayer(for item: MediaItem, targetEp: Int) async {
+        guard let mediaId = item.anilistId else { return }
         isLaunchingPlayer = true
         defer { isLaunchingPlayer = false }
 
         await store.loadSeanimeProvidersIfNeeded()
-        let provider = store.seanimeDefaultProvider
-        guard !provider.isEmpty else {
-            store.showToast("No Seanime providers found. Test connection in Settings.")
-            return
-        }
-
-        let targetEp = max(1, item.progress + 1)
-        let fetchedEpisodes = (try? await store.seanime.fetchEpisodes(
+        let fallbackResult = try? await store.seanime.fetchEpisodesWithFallback(
             config: store.seanimeConfig,
             anilistId: mediaId,
-            provider: provider,
+            preferredProvider: store.seanimeDefaultProvider,
+            allProviders: store.seanimeProviders,
             dub: store.seanimePreferDub
-        )) ?? []
+        )
 
-        let episodes = fetchedEpisodes.isEmpty
-            ? [SeanimeEpisode(number: targetEp, title: nil, image: nil, description: nil)]
-            : fetchedEpisodes
+        let chosenProvider = fallbackResult?.providerId ?? store.seanimeDefaultProvider
+        let episodes = (fallbackResult?.episodes.isEmpty == false)
+            ? fallbackResult!.episodes
+            : [SeanimeEpisode(number: targetEp, title: nil, image: nil, description: nil)]
 
         let resolvedEp = episodes.contains(where: { $0.number == targetEp })
             ? targetEp
@@ -320,7 +389,7 @@ struct AnimeHubView: View {
             item: item,
             episodes: episodes,
             initialEpisodeNumber: resolvedEp,
-            initialProvider: provider,
+            initialProvider: chosenProvider,
             initialDub: store.seanimePreferDub,
             providers: store.seanimeProviders
         )

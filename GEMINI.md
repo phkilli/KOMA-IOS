@@ -14,11 +14,11 @@
 - **Themes & Extras:** `Sources/KomaExtras.swift` (8 themes including icon-matching `Prism Glass` and `Prism Frost`, `OfflineLibraryCache`, `StreakManager`, `UndoSnapshot` + `komaUndoBanner`, `WatchReadLauncher`, `KomaStudioSheet`, `StatsDashboardSheet`, `PickForMeSheet`, `DiscoverService`).
 - **APIs & Services:**
   - `Sources/Services/AniListService.swift` — AniList GraphQL for Anime, Manga, Manhwa, Manhua, Light Novels, airing schedule, seasonal anime, trending manga, and personalized recommendations.
-  - `Sources/Services/SeanimeService.swift` — Seanime v3.10.5 REST API (`:43211`) for online streaming providers, episode lists by AniList ID, and `.m3u8`/`.mp4` stream sources with headers/subtitles.
+  - `Sources/Services/SeanimeService.swift` — Seanime v3.10.5 REST API (`:43211`) for online streaming providers, Dub/Sub fallback episode lists by AniList ID, `.m3u8`/`.mp4` stream sources with `/api/v1/proxy` support, and `ExternalPlayerLauncher` (VLC, Infuse, Outplayer).
   - `Sources/Services/SuwayomiService.swift` & `Sources/Services/OfflineChapterStore.swift` — Suwayomi GraphQL (`:4567`) and persistent offline chapter downloads in `Application Support/KomaChapters/`.
   - `Sources/Services/TraktTMDBService.swift` — Trakt + TMDB for TV Shows & Movies (strictly filters out Japanese animation so there is zero overlap with AniList).
   - `Sources/Services/MangaDropsAndNotifications.swift` — Public MangaDex API for "Latest Drops" + `UNUserNotificationCenter` local notifications (daily watch anime reminder + per-title episode/chapter alerts).
-- **Views:** `Sources/Views/RootTabView.swift`, `Sources/Views/HomeAndLibraryViews.swift`, `Sources/Views/AnimeAndMangaHubViews.swift`, `Sources/Views/AnimePlayerView.swift`, `Sources/Views/MangaReaderView.swift`, `Sources/Views/ScheduleAndSearchViews.swift`, `Sources/Views/DetailAndSettingsViews.swift`.
+- **Views:** `Sources/Views/RootTabView.swift`, `Sources/Views/HomeAndLibraryViews.swift`, `Sources/Views/AnimeAndMangaHubViews.swift`, `Sources/Views/AnimePlayerView.swift` (custom Crunchyroll-style `AVPlayerLayer` player with `.vtt`/`.srt`/`.ass` subtitle renderer, Skip Intro, Up Next countdown, and External Player menu), `Sources/Views/MangaReaderView.swift`, `Sources/Views/ScheduleAndSearchViews.swift`, `Sources/Views/DetailAndSettingsViews.swift`.
 
 ## Strict Coding Invariants
 - Keep pull-to-refresh wrapped in `await Task { @MainActor in ... }.value` to avoid `-999 cancelled` errors.

@@ -375,10 +375,17 @@ struct SettingsView: View {
 
                     Toggle("Prefer Dubbed Audio", isOn: $store.seanimePreferDub)
 
+                    Picker("Default Anime Player", selection: $store.defaultAnimePlayer) {
+                        ForEach(AnimePlayerPreference.allCases) { pref in
+                            Text(pref.rawValue).tag(pref)
+                        }
+                    }
+
                     if !store.seanimeProviders.isEmpty {
                         Picker("Default Provider", selection: $store.seanimeDefaultProvider) {
                             ForEach(store.seanimeProviders) { prov in
-                                Text(prov.name).tag(prov.id)
+                                Text(prov.supportsDubAudio ? "\(prov.name) · DUB" : prov.name)
+                                    .tag(prov.id)
                             }
                         }
                     }
@@ -507,6 +514,8 @@ private struct SeanimeAnimeSection: View {
     @State private var errorMessage: String?
     @State private var showAllEpisodes = false
     @State private var playerContext: AnimePlayerLaunchContext?
+    @State private var askEpisodeNumber: Int?
+    @State private var showPlayerPicker = false
 
     private var currentProgress: Int {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
@@ -543,6 +552,7 @@ private struct SeanimeAnimeSection: View {
                 if store.seanimeConfig.isConfigured {
                     Button {
                         isDub.toggle()
+                        episodes = []
                         Task { await loadEpisodes() }
                     } label: {
                         Text(isDub ? "DUB" : "SUB")
@@ -564,10 +574,11 @@ private struct SeanimeAnimeSection: View {
                             ForEach(store.seanimeProviders) { prov in
                                 Button {
                                     selectedProvider = prov.id
+                                    episodes = []
                                     Task { await loadEpisodes() }
                                 } label: {
                                     Label(
-                                        prov.name,
+                                        prov.supportsDubAudio ? "\(prov.name) (DUB)" : prov.name,
                                         systemImage: selectedProvider == prov.id ? "checkmark" : "play.rectangle"
                                     )
                                 }
@@ -667,6 +678,28 @@ private struct SeanimeAnimeSection: View {
             AnimePlayerView(context: ctx)
                 .environmentObject(store)
         }
+        .confirmationDialog("Choose Player", isPresented: $showPlayerPicker, titleVisibility: .visible) {
+            let ep = askEpisodeNumber ?? nextEpisodeNumber
+            Button("Koma Player (Built-in)") {
+                openInternalPlayer(episodeNumber: ep)
+            }
+            if ExternalPlayerLauncher.isInstalled(.vlc) {
+                Button("VLC") {
+                    Task { await openExternal(.vlc, episodeNumber: ep) }
+                }
+            }
+            if ExternalPlayerLauncher.isInstalled(.infuse) {
+                Button("Infuse") {
+                    Task { await openExternal(.infuse, episodeNumber: ep) }
+                }
+            }
+            if ExternalPlayerLauncher.isInstalled(.outplayer) {
+                Button("Outplayer") {
+                    Task { await openExternal(.outplayer, episodeNumber: ep) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
     private func episodeRow(_ ep: SeanimeEpisode) -> some View {
@@ -711,14 +744,45 @@ private struct SeanimeAnimeSection: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                openInternalPlayer(episodeNumber: ep.number)
+            } label: {
+                Label("Play in Koma Player", systemImage: "play.rectangle.fill")
+            }
+            Button {
+                Task { await openExternal(.vlc, episodeNumber: ep.number) }
+            } label: {
+                Label("Open in VLC", systemImage: "play.circle")
+            }
+            Button {
+                Task { await openExternal(.infuse, episodeNumber: ep.number) }
+            } label: {
+                Label("Open in Infuse", systemImage: "film")
+            }
+            Button {
+                Task { await openExternal(.outplayer, episodeNumber: ep.number) }
+            } label: {
+                Label("Open in Outplayer", systemImage: "play.tv")
+            }
+        }
     }
 
     private func launchPlayer(episodeNumber: Int) {
-        let provider = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
-        guard !provider.isEmpty else {
-            store.showToast("Select a Seanime provider first.")
-            return
+        switch store.defaultAnimePlayer {
+        case .koma:
+            openInternalPlayer(episodeNumber: episodeNumber)
+        case .vlc, .infuse, .outplayer:
+            let target = store.defaultAnimePlayer
+            Task { await openExternal(target, episodeNumber: episodeNumber) }
+        case .ask:
+            askEpisodeNumber = episodeNumber
+            showPlayerPicker = true
         }
+    }
+
+    private func openInternalPlayer(episodeNumber: Int) {
+        let provider = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
         let epList = episodes.isEmpty
             ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
             : episodes
@@ -733,30 +797,43 @@ private struct SeanimeAnimeSection: View {
         )
     }
 
+    private func openExternal(_ target: AnimePlayerPreference, episodeNumber: Int) async {
+        let provider = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
+        await store.launchExternalAnimePlayer(
+            item: item,
+            episodeNumber: episodeNumber,
+            preferredProvider: provider,
+            dub: isDub,
+            player: target
+        )
+    }
+
     private func loadEpisodes() async {
         guard store.seanimeConfig.isConfigured,
               let mediaId = item.anilistId else { return }
+        await store.loadSeanimeProvidersIfNeeded()
         if selectedProvider.isEmpty {
-            await store.loadSeanimeProvidersIfNeeded()
             selectedProvider = store.seanimeDefaultProvider
         }
-        guard !selectedProvider.isEmpty else { return }
 
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
 
         do {
-            episodes = try await store.seanime.fetchEpisodes(
+            let result = try await store.seanime.fetchEpisodesWithFallback(
                 config: store.seanimeConfig,
                 anilistId: mediaId,
-                provider: selectedProvider,
+                preferredProvider: selectedProvider,
+                allProviders: store.seanimeProviders,
                 dub: isDub
             )
-            if episodes.isEmpty {
-                errorMessage = "No episodes returned by \(activeProviderName)."
+            episodes = result.episodes
+            if selectedProvider != result.providerId {
+                selectedProvider = result.providerId
             }
         } catch {
+            episodes = []
             errorMessage = error.localizedDescription
         }
     }

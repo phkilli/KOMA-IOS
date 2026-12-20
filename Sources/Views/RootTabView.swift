@@ -48,6 +48,49 @@ struct RootTabView: View {
 
             // Floating Liquid Glass Dock (Quick-Track Pill + Tab Bar)
             VStack(spacing: 10) {
+                if let pending = store.pendingExternalMark {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mark Ep. \(pending.episodeNumber) watched?")
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                            Text(pending.item.title)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button("Mark Watched") {
+                            let target = pending
+                            store.pendingExternalMark = nil
+                            Task {
+                                await store.completeAnimeEpisode(item: target.item, episodeNumber: target.episodeNumber)
+                            }
+                        }
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(store.selectedTheme.accentGradient, in: Capsule())
+                        .foregroundStyle(.white)
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.pendingExternalMark = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .padding(6)
+                                .background(Color.primary.opacity(0.1), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .liquidGlass(cornerRadius: 20)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 if let toast = store.toastMessage {
                     Text(toast)
                         .font(.caption.weight(.semibold))

@@ -40,3 +40,8 @@ targets:
           NSAllowsArbitraryLoads: true
         UIBackgroundModes:
           - audio
+        LSApplicationQueriesSchemes:
+          - vlc-x-callback
+          - vlc
+          - infuse
+          - outplayer

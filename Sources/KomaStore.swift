@@ -107,7 +107,11 @@ final class KomaStore: ObservableObject {
     @Published var seanimePreferDub: Bool {
         didSet { UserDefaults.standard.set(seanimePreferDub, forKey: "koma_seanime_prefer_dub") }
     }
+    @Published var defaultAnimePlayer: AnimePlayerPreference {
+        didSet { UserDefaults.standard.set(defaultAnimePlayer.rawValue, forKey: "koma_default_anime_player") }
+    }
     @Published var seanimeProviders: [SeanimeProvider] = []
+    @Published var pendingExternalMark: ExternalPlaybackPendingMark? = nil
 
     var seanimeConfig: SeanimeConfig {
         SeanimeConfig(
@@ -135,6 +139,8 @@ final class KomaStore: ObservableObject {
         self.seanimeAuthToken = KeychainHelper.read(for: "cfg_seanime_token") ?? ""
         self.seanimeDefaultProvider = UserDefaults.standard.string(forKey: "koma_seanime_provider") ?? ""
         self.seanimePreferDub = UserDefaults.standard.bool(forKey: "koma_seanime_prefer_dub")
+        let savedPlayer = UserDefaults.standard.string(forKey: "koma_default_anime_player") ?? AnimePlayerPreference.koma.rawValue
+        self.defaultAnimePlayer = AnimePlayerPreference(rawValue: savedPlayer) ?? .koma
 
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
@@ -1093,6 +1099,72 @@ final class KomaStore: ObservableObject {
         }
         if !mangaRecs.isEmpty {
             mangaRecommendations = mangaRecs
+        }
+    }
+
+    func launchExternalAnimePlayer(
+        item: MediaItem,
+        episodeNumber: Int,
+        preferredProvider: String,
+        dub: Bool,
+        player: AnimePlayerPreference
+    ) async {
+        guard let mediaId = item.anilistId else {
+            showToast("Missing AniList ID for \(item.title)")
+            return
+        }
+        guard seanimeConfig.isConfigured else {
+            showToast("Configure Seanime server in Settings first.")
+            return
+        }
+
+        await loadSeanimeProvidersIfNeeded()
+        let providerToUse = preferredProvider.isEmpty ? seanimeDefaultProvider : preferredProvider
+
+        do {
+            let resolved = try await seanime.fetchSourcesWithFallback(
+                config: seanimeConfig,
+                anilistId: mediaId,
+                episodeNumber: episodeNumber,
+                preferredProvider: providerToUse,
+                allProviders: seanimeProviders,
+                dub: dub
+            )
+            guard let chosen = seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: dub),
+                  let proxied = seanime.proxiedStreamURL(config: seanimeConfig, source: chosen) else {
+                showToast("No playable stream URL found.")
+                return
+            }
+
+            let subURL: URL? = {
+                guard !dub, let subs = chosen.subtitles else { return nil }
+                let eng = subs.first(where: { $0.language.lowercased().contains("english") })
+                    ?? subs.first(where: { $0.isDefault == true })
+                    ?? subs.first
+                return eng.flatMap { URL(string: $0.url) }
+            }()
+
+            let opened = ExternalPlayerLauncher.open(
+                player: player,
+                streamURL: proxied.url,
+                subtitleURL: subURL,
+                isDub: dub
+            )
+
+            if opened {
+                pendingExternalMark = ExternalPlaybackPendingMark(
+                    item: item,
+                    episodeNumber: episodeNumber,
+                    playerName: player.rawValue
+                )
+                if !proxied.usedProxy && !(chosen.headers ?? [:]).isEmpty {
+                    showToast("Opened \(player.rawValue) (stream may require custom headers)")
+                }
+            } else {
+                showToast("Couldn't open \(player.rawValue). Make sure it is installed.")
+            }
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 }
