@@ -111,9 +111,14 @@ struct AnimePlayerView: View {
     @State private var syncedEpisodes: Set<Int> = []
     @State private var loadedPlayerEpisodeNumber: Int?
     @State private var pendingResumeSeconds: Double?
+    @State private var suppressResumeToastOnce = false
     @State private var resumeToastLabel: String?
     @State private var resumeToastTask: Task<Void, Never>?
     @State private var lastWatchSaveAt: Date = .distantPast
+    @State private var streamLoadTask: Task<Void, Never>?
+    @State private var switchingBannerText: String?
+    @State private var activeAudioIsDub: Bool
+    @State private var activeProviderName: String
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var statusObservation: NSKeyValueObservation?
@@ -131,6 +136,10 @@ struct AnimePlayerView: View {
         _currentEpisodeNumber = State(initialValue: context.initialEpisodeNumber)
         _selectedProvider = State(initialValue: context.initialProvider)
         _isDub = State(initialValue: context.initialDub)
+        _activeAudioIsDub = State(initialValue: context.initialDub)
+        let resolvedName = context.providers.first(where: { $0.id == context.initialProvider })?.name
+            ?? context.initialProvider
+        _activeProviderName = State(initialValue: resolvedName)
     }
 
     private var accentColor: Color {
@@ -180,8 +189,8 @@ struct AnimePlayerView: View {
         return skipIntervals.first(where: { t >= $0.startTime && t < ($0.endTime - 2.0) })
     }
 
-    private var loadTriggerKey: String {
-        "\(currentEpisodeNumber)|\(selectedProvider)|\(isDub)"
+    private var loadTriggerKey: Int {
+        currentEpisodeNumber
     }
 
     var body: some View {
@@ -396,6 +405,29 @@ struct AnimePlayerView: View {
                 .animation(.easeInOut(duration: 0.2), value: showHUD)
             }
 
+            // Seamless Audio / Provider Switching Pill
+            if let switchingBannerText {
+                VStack {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.75)
+                        Text(switchingBannerText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.35), radius: 10)
+                    .padding(.top, showHUD ? 68 : 20)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             // Up Next Card
             if showUpNext && hasNextEpisode && !isLoading && errorMessage == nil {
                 upNextCard
@@ -411,6 +443,7 @@ struct AnimePlayerView: View {
         }
         .onDisappear {
             persistCurrentWatchPosition(force: true)
+            streamLoadTask?.cancel()
             hudHideTask?.cancel()
             upNextTimerTask?.cancel()
             skipOverlayTask?.cancel()
@@ -443,8 +476,8 @@ struct AnimePlayerView: View {
         }
         .sheet(isPresented: $showSettingsSheet) {
             PlayerSettingsSheet(
-                isDub: $isDub,
-                selectedProvider: $selectedProvider,
+                isDub: activeAudioIsDub,
+                selectedProvider: selectedProvider,
                 providers: context.providers.isEmpty ? store.seanimeProviders : context.providers,
                 sources: sources,
                 selectedSource: selectedSource,
@@ -455,7 +488,15 @@ struct AnimePlayerView: View {
                 subtitleVerticalOffset: $subtitleVerticalOffset,
                 subtitleBackground: $subtitleBackground,
                 accentColor: accentColor,
-                onSelectSource: { src in selectSource(src) },
+                onToggleDub: { newDub in
+                    switchAudioMode(to: newDub)
+                },
+                onSelectProvider: { newProvider in
+                    switchProvider(to: newProvider)
+                },
+                onSelectSource: { src in
+                    selectSource(src, preserveTime: currentTime > 5 ? currentTime : nil, useReplaceCurrentItem: player != nil)
+                },
                 onSelectRate: { newRate in
                     playbackRate = newRate
                     if isPlaying && !isSpeedBoosted {
@@ -630,12 +671,32 @@ struct AnimePlayerView: View {
                             .foregroundStyle(.white.opacity(0.78))
                             .lineLimit(1)
 
-                        Text(isDub ? "DUB" : "SUB")
+                        Button {
+                            switchAudioMode(to: !activeAudioIsDub)
+                            resetHUDTimer()
+                        } label: {
+                            let modeLabel = activeAudioIsDub ? "DUB" : "SUB"
+                            let badgeText = activeProviderName.isEmpty ? modeLabel : "\(modeLabel) • \(activeProviderName)"
+                            HStack(spacing: 4) {
+                                Text(badgeText)
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 8, weight: .bold))
+                            }
                             .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.18), in: Capsule())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(activeAudioIsDub ? accentColor.opacity(0.38) : Color.white.opacity(0.18), in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    activeAudioIsDub ? accentColor.opacity(0.75) : Color.white.opacity(0.22),
+                                    lineWidth: 0.6
+                                )
+                            )
                             .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(switchingBannerText != nil)
                     }
                 }
 
@@ -1120,6 +1181,8 @@ struct AnimePlayerView: View {
             )
 
             episodes = resolved.episodes
+            activeAudioIsDub = isDub
+            activeProviderName = resolved.providerName
             if selectedProvider != resolved.providerId {
                 selectedProvider = resolved.providerId
                 store.showToast("Using \(resolved.providerName) for \(isDub ? "Dub" : "Sub")")
@@ -1135,22 +1198,163 @@ struct AnimePlayerView: View {
                 errorMessage = "No playable video sources returned."
             }
         } catch {
+            if error is CancellationError { return }
             isLoading = false
             isBuffering = false
             errorMessage = error.localizedDescription
         }
     }
 
-    private func selectSource(_ source: SeanimeVideoSource) {
-        let isSwitchingQualityOnSameEp = (loadedPlayerEpisodeNumber == currentEpisodeNumber && currentTime > 5)
-        let inMemoryPosition = currentTime
+    private func switchAudioMode(to targetDub: Bool) {
+        guard let mediaId = context.item.anilistId else { return }
+        let previousDub = activeAudioIsDub
+        let previousProvider = selectedProvider
+        let previousProviderName = activeProviderName
+        let capturedTime = currentTime
 
-        persistCurrentWatchPosition(force: true)
-        cleanupPlayer()
+        streamLoadTask?.cancel()
+        isDub = targetDub
+        store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: selectedProvider)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            switchingBannerText = targetDub ? "Switching to Dub..." : "Switching to Sub..."
+        }
+
+        streamLoadTask = Task {
+            await store.loadSeanimeProvidersIfNeeded()
+            let allProviders = context.providers.isEmpty ? store.seanimeProviders : context.providers
+            do {
+                let resolved = try await store.seanime.fetchSourcesWithFallback(
+                    config: store.seanimeConfig,
+                    anilistId: mediaId,
+                    episodeNumber: currentEpisodeNumber,
+                    preferredProvider: selectedProvider,
+                    allProviders: allProviders,
+                    dub: targetDub
+                )
+                guard !Task.isCancelled else { return }
+
+                let preferred = store.seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: targetDub)
+                guard let preferred else {
+                    throw SeanimeError.noSources
+                }
+
+                episodes = resolved.episodes
+                selectedProvider = resolved.providerId
+                activeProviderName = resolved.providerName
+                activeAudioIsDub = targetDub
+                sources = resolved.sources.videoSources
+                store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: resolved.providerId)
+
+                selectSource(
+                    preferred,
+                    preserveTime: capturedTime,
+                    useReplaceCurrentItem: player != nil
+                )
+                withAnimation(.easeOut(duration: 0.2)) {
+                    switchingBannerText = nil
+                }
+                if resolved.providerId != previousProvider {
+                    store.showToast("Switched to \(targetDub ? "Dub" : "Sub") via \(resolved.providerName)")
+                } else {
+                    store.showToast("Switched to \(targetDub ? "English Dub" : "Japanese Sub")")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                // Never silently fall back to the wrong audio mode; revert UI to actual playing audio
+                isDub = previousDub
+                selectedProvider = previousProvider
+                activeProviderName = previousProviderName
+                activeAudioIsDub = previousDub
+                store.watchHistory.setPreferredAudio(item: context.item, isDub: previousDub, provider: previousProvider)
+                withAnimation(.easeOut(duration: 0.2)) {
+                    switchingBannerText = nil
+                }
+                store.showToast("No \(targetDub ? "English Dub" : "Sub") found — staying on \(previousDub ? "Dub" : "Sub")")
+            }
+        }
+    }
+
+    private func switchProvider(to targetProviderId: String) {
+        guard let mediaId = context.item.anilistId, targetProviderId != selectedProvider else { return }
+        let previousProvider = selectedProvider
+        let previousProviderName = activeProviderName
+        let capturedTime = currentTime
+        let targetName = (context.providers.isEmpty ? store.seanimeProviders : context.providers)
+            .first(where: { $0.id == targetProviderId })?.name ?? targetProviderId
+
+        streamLoadTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            switchingBannerText = "Loading \(targetName)..."
+        }
+
+        streamLoadTask = Task {
+            await store.loadSeanimeProvidersIfNeeded()
+            let allProviders = context.providers.isEmpty ? store.seanimeProviders : context.providers
+            do {
+                let resolved = try await store.seanime.fetchSourcesWithFallback(
+                    config: store.seanimeConfig,
+                    anilistId: mediaId,
+                    episodeNumber: currentEpisodeNumber,
+                    preferredProvider: targetProviderId,
+                    allProviders: allProviders,
+                    dub: activeAudioIsDub
+                )
+                guard !Task.isCancelled else { return }
+
+                let preferred = store.seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: activeAudioIsDub)
+                guard let preferred else {
+                    throw SeanimeError.noSources
+                }
+
+                episodes = resolved.episodes
+                selectedProvider = resolved.providerId
+                activeProviderName = resolved.providerName
+                sources = resolved.sources.videoSources
+                store.watchHistory.setPreferredAudio(item: context.item, isDub: activeAudioIsDub, provider: resolved.providerId)
+
+                selectSource(
+                    preferred,
+                    preserveTime: capturedTime,
+                    useReplaceCurrentItem: player != nil
+                )
+                withAnimation(.easeOut(duration: 0.2)) {
+                    switchingBannerText = nil
+                }
+                store.showToast("Playing via \(resolved.providerName)")
+            } catch is CancellationError {
+                return
+            } catch {
+                selectedProvider = previousProvider
+                activeProviderName = previousProviderName
+                withAnimation(.easeOut(duration: 0.2)) {
+                    switchingBannerText = nil
+                }
+                store.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    private func selectSource(
+        _ source: SeanimeVideoSource,
+        preserveTime: Double? = nil,
+        useReplaceCurrentItem: Bool = false
+    ) {
+        let isSeamlessSwitch = useReplaceCurrentItem && player != nil
+        let isSwitchingQualityOnSameEp = !isSeamlessSwitch && (loadedPlayerEpisodeNumber == currentEpisodeNumber && currentTime > 5)
+        let inMemoryPosition = preserveTime ?? currentTime
+
+        if !isSeamlessSwitch {
+            persistCurrentWatchPosition(force: true)
+            cleanupPlayer()
+        } else {
+            detachItemObservers()
+        }
+
         selectedSource = source
         subtitles = source.subtitles ?? []
 
-        if isDub {
+        if activeAudioIsDub {
             selectedSubtitleId = "off"
             subtitleCues = []
         } else if let eng = subtitles.first(where: { $0.language.lowercased().contains("english") })
@@ -1169,17 +1373,22 @@ struct AnimePlayerView: View {
         }
 
         // Determine exact resume offset before recording start
-        if isSwitchingQualityOnSameEp {
+        if isSeamlessSwitch || isSwitchingQualityOnSameEp {
             pendingResumeSeconds = inMemoryPosition
+            suppressResumeToastOnce = true
         } else {
             pendingResumeSeconds = store.watchHistory
                 .record(for: context.item.anilistId)?
                 .resumablePosition(for: currentEpisodeNumber)
+            suppressResumeToastOnce = false
         }
 
-        currentTime = 0
-        duration = 0
-        bufferedTime = 0
+        if !isSeamlessSwitch {
+            currentTime = 0
+            duration = 0
+            bufferedTime = 0
+        }
+        isBuffering = true
         loadedPlayerEpisodeNumber = currentEpisodeNumber
         lastWatchSaveAt = Date()
 
@@ -1188,7 +1397,7 @@ struct AnimePlayerView: View {
             item: context.item,
             episodeNumber: currentEpisodeNumber,
             episodeTitle: currentEpisodeTitle,
-            isDub: isDub,
+            isDub: activeAudioIsDub,
             provider: selectedProvider
         )
 
@@ -1199,13 +1408,44 @@ struct AnimePlayerView: View {
 
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
-        let newPlayer = AVPlayer(playerItem: playerItem)
-        attachObservers(to: newPlayer, item: playerItem)
-        player = newPlayer
-        newPlayer.play()
-        newPlayer.rate = playbackRate
-        isPlaying = true
+
+        if isSeamlessSwitch, let existingPlayer = player {
+            existingPlayer.replaceCurrentItem(with: playerItem)
+            attachObservers(to: existingPlayer, item: playerItem)
+            existingPlayer.play()
+            existingPlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+            isPlaying = true
+        } else {
+            let newPlayer = AVPlayer(playerItem: playerItem)
+            attachObservers(to: newPlayer, item: playerItem)
+            player = newPlayer
+            newPlayer.play()
+            newPlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+            isPlaying = true
+        }
         resetHUDTimer()
+    }
+
+    private func applyHLSAudioTrack(to item: AVPlayerItem, preferDub: Bool) async {
+        guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
+        let options = group.options
+        guard options.count > 1 else { return }
+
+        let targetCodes = preferDub
+            ? ["en", "eng", "english"]
+            : ["ja", "jpn", "japanese"]
+
+        let matched = options.first { option in
+            let lang = (option.locale?.language.languageCode?.identifier ?? option.extendedLanguageTag ?? "").lowercased()
+            let title = option.displayName.lowercased()
+            return targetCodes.contains(where: { lang.hasPrefix($0) || title.contains($0) })
+        }
+
+        if let matched {
+            await MainActor.run {
+                item.select(matched, in: group)
+            }
+        }
     }
 
     private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
@@ -1218,9 +1458,18 @@ struct AnimePlayerView: View {
                     if dur.isFinite && dur > 0 {
                         duration = dur
                     }
+                    await applyHLSAudioTrack(to: observedItem, preferDub: activeAudioIsDub)
                     if let resumeOffset = pendingResumeSeconds {
+                        let skipToast = suppressResumeToastOnce
                         pendingResumeSeconds = nil
-                        if resumeOffset > 5 && (duration <= 0 || resumeOffset < duration * 0.90) {
+                        suppressResumeToastOnce = false
+                        if skipToast {
+                            if resumeOffset > 0.5 && (duration <= 0 || resumeOffset < duration) {
+                                let cm = CMTime(seconds: resumeOffset, preferredTimescale: 600)
+                                avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                                currentTime = resumeOffset
+                            }
+                        } else if resumeOffset > 5 && (duration <= 0 || resumeOffset < duration * 0.90) {
                             let targetSeek = max(0, resumeOffset - 2.0)
                             let cm = CMTime(seconds: targetSeek, preferredTimescale: 600)
                             avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -1285,9 +1534,7 @@ struct AnimePlayerView: View {
         }
     }
 
-    private func cleanupPlayer() {
-        persistCurrentWatchPosition(force: true)
-        loadedPlayerEpisodeNumber = nil
+    private func detachItemObservers() {
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }
@@ -1300,6 +1547,12 @@ struct AnimePlayerView: View {
         statusObservation = nil
         rateObservation?.invalidate()
         rateObservation = nil
+    }
+
+    private func cleanupPlayer() {
+        persistCurrentWatchPosition(force: true)
+        loadedPlayerEpisodeNumber = nil
+        detachItemObservers()
         pipController = nil
         player?.pause()
         player = nil
@@ -1642,8 +1895,8 @@ private struct SystemVolumeBridge: UIViewRepresentable {
 private struct PlayerSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    @Binding var isDub: Bool
-    @Binding var selectedProvider: String
+    let isDub: Bool
+    let selectedProvider: String
     let providers: [SeanimeProvider]
     let sources: [SeanimeVideoSource]
     let selectedSource: SeanimeVideoSource?
@@ -1655,6 +1908,8 @@ private struct PlayerSettingsSheet: View {
     @Binding var subtitleBackground: SubtitleBackgroundOption
     let accentColor: Color
 
+    let onToggleDub: (Bool) -> Void
+    let onSelectProvider: (String) -> Void
     let onSelectSource: (SeanimeVideoSource) -> Void
     let onSelectRate: (Float) -> Void
     let onSelectSubtitle: (String) -> Void
@@ -1665,7 +1920,15 @@ private struct PlayerSettingsSheet: View {
         NavigationStack {
             Form {
                 Section("Audio") {
-                    Picker("Language", selection: $isDub) {
+                    Picker("Language", selection: Binding(
+                        get: { isDub },
+                        set: { newVal in
+                            if newVal != isDub {
+                                onToggleDub(newVal)
+                                dismiss()
+                            }
+                        }
+                    )) {
                         Text("Japanese (Sub)").tag(false)
                         Text("English (Dub)").tag(true)
                     }
@@ -1674,7 +1937,15 @@ private struct PlayerSettingsSheet: View {
 
                 if !providers.isEmpty {
                     Section("Provider") {
-                        Picker("Source Provider", selection: $selectedProvider) {
+                        Picker("Source Provider", selection: Binding(
+                            get: { selectedProvider },
+                            set: { newVal in
+                                if newVal != selectedProvider {
+                                    onSelectProvider(newVal)
+                                    dismiss()
+                                }
+                            }
+                        )) {
                             ForEach(providers) { prov in
                                 Text(prov.supportsDubAudio ? "\(prov.name) · DUB" : prov.name)
                                     .tag(prov.id)

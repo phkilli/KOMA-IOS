@@ -380,6 +380,32 @@ final class LocalWatchHistoryStore: ObservableObject {
         persistInBackground()
     }
 
+    func setPreferredAudio(item: MediaItem, isDub: Bool, provider: String?) {
+        guard let anilistId = item.anilistId else { return }
+        let audio = isDub ? "dub" : "sub"
+        let now = Date()
+        if var rec = recordsByAniListId[anilistId] {
+            rec.preferredAudio = audio
+            if let provider, !provider.isEmpty {
+                rec.preferredProvider = provider
+            }
+            recordsByAniListId[anilistId] = rec
+        } else {
+            let ep = max(1, item.progress)
+            let rec = makeBaseRecord(
+                from: item,
+                anilistId: anilistId,
+                episodeNumber: ep,
+                episodeTitle: nil,
+                isDub: isDub,
+                provider: provider ?? "",
+                now: now
+            )
+            recordsByAniListId[anilistId] = rec
+        }
+        persistInBackground()
+    }
+
     func resetTimestamp(anilistId: Int, episodeNumber: Int? = nil) {
         guard var rec = recordsByAniListId[anilistId] else { return }
         let targetEp = episodeNumber ?? rec.lastEpisodeNumber

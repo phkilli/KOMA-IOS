@@ -1052,6 +1052,8 @@ private struct SeanimeAnimeSection: View {
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var askEpisodeNumber: Int?
     @State private var showPlayerPicker = false
+    @State private var hasInitializedPreferences = false
+    @State private var episodeLoadTask: Task<Void, Never>?
 
     private var currentProgress: Int {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
@@ -1123,9 +1125,12 @@ private struct SeanimeAnimeSection: View {
 
                 if store.seanimeConfig.isConfigured {
                     Button {
+                        let prevDub = isDub
+                        let prevProv = selectedProvider
                         isDub.toggle()
+                        store.watchHistory.setPreferredAudio(item: item, isDub: isDub, provider: selectedProvider)
                         episodes = []
-                        Task { await loadEpisodes() }
+                        triggerEpisodeLoad(revertDubOnEmpty: prevDub, revertProviderOnEmpty: prevProv)
                     } label: {
                         Text(isDub ? "DUB" : "SUB")
                             .font(.caption2.weight(.heavy))
@@ -1146,8 +1151,9 @@ private struct SeanimeAnimeSection: View {
                             ForEach(store.seanimeProviders) { prov in
                                 Button {
                                     selectedProvider = prov.id
+                                    store.watchHistory.setPreferredAudio(item: item, isDub: isDub, provider: prov.id)
                                     episodes = []
-                                    Task { await loadEpisodes() }
+                                    triggerEpisodeLoad()
                                 } label: {
                                     Label(
                                         prov.supportsDubAudio ? "\(prov.name) (DUB)" : prov.name,
@@ -1164,7 +1170,7 @@ private struct SeanimeAnimeSection: View {
                     }
 
                     Button {
-                        Task { await loadEpisodes() }
+                        triggerEpisodeLoad(forceRefresh: true)
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.bold))
@@ -1269,13 +1275,16 @@ private struct SeanimeAnimeSection: View {
         .padding(16)
         .komaEditorialCard(cornerRadius: 18)
         .task(id: item.id) {
-            if let saved = store.watchHistory.record(for: item.anilistId) {
-                isDub = saved.prefersDub
-                if let savedProv = saved.preferredProvider, !savedProv.isEmpty {
-                    selectedProvider = savedProv
+            if !hasInitializedPreferences {
+                hasInitializedPreferences = true
+                if let saved = store.watchHistory.record(for: item.anilistId) {
+                    isDub = saved.prefersDub
+                    if let savedProv = saved.preferredProvider, !savedProv.isEmpty {
+                        selectedProvider = savedProv
+                    }
+                } else {
+                    isDub = store.seanimePreferDub
                 }
-            } else {
-                isDub = store.seanimePreferDub
             }
             await store.loadSeanimeProvidersIfNeeded()
             if selectedProvider.isEmpty {
@@ -1285,7 +1294,23 @@ private struct SeanimeAnimeSection: View {
                 await loadEpisodes()
             }
         }
-        .fullScreenCover(item: $playerContext) { ctx in
+        .onDisappear {
+            episodeLoadTask?.cancel()
+        }
+        .fullScreenCover(item: $playerContext, onDismiss: {
+            if let saved = store.watchHistory.record(for: item.anilistId) {
+                let changed = (saved.prefersDub != isDub)
+                    || (saved.preferredProvider != nil && saved.preferredProvider != selectedProvider)
+                isDub = saved.prefersDub
+                if let savedProv = saved.preferredProvider, !savedProv.isEmpty {
+                    selectedProvider = savedProv
+                }
+                if changed {
+                    episodes = []
+                    triggerEpisodeLoad()
+                }
+            }
+        }) { ctx in
             AnimePlayerView(context: ctx)
                 .environmentObject(store)
         }
@@ -1528,9 +1553,31 @@ private struct SeanimeAnimeSection: View {
         )
     }
 
-    private func loadEpisodes() async {
+    private func triggerEpisodeLoad(
+        forceRefresh: Bool = false,
+        revertDubOnEmpty: Bool? = nil,
+        revertProviderOnEmpty: String? = nil
+    ) {
+        episodeLoadTask?.cancel()
+        episodeLoadTask = Task {
+            await loadEpisodes(
+                forceRefresh: forceRefresh,
+                revertDubOnEmpty: revertDubOnEmpty,
+                revertProviderOnEmpty: revertProviderOnEmpty
+            )
+        }
+    }
+
+    private func loadEpisodes(
+        forceRefresh: Bool = false,
+        revertDubOnEmpty: Bool? = nil,
+        revertProviderOnEmpty: String? = nil
+    ) async {
         guard store.seanimeConfig.isConfigured,
               let mediaId = item.anilistId else { return }
+        if forceRefresh {
+            await store.seanime.invalidateCache(for: mediaId)
+        }
         await store.loadSeanimeProvidersIfNeeded()
         if selectedProvider.isEmpty {
             selectedProvider = store.seanimeDefaultProvider
@@ -1550,9 +1597,11 @@ private struct SeanimeAnimeSection: View {
                 allProviders: store.seanimeProviders,
                 dub: isDub
             )
+            guard !Task.isCancelled else { return }
             episodes = result.episodes
             if selectedProvider != result.providerId {
                 selectedProvider = result.providerId
+                store.watchHistory.setPreferredAudio(item: item, isDub: isDub, provider: result.providerId)
             }
 
             // Auto-jump range filter to user's next episode
@@ -1562,9 +1611,36 @@ private struct SeanimeAnimeSection: View {
                     selectedRangeIndex = rIdx
                 }
             }
+        } catch is CancellationError {
+            return
         } catch {
-            episodes = []
-            errorMessage = error.localizedDescription
+            if let prevDub = revertDubOnEmpty {
+                let requestedLabel = isDub ? "English Dub" : "Sub"
+                let prevLabel = prevDub ? "Dub" : "Sub"
+                isDub = prevDub
+                if let prevProv = revertProviderOnEmpty, !prevProv.isEmpty {
+                    selectedProvider = prevProv
+                }
+                store.watchHistory.setPreferredAudio(item: item, isDub: prevDub, provider: selectedProvider)
+                store.showToast("No \(requestedLabel) found across providers — staying on \(prevLabel)")
+                if let fallback = try? await store.seanime.fetchEpisodesWithFallback(
+                    config: store.seanimeConfig,
+                    anilistId: mediaId,
+                    preferredProvider: selectedProvider,
+                    allProviders: store.seanimeProviders,
+                    dub: prevDub
+                ) {
+                    episodes = fallback.episodes
+                    selectedProvider = fallback.providerId
+                    errorMessage = nil
+                } else {
+                    episodes = []
+                    errorMessage = error.localizedDescription
+                }
+            } else {
+                episodes = []
+                errorMessage = error.localizedDescription
+            }
         }
 
         richMetadata = await metaTask

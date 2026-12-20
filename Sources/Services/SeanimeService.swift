@@ -132,7 +132,7 @@ enum SeanimeError: LocalizedError {
     case emptyResponse
     case noSources
     case noDubProviders
-    case noStreamFound(String)
+    case noStreamFound(String, checkedCount: Int)
 
     var errorDescription: String? {
         switch self {
@@ -148,13 +148,74 @@ enum SeanimeError: LocalizedError {
             return "No playable video sources found for this episode."
         case .noDubProviders:
             return "None of your installed Seanime providers support English Dub."
-        case .noStreamFound(let detail):
+        case .noStreamFound(let detail, _):
             return detail
         }
     }
 }
 
+private struct SeanimeEpisodeCacheKey: Hashable, Sendable {
+    let anilistId: Int
+    let provider: String
+    let dub: Bool
+}
+
+private struct SeanimeSourceCacheKey: Hashable, Sendable {
+    let anilistId: Int
+    let episodeNumber: Int
+    let provider: String
+    let dub: Bool
+}
+
+private actor SeanimeResponseCache {
+    private struct TimedEntry<Value: Sendable>: Sendable {
+        let value: Value
+        let storedAt: Date
+    }
+
+    private var episodesCache: [SeanimeEpisodeCacheKey: TimedEntry<[SeanimeEpisode]>] = [:]
+    private var sourcesCache: [SeanimeSourceCacheKey: TimedEntry<SeanimeEpisodeSources>] = [:]
+    private let episodeTTL: TimeInterval = 300
+    private let sourceTTL: TimeInterval = 120
+
+    func episodes(for key: SeanimeEpisodeCacheKey) -> [SeanimeEpisode]? {
+        guard let entry = episodesCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > episodeTTL {
+            episodesCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.value
+    }
+
+    func storeEpisodes(_ episodes: [SeanimeEpisode], for key: SeanimeEpisodeCacheKey) {
+        episodesCache[key] = TimedEntry(value: episodes, storedAt: Date())
+    }
+
+    func sources(for key: SeanimeSourceCacheKey) -> SeanimeEpisodeSources? {
+        guard let entry = sourcesCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > sourceTTL {
+            sourcesCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.value
+    }
+
+    func storeSources(_ sources: SeanimeEpisodeSources, for key: SeanimeSourceCacheKey) {
+        sourcesCache[key] = TimedEntry(value: sources, storedAt: Date())
+    }
+
+    func invalidate(anilistId: Int) {
+        episodesCache = episodesCache.filter { $0.key.anilistId != anilistId }
+        sourcesCache = sourcesCache.filter { $0.key.anilistId != anilistId }
+    }
+}
+
 final class SeanimeService: Sendable {
+    private let responseCache = SeanimeResponseCache()
+
+    func invalidateCache(for anilistId: Int) async {
+        await responseCache.invalidate(anilistId: anilistId)
+    }
     private func makeRequest(
         config: SeanimeConfig,
         path: String,
@@ -224,12 +285,19 @@ final class SeanimeService: Sendable {
         anilistId: Int,
         provider: String,
         dub: Bool,
-        timeout: TimeInterval = 14
+        timeout: TimeInterval = 14,
+        bypassCache: Bool = false
     ) async throws -> [SeanimeEpisode] {
+        let cacheKey = SeanimeEpisodeCacheKey(anilistId: anilistId, provider: provider, dub: dub)
+        if !bypassCache, let cached = await responseCache.episodes(for: cacheKey) {
+            return cached
+        }
+
+        // Seanime v3.10.5 Go backend reads "dubbed" (bool) in episode-list & episode-source
         let body: [String: Any] = [
             "mediaId": anilistId,
             "provider": provider,
-            "dub": dub
+            "dubbed": dub
         ]
         let req = try makeRequest(
             config: config,
@@ -240,7 +308,11 @@ final class SeanimeService: Sendable {
         )
         let data = try await perform(req)
         let decoded = try JSONDecoder().decode(SeanimeEnvelope<SeanimeEpisodeListPayload>.self, from: data)
-        return (decoded.data.episodes ?? []).sorted { $0.number < $1.number }
+        let sorted = (decoded.data.episodes ?? []).sorted { $0.number < $1.number }
+        if !sorted.isEmpty {
+            await responseCache.storeEpisodes(sorted, for: cacheKey)
+        }
+        return sorted
     }
 
     func fetchEpisodeSources(
@@ -249,13 +321,24 @@ final class SeanimeService: Sendable {
         episodeNumber: Int,
         provider: String,
         dub: Bool,
-        timeout: TimeInterval = 16
+        timeout: TimeInterval = 16,
+        bypassCache: Bool = false
     ) async throws -> SeanimeEpisodeSources {
+        let cacheKey = SeanimeSourceCacheKey(
+            anilistId: anilistId,
+            episodeNumber: episodeNumber,
+            provider: provider,
+            dub: dub
+        )
+        if !bypassCache, let cached = await responseCache.sources(for: cacheKey) {
+            return cached
+        }
+
         let body: [String: Any] = [
             "mediaId": anilistId,
             "episodeNumber": episodeNumber,
             "provider": provider,
-            "dub": dub
+            "dubbed": dub
         ]
         let req = try makeRequest(
             config: config,
@@ -269,6 +352,7 @@ final class SeanimeService: Sendable {
         if decoded.data.videoSources.isEmpty {
             throw SeanimeError.noSources
         }
+        await responseCache.storeSources(decoded.data, for: cacheKey)
         return decoded.data
     }
 
@@ -287,9 +371,10 @@ final class SeanimeService: Sendable {
         let priorityOrder = [
             "aq-anizone",
             "aq-anikoto",
-            "kaa",
-            "miruro-v2",
             "animeheaven",
+            "animex-online-streaming",
+            "miruro-v2",
+            "kaa",
             "anineko",
             "animeya",
             "hianime",
@@ -313,7 +398,7 @@ final class SeanimeService: Sendable {
         preferredProvider: String,
         allProviders: [SeanimeProvider],
         dub: Bool
-    ) async throws -> (providerId: String, episodes: [SeanimeEpisode], checked: [String]) {
+    ) async throws -> (providerId: String, providerName: String, episodes: [SeanimeEpisode], checked: [String]) {
         let candidates = orderedProviders(from: allProviders, preferredId: preferredProvider, dub: dub)
         let fallbackList: [SeanimeProvider]
         if candidates.isEmpty {
@@ -324,7 +409,7 @@ final class SeanimeService: Sendable {
                 SeanimeProvider(id: preferredProvider, name: preferredProvider, lang: nil, episodeServers: nil, supportsDub: dub)
             ]
         } else {
-            fallbackList = Array(candidates.prefix(6))
+            fallbackList = Array(candidates.prefix(12))
         }
 
         var checkedNames: [String] = []
@@ -338,13 +423,16 @@ final class SeanimeService: Sendable {
                 dub: dub,
                 timeout: 12
             ), !eps.isEmpty {
-                return (prov.id, eps, checkedNames)
+                return (prov.id, prov.name, eps, checkedNames)
             }
         }
 
         let audioLabel = dub ? "English Dub" : "Sub"
         let checkedText = checkedNames.isEmpty ? "none" : checkedNames.joined(separator: ", ")
-        throw SeanimeError.noStreamFound("No \(audioLabel) episodes found (checked: \(checkedText)).")
+        throw SeanimeError.noStreamFound(
+            "No \(audioLabel) episodes found across \(checkedNames.count) provider\(checkedNames.count == 1 ? "" : "s") (\(checkedText)).",
+            checkedCount: checkedNames.count
+        )
     }
 
     func fetchSourcesWithFallback(
@@ -365,7 +453,7 @@ final class SeanimeService: Sendable {
                 SeanimeProvider(id: preferredProvider, name: preferredProvider, lang: nil, episodeServers: nil, supportsDub: dub)
             ]
         } else {
-            fallbackList = Array(candidates.prefix(6))
+            fallbackList = Array(candidates.prefix(12))
         }
 
         var checkedNames: [String] = []
@@ -395,33 +483,74 @@ final class SeanimeService: Sendable {
                 provider: prov.id,
                 dub: dub,
                 timeout: 15
-            ), !srcs.videoSources.isEmpty {
-                return SeanimeResolvedPlayback(
-                    providerId: prov.id,
-                    providerName: prov.name,
-                    episodes: eps,
-                    sources: srcs,
-                    checkedProviders: checkedNames
-                )
+            ) {
+                let filtered = filterSources(srcs.videoSources, forDub: dub)
+                if !filtered.isEmpty {
+                    let cleanSources = SeanimeEpisodeSources(number: srcs.number, videoSources: filtered)
+                    return SeanimeResolvedPlayback(
+                        providerId: prov.id,
+                        providerName: prov.name,
+                        episodes: eps,
+                        sources: cleanSources,
+                        checkedProviders: checkedNames
+                    )
+                }
             }
         }
 
         let audioLabel = dub ? "English Dub" : "Sub"
         let checkedText = checkedNames.isEmpty ? "none" : checkedNames.joined(separator: ", ")
-        throw SeanimeError.noStreamFound("No \(audioLabel) streams available for Ep. \(episodeNumber) (checked: \(checkedText)).")
+        throw SeanimeError.noStreamFound(
+            "No \(audioLabel) streams found for Ep. \(episodeNumber) across \(checkedNames.count) provider\(checkedNames.count == 1 ? "" : "s") (\(checkedText)).",
+            checkedCount: checkedNames.count
+        )
+    }
+
+    func filterSources(_ sources: [SeanimeVideoSource], forDub dub: Bool) -> [SeanimeVideoSource] {
+        let matching = sources.filter { src in
+            let meta = "\(src.server ?? "") \(src.quality ?? "")".lowercased()
+            let tagsDub = meta.contains("dub")
+            let tagsSub = meta.contains("sub")
+            if dub {
+                // Exclude sources explicitly tagged Sub-only when Dub is requested
+                return !(tagsSub && !tagsDub)
+            } else {
+                // Exclude sources explicitly tagged Dub-only when Sub is requested
+                return !(tagsDub && !tagsSub)
+            }
+        }
+        return matching
     }
 
     func preferredVideoSource(from sources: [SeanimeVideoSource], dub: Bool) -> SeanimeVideoSource? {
+        let candidates = filterSources(sources, forDub: dub)
+        let pool = candidates.isEmpty ? sources : candidates
         if dub {
-            if let dubMatch = sources.first(where: {
+            if let dubMatch = pool.first(where: {
+                let s = ($0.server ?? "").lowercased()
+                let q = ($0.quality ?? "").lowercased()
+                return (s.contains("dub") || q.contains("dub")) && ($0.type ?? "").lowercased() == "m3u8"
+            }) ?? pool.first(where: {
                 let s = ($0.server ?? "").lowercased()
                 let q = ($0.quality ?? "").lowercased()
                 return s.contains("dub") || q.contains("dub")
             }) {
                 return dubMatch
             }
+        } else {
+            if let subMatch = pool.first(where: {
+                let s = ($0.server ?? "").lowercased()
+                let q = ($0.quality ?? "").lowercased()
+                return (s.contains("sub") || q.contains("sub")) && ($0.type ?? "").lowercased() == "m3u8"
+            }) ?? pool.first(where: {
+                let s = ($0.server ?? "").lowercased()
+                let q = ($0.quality ?? "").lowercased()
+                return s.contains("sub") || q.contains("sub")
+            }) {
+                return subMatch
+            }
         }
-        return sources.first(where: { ($0.type ?? "").lowercased() == "m3u8" }) ?? sources.first
+        return pool.first(where: { ($0.type ?? "").lowercased() == "m3u8" }) ?? pool.first
     }
 
     func proxiedStreamURL(config: SeanimeConfig, source: SeanimeVideoSource) -> (url: URL, usedProxy: Bool)? {
