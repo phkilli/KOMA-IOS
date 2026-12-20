@@ -5,6 +5,7 @@ final class AniListService {
 
     private let mediaFields = """
     id
+    idMal
     type
     format
     countryOfOrigin
@@ -437,7 +438,8 @@ final class AniListService {
             updatedAt: updated,
             nextAiringEpisode: media.nextAiringEpisode?.episode,
             nextAiringAt: nextAirDate,
-            relations: relations
+            relations: relations,
+            malId: media.idMal
         )
     }
 }
@@ -506,6 +508,7 @@ private struct ALEntry: Decodable {
 
 private struct ALMedia: Decodable {
     let id: Int
+    let idMal: Int?
     let type: String?
     let format: String?
     let countryOfOrigin: String?

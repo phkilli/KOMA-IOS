@@ -1,5 +1,7 @@
 import SwiftUI
 import AVFoundation
+import AVKit
+import MediaPlayer
 import UIKit
 
 struct AnimePlayerLaunchContext: Identifiable {
@@ -12,7 +14,29 @@ struct AnimePlayerLaunchContext: Identifiable {
     let providers: [SeanimeProvider]
 }
 
-private let crunchyOrange = Color(red: 0.957, green: 0.459, blue: 0.129)
+enum SubtitleFontSizeOption: String, CaseIterable, Identifiable {
+    case small = "Small"
+    case medium = "Medium"
+    case large = "Large"
+
+    var id: String { rawValue }
+
+    var pointSize: CGFloat {
+        switch self {
+        case .small: return 14
+        case .medium: return 17
+        case .large: return 21
+        }
+    }
+}
+
+enum SubtitleBackgroundOption: String, CaseIterable, Identifiable {
+    case shadow = "Clean Shadow"
+    case frosted = "Frosted Pill"
+    case opaque = "Dark Box"
+
+    var id: String { rawValue }
+}
 
 struct AnimePlayerView: View {
     @EnvironmentObject var store: KomaStore
@@ -41,27 +65,59 @@ struct AnimePlayerView: View {
 
     @State private var showHUD = true
     @State private var hudHideTask: Task<Void, Never>?
+    @State private var isScreenLocked = false
+    @State private var showUnlockPill = false
     @State private var useFillGravity = false
     @State private var playbackRate: Float = 1.0
+    @State private var isSpeedBoosted = false
     @State private var showSettingsSheet = false
 
-    @State private var skipOverlayText: String?
+    // Pro Gestures State
+    @State private var gestureDragMode: DragGestureMode?
+    @State private var dragStartTime: Double = 0
+    @State private var horizontalSeekDelta: Double = 0
+    @State private var brightnessLevel: CGFloat = UIScreen.main.brightness
+    @State private var volumeLevel: Float = AVAudioSession.sharedInstance().outputVolume
+    @State private var showBrightnessHUD = false
+    @State private var showVolumeHUD = false
+    @State private var volumeSetTrigger: Float? = nil
+
+    @State private var cumulativeSkipSeconds: Int = 0
     @State private var skipOverlayTask: Task<Void, Never>?
 
+    // AniSkip
+    @State private var skipIntervals: [AniSkipInterval] = []
+
+    // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
     @State private var selectedSubtitleId: String = "off"
     @State private var subtitleCues: [SubtitleCue] = []
+    @State private var subtitleFontSize: SubtitleFontSizeOption = .medium
+    @State private var subtitleVerticalOffset: Double = 24
+    @State private var subtitleBackground: SubtitleBackgroundOption = .shadow
 
+    // PiP & External Alerts
+    @State private var pipController: AVPictureInPictureController?
+    @State private var externalAlertMessage: String?
+
+    // Up Next
     @State private var showUpNext = false
     @State private var upNextDismissed = false
     @State private var upNextCountdown = 5
     @State private var upNextTimerTask: Task<Void, Never>?
 
+    // Sync & Observers
     @State private var syncedEpisodes: Set<Int> = []
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var statusObservation: NSKeyValueObservation?
     @State private var rateObservation: NSKeyValueObservation?
+
+    private enum DragGestureMode {
+        case brightness
+        case volume
+        case seek
+    }
 
     init(context: AnimePlayerLaunchContext) {
         self.context = context
@@ -69,6 +125,10 @@ struct AnimePlayerView: View {
         _currentEpisodeNumber = State(initialValue: context.initialEpisodeNumber)
         _selectedProvider = State(initialValue: context.initialProvider)
         _isDub = State(initialValue: context.initialDub)
+    }
+
+    private var accentColor: Color {
+        store.selectedTheme.accentColor
     }
 
     private var availableEpisodeNumbers: [Int] {
@@ -82,19 +142,13 @@ struct AnimePlayerView: View {
     }
 
     private var hasPreviousEpisode: Bool {
-        if let idx = currentEpisodeIndex {
-            return idx > 0
-        }
+        if let idx = currentEpisodeIndex { return idx > 0 }
         return currentEpisodeNumber > 1
     }
 
     private var hasNextEpisode: Bool {
-        if let idx = currentEpisodeIndex {
-            return idx + 1 < availableEpisodeNumbers.count
-        }
-        if let total = context.item.totalCount {
-            return currentEpisodeNumber < total
-        }
+        if let idx = currentEpisodeIndex { return idx + 1 < availableEpisodeNumbers.count }
+        if let total = context.item.totalCount { return currentEpisodeNumber < total }
         return true
     }
 
@@ -115,6 +169,11 @@ struct AnimePlayerView: View {
         return subtitleCues.first(where: { t >= $0.start && t <= $0.end })?.text
     }
 
+    private var activeSkipInterval: AniSkipInterval? {
+        let t = isScrubbing ? scrubTime : currentTime
+        return skipIntervals.first(where: { t >= $0.startTime && t < ($0.endTime - 2.0) })
+    }
+
     private var loadTriggerKey: String {
         "\(currentEpisodeNumber)|\(selectedProvider)|\(isDub)"
     }
@@ -123,86 +182,187 @@ struct AnimePlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
+            // Hidden MPVolumeView bridge for smooth system volume control
+            SystemVolumeBridge(targetVolume: $volumeSetTrigger)
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+
             if let player, !isLoading, errorMessage == nil {
                 PlayerLayerView(
                     player: player,
-                    videoGravity: useFillGravity ? .resizeAspectFill : .resizeAspect
+                    videoGravity: useFillGravity ? .resizeAspectFill : .resizeAspect,
+                    onPiPReady: { controller in
+                        pipController = controller
+                    }
                 )
                 .ignoresSafeArea()
             }
 
-            // Gesture Layer (Single Tap HUD Toggle + Double Tap Left/Right Seek)
+            // Pro Gesture Surface
             if !isLoading && errorMessage == nil {
-                gestureOverlay
+                gestureLayer
             }
 
-            // Active Subtitle Overlay
+            // Subtitle Overlay
             if let subText = activeSubtitleText, !isLoading && errorMessage == nil {
+                subtitleOverlay(subText)
+            }
+
+            // 2x Speed Long-Press Pill
+            if isSpeedBoosted {
                 VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "forward.fill")
+                        Text("2x Speed")
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    .padding(.top, 20)
                     Spacer()
-                    Text(subText)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .shadow(color: .black, radius: 3, x: 0, y: 1)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, showHUD ? 128 : 28)
                 }
                 .allowsHitTesting(false)
-                .animation(.easeInOut(duration: 0.2), value: showHUD)
+                .transition(.opacity)
             }
 
-            // Double-Tap Seek Indicator
-            if let skipOverlayText {
-                Text(skipOverlayText)
-                    .font(.title3.weight(.heavy))
+            // Horizontal Drag Seek Preview Pill
+            if gestureDragMode == .seek {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        Text(formatTime(scrubTime))
+                            .font(.title3.weight(.bold).monospacedDigit())
+                        Text(horizontalSeekDelta >= 0 ? "+\(formatTime(horizontalSeekDelta))" : "-\(formatTime(abs(horizontalSeekDelta)))")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(accentColor)
+                    }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.72), in: Capsule())
-                    .overlay(Capsule().strokeBorder(crunchyOrange, lineWidth: 1.5))
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Cumulative Double-Tap Seek Pill
+            if cumulativeSkipSeconds != 0 {
+                Text(cumulativeSkipSeconds > 0 ? "+\(cumulativeSkipSeconds)s" : "\(cumulativeSkipSeconds)s")
+                    .font(.title3.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
                     .transition(.scale.combined(with: .opacity))
                     .allowsHitTesting(false)
             }
 
-            // Loading / Buffering / Error State
+            // Slim Brightness / Volume Vertical Bars
+            if showBrightnessHUD {
+                verticalMeterHUD(icon: "sun.max.fill", value: Double(brightnessLevel), alignLeft: true)
+            }
+            if showVolumeHUD {
+                verticalMeterHUD(icon: volumeLevel <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill", value: Double(volumeLevel), alignLeft: false)
+            }
+
+            // Loading / Buffering / Error
             if isLoading {
                 VStack(spacing: 14) {
                     ProgressView()
-                        .tint(crunchyOrange)
-                        .scaleEffect(1.3)
+                        .tint(.white)
+                        .scaleEffect(1.25)
                     Text("Loading Ep. \(currentEpisodeNumber) (\(isDub ? "Dub" : "Sub"))...")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.9))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.85))
                 }
             } else if let errorMessage {
                 errorStateView(errorMessage)
             } else if isBuffering {
                 ProgressView()
-                    .tint(crunchyOrange)
-                    .scaleEffect(1.25)
+                    .tint(.white)
+                    .scaleEffect(1.2)
                     .allowsHitTesting(false)
             }
 
-            // Crunchyroll-Style HUD
-            if showHUD && !isLoading && errorMessage == nil {
-                crunchyrollHUD
+            // Frosted Cinema HUD
+            if showHUD && !isScreenLocked && !isLoading && errorMessage == nil {
+                cinemaHUD
                     .transition(.opacity)
             }
 
-            // Up Next Auto-Play Card
+            // Screen Lock Floating Unlock Pill
+            if isScreenLocked && showUnlockPill && !isLoading && errorMessage == nil {
+                VStack {
+                    Spacer()
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            isScreenLocked = false
+                            showUnlockPill = false
+                            showHUD = true
+                        }
+                        resetHUDTimer()
+                    } label: {
+                        Label("Tap to Unlock", systemImage: "lock.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
+                    }
+                    .padding(.bottom, 32)
+                }
+                .transition(.opacity)
+            }
+
+            // Smart AniSkip Floating Pill (visible even if HUD is hidden during OP/ED)
+            if let skipInterval = activeSkipInterval, !isScreenLocked, !isLoading, errorMessage == nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            seekTo(seconds: skipInterval.endTime)
+                            showSkipIndicator(skipInterval.label)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(skipInterval.label)
+                                Image(systemName: "forward.end.fill")
+                                    .font(.caption2)
+                            }
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(accentColor.opacity(0.85), lineWidth: 1.2))
+                            .shadow(color: .black.opacity(0.4), radius: 10)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 20)
+                        .padding(.bottom, showHUD ? 116 : 28)
+                    }
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
+            // Up Next Card
             if showUpNext && hasNextEpisode && !isLoading && errorMessage == nil {
                 upNextCard
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
-        .statusBarHidden(!showHUD)
+        .statusBarHidden(!showHUD || isScreenLocked)
         .environment(\.colorScheme, .dark)
         .onAppear {
             configureAudioSession()
+            OrientationManager.shared.unlockForVideo(preferLandscape: true)
             resetHUDTimer()
         }
         .onDisappear {
@@ -210,9 +370,25 @@ struct AnimePlayerView: View {
             upNextTimerTask?.cancel()
             skipOverlayTask?.cancel()
             cleanupPlayer()
+            OrientationManager.shared.lockPortrait()
         }
         .task(id: loadTriggerKey) {
             await loadSources()
+        }
+        .alert("External Player", isPresented: Binding(
+            get: { externalAlertMessage != nil },
+            set: { if !$0 { externalAlertMessage = nil } }
+        )) {
+            Button("Copy Stream URL") {
+                if let src = selectedSource,
+                   let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
+                    ExternalPlayerLauncher.copyStreamURL(proxied.url)
+                    store.showToast("Stream URL copied")
+                }
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(externalAlertMessage ?? "")
         }
         .sheet(isPresented: $showSettingsSheet) {
             PlayerSettingsSheet(
@@ -224,12 +400,14 @@ struct AnimePlayerView: View {
                 playbackRate: $playbackRate,
                 subtitles: subtitles,
                 selectedSubtitleId: $selectedSubtitleId,
-                onSelectSource: { src in
-                    selectSource(src)
-                },
+                subtitleFontSize: $subtitleFontSize,
+                subtitleVerticalOffset: $subtitleVerticalOffset,
+                subtitleBackground: $subtitleBackground,
+                accentColor: accentColor,
+                onSelectSource: { src in selectSource(src) },
                 onSelectRate: { newRate in
                     playbackRate = newRate
-                    if isPlaying {
+                    if isPlaying && !isSpeedBoosted {
                         player?.rate = newRate
                     }
                 },
@@ -242,54 +420,149 @@ struct AnimePlayerView: View {
         }
     }
 
-    // MARK: - Gesture Overlay
-    private var gestureOverlay: some View {
+    // MARK: - Gesture Layer
+    private var gestureLayer: some View {
         GeometryReader { geo in
-            HStack(spacing: 0) {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .frame(width: geo.size.width * 0.30)
-                    .onTapGesture(count: 2) {
-                        seekBy(-10)
-                    }
-                    .onTapGesture {
-                        toggleHUD()
-                    }
+            let w = max(geo.size.width, 1)
+            let h = max(geo.size.height, 1)
 
-                Color.clear
-                    .contentShape(Rectangle())
-                    .frame(width: geo.size.width * 0.40)
-                    .onTapGesture {
-                        toggleHUD()
-                    }
+            ZStack {
+                if isScreenLocked {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showUnlockPill.toggle()
+                            }
+                        }
+                } else {
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: w * 0.32)
+                            .onTapGesture(count: 2) {
+                                performCumulativeSeek(-10)
+                            }
+                            .onTapGesture {
+                                toggleHUD()
+                            }
 
-                Color.clear
-                    .contentShape(Rectangle())
-                    .frame(width: geo.size.width * 0.30)
-                    .onTapGesture(count: 2) {
-                        seekBy(10)
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: w * 0.36)
+                            .onTapGesture {
+                                toggleHUD()
+                            }
+
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: w * 0.32)
+                            .onTapGesture(count: 2) {
+                                performCumulativeSeek(10)
+                            }
+                            .onTapGesture {
+                                toggleHUD()
+                            }
                     }
-                    .onTapGesture {
-                        toggleHUD()
-                    }
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.35)
+                            .onEnded { _ in
+                                guard isPlaying else { return }
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    isSpeedBoosted = true
+                                }
+                                player?.rate = 2.0
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 14)
+                            .onChanged { value in
+                                if isSpeedBoosted { return }
+                                if gestureDragMode == nil {
+                                    let dx = abs(value.translation.width)
+                                    let dy = abs(value.translation.height)
+                                    if dx > dy {
+                                        gestureDragMode = .seek
+                                        dragStartTime = currentTime
+                                        isScrubbing = true
+                                        hudHideTask?.cancel()
+                                    } else if value.startLocation.x < w * 0.5 {
+                                        gestureDragMode = .brightness
+                                        brightnessLevel = UIScreen.main.brightness
+                                        showBrightnessHUD = true
+                                    } else {
+                                        gestureDragMode = .volume
+                                        volumeLevel = AVAudioSession.sharedInstance().outputVolume
+                                        showVolumeHUD = true
+                                    }
+                                }
+
+                                switch gestureDragMode {
+                                case .seek:
+                                    let delta = Double(value.translation.width / w) * 180.0
+                                    let target = min(max(0, dragStartTime + delta), max(duration, 1))
+                                    horizontalSeekDelta = target - dragStartTime
+                                    scrubTime = target
+                                case .brightness:
+                                    let delta = -value.translation.height / (h * 0.65)
+                                    let next = min(max(0.05, brightnessLevel + delta * 0.12), 1.0)
+                                    brightnessLevel = next
+                                    UIScreen.main.brightness = next
+                                case .volume:
+                                    let delta = Float(-value.translation.height / (h * 0.65))
+                                    let next = min(max(0.0, volumeLevel + delta * 0.12), 1.0)
+                                    volumeLevel = next
+                                    volumeSetTrigger = next
+                                case .none:
+                                    break
+                                }
+                            }
+                            .onEnded { _ in
+                                if isSpeedBoosted {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        isSpeedBoosted = false
+                                    }
+                                    if isPlaying {
+                                        player?.rate = playbackRate
+                                    }
+                                }
+                                if gestureDragMode == .seek {
+                                    isScrubbing = false
+                                    seekTo(seconds: scrubTime)
+                                    resetHUDTimer()
+                                }
+                                gestureDragMode = nil
+                                showBrightnessHUD = false
+                                showVolumeHUD = false
+                            }
+                    )
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onEnded { scale in
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    useFillGravity = scale > 1.08
+                                }
+                            }
+                    )
+                }
             }
         }
         .ignoresSafeArea()
     }
 
-    // MARK: - Crunchyroll HUD
-    private var crunchyrollHUD: some View {
+    // MARK: - Frosted Cinema HUD
+    private var cinemaHUD: some View {
         VStack(spacing: 0) {
             // Top Bar
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     cleanupPlayer()
                     dismiss()
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .bold))
-                        .frame(width: 38, height: 38)
-                        .background(Color.black.opacity(0.55), in: Circle())
+                        .font(.system(size: 15, weight: .bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
 
@@ -300,21 +573,68 @@ struct AnimePlayerView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
-                        Text("E\(currentEpisodeNumber)" + (currentEpisodeTitle.map { " • \($0)" } ?? ""))
+                        Text("E\(currentEpisodeNumber)" + (currentEpisodeTitle.map { " · \($0)" } ?? ""))
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.8))
+                            .foregroundStyle(.white.opacity(0.78))
                             .lineLimit(1)
 
                         Text(isDub ? "DUB" : "SUB")
                             .font(.system(size: 9, weight: .heavy))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(crunchyOrange, in: Capsule())
+                            .background(Color.white.opacity(0.18), in: Capsule())
                             .foregroundStyle(.white)
                     }
                 }
 
                 Spacer()
+
+                // AirPlay Picker
+                AirPlayRoutePicker()
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+
+                // PiP Button
+                if AVPictureInPictureController.isPictureInPictureSupported() {
+                    Button {
+                        if let pip = pipController, !pip.isPictureInPictureActive {
+                            pip.startPictureInPicture()
+                        }
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                // Rotate Toggle
+                Button {
+                    OrientationManager.shared.toggleLandscapePortrait()
+                    resetHUDTimer()
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+
+                // Screen Lock
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isScreenLocked = true
+                        showUnlockPill = true
+                        showHUD = false
+                    }
+                } label: {
+                    Image(systemName: "lock.open")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
 
                 // External Player Menu
                 Menu {
@@ -333,22 +653,33 @@ struct AnimePlayerView: View {
                     } label: {
                         Label("Open in Outplayer", systemImage: "play.tv")
                     }
+                    Divider()
+                    Button {
+                        if let src = selectedSource,
+                           let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
+                            ExternalPlayerLauncher.copyStreamURL(proxied.url)
+                            store.showToast("Stream URL copied")
+                        }
+                    } label: {
+                        Label("Copy Stream URL", systemImage: "doc.on.doc")
+                    }
                 } label: {
                     Image(systemName: "arrow.up.forward.app")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .background(Color.black.opacity(0.55), in: Circle())
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
 
+                // Settings
                 Button {
                     hudHideTask?.cancel()
                     showSettingsSheet = true
                 } label: {
                     Image(systemName: "gearshape.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .background(Color.black.opacity(0.55), in: Circle())
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
             }
@@ -357,7 +688,7 @@ struct AnimePlayerView: View {
             .padding(.bottom, 18)
             .background(
                 LinearGradient(
-                    colors: [Color.black.opacity(0.78), Color.clear],
+                    colors: [Color.black.opacity(0.75), Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -366,15 +697,15 @@ struct AnimePlayerView: View {
 
             Spacer()
 
-            // Center Controls
-            HStack(spacing: 42) {
+            // Center Transport Controls
+            HStack(spacing: 44) {
                 Button {
-                    seekBy(-10)
+                    performCumulativeSeek(-10)
                 } label: {
                     Image(systemName: "gobackward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .frame(width: 56, height: 56)
-                        .background(Color.black.opacity(0.42), in: Circle())
+                        .font(.system(size: 26, weight: .semibold))
+                        .frame(width: 54, height: 54)
+                        .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
 
@@ -382,20 +713,20 @@ struct AnimePlayerView: View {
                     togglePlayPause()
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 34, weight: .bold))
-                        .frame(width: 74, height: 74)
-                        .background(crunchyOrange.opacity(0.95), in: Circle())
+                        .font(.system(size: 32, weight: .bold))
+                        .frame(width: 72, height: 72)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
                         .foregroundStyle(.white)
-                        .shadow(color: crunchyOrange.opacity(0.45), radius: 14, x: 0, y: 4)
                 }
 
                 Button {
-                    seekBy(10)
+                    performCumulativeSeek(10)
                 } label: {
                     Image(systemName: "goforward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .frame(width: 56, height: 56)
-                        .background(Color.black.opacity(0.42), in: Circle())
+                        .font(.system(size: 26, weight: .semibold))
+                        .frame(width: 54, height: 54)
+                        .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
             }
@@ -403,29 +734,8 @@ struct AnimePlayerView: View {
 
             Spacer()
 
-            // Bottom Bar
+            // Bottom Frosted Bar
             VStack(spacing: 10) {
-                HStack {
-                    Spacer()
-                    Button {
-                        seekBy(85, label: "Skip Intro +85s")
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("Skip Intro")
-                            Image(systemName: "forward.end.fill")
-                                .font(.caption2)
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.75), in: Capsule())
-                        .overlay(Capsule().strokeBorder(crunchyOrange, lineWidth: 1.2))
-                        .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                // Custom Crunchyroll Orange Scrub Bar
                 timelineSlider
 
                 HStack(spacing: 12) {
@@ -436,13 +746,23 @@ struct AnimePlayerView: View {
                     Spacer()
 
                     Button {
-                        goToPreviousEpisode()
+                        performCumulativeSeek(85)
                     } label: {
-                        Label("Prev", systemImage: "backward.end.fill")
-                            .font(.caption.weight(.bold))
+                        Text("+85s")
+                            .font(.caption2.weight(.bold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        goToPreviousEpisode()
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
                             .foregroundStyle(hasPreviousEpisode ? .white : .white.opacity(0.35))
                     }
                     .disabled(!hasPreviousEpisode)
@@ -450,15 +770,11 @@ struct AnimePlayerView: View {
                     Button {
                         goToNextEpisode()
                     } label: {
-                        HStack(spacing: 4) {
-                            Text("Next")
-                            Image(systemName: "forward.end.fill")
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(hasNextEpisode ? .white : .white.opacity(0.35))
+                        Image(systemName: "forward.end.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(hasNextEpisode ? .white : .white.opacity(0.35))
                     }
                     .disabled(!hasNextEpisode)
 
@@ -468,23 +784,21 @@ struct AnimePlayerView: View {
                     } label: {
                         Image(systemName: useFillGravity ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.caption.weight(.bold))
-                            .frame(width: 32, height: 32)
-                            .background(Color.white.opacity(0.14), in: Circle())
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
                             .foregroundStyle(.white)
                     }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 16)
-            .padding(.top, 20)
-            .background(
-                LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.84)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea(edges: .bottom)
+            .padding(.vertical, 12)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
             )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
         }
     }
 
@@ -498,24 +812,36 @@ struct AnimePlayerView: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.25))
+                    .fill(Color.white.opacity(0.22))
                     .frame(height: isScrubbing ? 7 : 4)
 
                 Capsule()
-                    .fill(Color.white.opacity(0.45))
+                    .fill(Color.white.opacity(0.42))
                     .frame(width: width * bufferedRatio, height: isScrubbing ? 7 : 4)
 
+                // AniSkip interval markers
+                if duration > 0 {
+                    ForEach(skipIntervals) { interval in
+                        let startX = width * min(max(interval.startTime / safeDuration, 0), 1)
+                        let endX = width * min(max(interval.endTime / safeDuration, 0), 1)
+                        Capsule()
+                            .fill(accentColor.opacity(0.55))
+                            .frame(width: max(4, endX - startX), height: isScrubbing ? 7 : 4)
+                            .offset(x: startX)
+                    }
+                }
+
                 Capsule()
-                    .fill(crunchyOrange)
+                    .fill(Color.white)
                     .frame(width: width * progressRatio, height: isScrubbing ? 7 : 4)
 
                 Circle()
-                    .fill(crunchyOrange)
-                    .frame(width: isScrubbing ? 18 : 13, height: isScrubbing ? 18 : 13)
-                    .shadow(color: .black.opacity(0.5), radius: 3)
-                    .offset(x: max(0, min(width - 14, width * progressRatio - 7)))
+                    .fill(Color.white)
+                    .frame(width: isScrubbing ? 18 : 12, height: isScrubbing ? 18 : 12)
+                    .shadow(color: .black.opacity(0.45), radius: 3)
+                    .offset(x: max(0, min(width - 14, width * progressRatio - 6)))
             }
-            .frame(height: 26)
+            .frame(height: 24)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -534,7 +860,71 @@ struct AnimePlayerView: View {
                     }
             )
         }
-        .frame(height: 26)
+        .frame(height: 24)
+    }
+
+    // MARK: - Vertical Meter HUD & Subtitles
+    private func verticalMeterHUD(icon: String, value: Double, alignLeft: Bool) -> some View {
+        HStack {
+            if !alignLeft { Spacer() }
+            VStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                ZStack(alignment: .bottom) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.25))
+                        .frame(width: 6, height: 110)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: 6, height: max(6, 110 * min(max(value, 0), 1)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 14)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.horizontal, 26)
+            if alignLeft { Spacer() }
+        }
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func subtitleOverlay(_ subText: String) -> some View {
+        VStack {
+            Spacer()
+            Group {
+                switch subtitleBackground {
+                case .shadow:
+                    Text(subText)
+                        .font(.system(size: subtitleFontSize.pointSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .shadow(color: .black, radius: 3, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.9), radius: 1, x: 0, y: 0)
+                case .frosted:
+                    Text(subText)
+                        .font(.system(size: subtitleFontSize.pointSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                case .opaque:
+                    Text(subText)
+                        .font(.system(size: subtitleFontSize.pointSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, showHUD ? max(116, subtitleVerticalOffset + 90) : subtitleVerticalOffset)
+        }
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.2), value: showHUD)
     }
 
     // MARK: - Up Next Card
@@ -546,7 +936,7 @@ struct AnimePlayerView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("UP NEXT IN \(upNextCountdown)s")
                         .font(.system(size: 11, weight: .heavy))
-                        .foregroundStyle(crunchyOrange)
+                        .foregroundStyle(accentColor)
 
                     Text("Episode \(nextEpisodeNumberValue)")
                         .font(.subheadline.weight(.bold))
@@ -573,7 +963,7 @@ struct AnimePlayerView: View {
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(crunchyOrange, in: Capsule())
+                        .background(accentColor, in: Capsule())
                         .foregroundStyle(.white)
                     }
                 }
@@ -581,10 +971,10 @@ struct AnimePlayerView: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(crunchyOrange.opacity(0.65), lineWidth: 1.2)
+                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9)
                 )
                 .padding(.trailing, 16)
-                .padding(.bottom, showHUD ? 140 : 28)
+                .padding(.bottom, showHUD ? 124 : 26)
             }
         }
     }
@@ -593,7 +983,7 @@ struct AnimePlayerView: View {
         VStack(spacing: 16) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.largeTitle)
-                .foregroundStyle(crunchyOrange)
+                .foregroundStyle(accentColor)
             Text(message)
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.9))
@@ -605,7 +995,7 @@ struct AnimePlayerView: View {
                     Task { await loadSources() }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(crunchyOrange)
+                .tint(accentColor)
 
                 if isDub {
                     Button("Switch to Sub") {
@@ -652,6 +1042,17 @@ struct AnimePlayerView: View {
         upNextDismissed = false
         upNextTimerTask?.cancel()
         subtitleCues = []
+        skipIntervals = []
+
+        if let malId = context.item.malId {
+            let ep = currentEpisodeNumber
+            Task {
+                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
+                if currentEpisodeNumber == ep {
+                    skipIntervals = fetched
+                }
+            }
+        }
 
         await store.loadSeanimeProvidersIfNeeded()
         let allProviders = context.providers.isEmpty ? store.seanimeProviders : context.providers
@@ -806,6 +1207,7 @@ struct AnimePlayerView: View {
         statusObservation = nil
         rateObservation?.invalidate()
         rateObservation = nil
+        pipController = nil
         player?.pause()
         player = nil
         isPlaying = false
@@ -818,17 +1220,33 @@ struct AnimePlayerView: View {
             isPlaying = false
         } else {
             player.play()
-            player.rate = playbackRate
+            player.rate = isSpeedBoosted ? 2.0 : playbackRate
             isPlaying = true
         }
         resetHUDTimer()
     }
 
-    private func seekBy(_ delta: Double, label: String? = nil) {
-        let target = max(0, min(max(duration, currentTime + delta), currentTime + delta))
+    private func performCumulativeSeek(_ delta: Int) {
+        let target = max(0, min(max(duration, currentTime + Double(delta)), currentTime + Double(delta)))
         seekTo(seconds: target)
-        showSkipIndicator(label ?? (delta > 0 ? "+\(Int(delta))s" : "\(Int(delta))s"))
+        skipOverlayTask?.cancel()
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+            cumulativeSkipSeconds += delta
+        }
+        skipOverlayTask = Task {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                cumulativeSkipSeconds = 0
+            }
+        }
         resetHUDTimer()
+    }
+
+    private func showSkipIndicator(_ text: String) {
+        skipOverlayTask?.cancel()
+        // Reuses HUD toast feedback for AniSkip jump
+        store.showToast(text)
     }
 
     private func seekTo(seconds: Double) {
@@ -853,24 +1271,10 @@ struct AnimePlayerView: View {
         hudHideTask = Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
-            if isPlaying && !isScrubbing && !showSettingsSheet {
+            if isPlaying && !isScrubbing && !showSettingsSheet && !isScreenLocked {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showHUD = false
                 }
-            }
-        }
-    }
-
-    private func showSkipIndicator(_ text: String) {
-        skipOverlayTask?.cancel()
-        withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
-            skipOverlayText = text
-        }
-        skipOverlayTask = Task {
-            try? await Task.sleep(nanoseconds: 750_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                skipOverlayText = nil
             }
         }
     }
@@ -949,7 +1353,7 @@ struct AnimePlayerView: View {
             cleanupPlayer()
             dismiss()
         } else {
-            store.showToast("Couldn't open \(target.rawValue). Make sure it is installed.")
+            externalAlertMessage = "\(target.rawValue) is not installed or could not be opened. You can copy the stream URL and paste it into any player manually."
         }
     }
 
@@ -993,7 +1397,7 @@ struct AnimePlayerView: View {
     }
 }
 
-// MARK: - AVPlayerLayer Surface
+// MARK: - AVPlayerLayer Surface + Picture-in-Picture
 private final class PlayerSurfaceUIView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
@@ -1005,12 +1409,26 @@ private final class PlayerSurfaceUIView: UIView {
 private struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
+    let onPiPReady: (AVPictureInPictureController?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIView(context: Context) -> PlayerSurfaceUIView {
         let view = PlayerSurfaceUIView()
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
+
+        if AVPictureInPictureController.isPictureInPictureSupported() {
+            let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
+            pip?.canStartPictureInPictureAutomaticallyFromInline = true
+            context.coordinator.pipController = pip
+            DispatchQueue.main.async {
+                onPiPReady(pip)
+            }
+        }
         return view
     }
 
@@ -1020,6 +1438,44 @@ private struct PlayerLayerView: UIViewRepresentable {
         }
         if uiView.playerLayer.videoGravity != videoGravity {
             uiView.playerLayer.videoGravity = videoGravity
+        }
+    }
+
+    final class Coordinator {
+        var pipController: AVPictureInPictureController?
+    }
+}
+
+// MARK: - AirPlay Route Picker
+private struct AirPlayRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .white
+        picker.activeTintColor = .systemBlue
+        picker.prioritizesVideoDevices = true
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+// MARK: - Hidden MPVolumeView Bridge
+private struct SystemVolumeBridge: UIViewRepresentable {
+    @Binding var targetVolume: Float?
+
+    func makeUIView(context: Context) -> MPVolumeView {
+        let volumeView = MPVolumeView(frame: .zero)
+        volumeView.showsVolumeSlider = true
+        return volumeView
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        guard let target = targetVolume else { return }
+        if let slider = uiView.subviews.first(where: { $0 is UISlider }) as? UISlider {
+            DispatchQueue.main.async {
+                slider.setValue(target, animated: false)
+                targetVolume = nil
+            }
         }
     }
 }
@@ -1036,12 +1492,16 @@ private struct PlayerSettingsSheet: View {
     @Binding var playbackRate: Float
     let subtitles: [SeanimeSubtitle]
     @Binding var selectedSubtitleId: String
+    @Binding var subtitleFontSize: SubtitleFontSizeOption
+    @Binding var subtitleVerticalOffset: Double
+    @Binding var subtitleBackground: SubtitleBackgroundOption
+    let accentColor: Color
 
     let onSelectSource: (SeanimeVideoSource) -> Void
     let onSelectRate: (Float) -> Void
     let onSelectSubtitle: (String) -> Void
 
-    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
         NavigationStack {
@@ -1078,7 +1538,7 @@ private struct PlayerSettingsSheet: View {
                                     Spacer()
                                     if selectedSource?.id == src.id {
                                         Image(systemName: "checkmark")
-                                            .foregroundStyle(crunchyOrange)
+                                            .foregroundStyle(accentColor)
                                     }
                                 }
                             }
@@ -1108,7 +1568,7 @@ private struct PlayerSettingsSheet: View {
                                 .foregroundStyle(.primary)
                             Spacer()
                             if selectedSubtitleId == "off" {
-                                Image(systemName: "checkmark").foregroundStyle(crunchyOrange)
+                                Image(systemName: "checkmark").foregroundStyle(accentColor)
                             }
                         }
                     }
@@ -1123,10 +1583,33 @@ private struct PlayerSettingsSheet: View {
                                     .foregroundStyle(.primary)
                                 Spacer()
                                 if selectedSubtitleId == sub.id {
-                                    Image(systemName: "checkmark").foregroundStyle(crunchyOrange)
+                                    Image(systemName: "checkmark").foregroundStyle(accentColor)
                                 }
                             }
                         }
+                    }
+                }
+
+                Section("Subtitle Appearance") {
+                    Picker("Size", selection: $subtitleFontSize) {
+                        ForEach(SubtitleFontSizeOption.allCases) { opt in
+                            Text(opt.rawValue).tag(opt)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Background", selection: $subtitleBackground) {
+                        ForEach(SubtitleBackgroundOption.allCases) { opt in
+                            Text(opt.rawValue).tag(opt)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Vertical Position: \(Int(subtitleVerticalOffset))pt")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $subtitleVerticalOffset, in: 12...96, step: 4)
+                            .tint(accentColor)
                     }
                 }
             }

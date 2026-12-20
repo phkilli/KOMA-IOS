@@ -510,9 +510,13 @@ private struct SeanimeAnimeSection: View {
     @State private var selectedProvider: String = ""
     @State private var isDub: Bool = false
     @State private var episodes: [SeanimeEpisode] = []
+    @State private var richMetadata: [Int: RichEpisodeMetadata] = [:]
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var showAllEpisodes = false
+    @State private var episodeSearch = ""
+    @State private var selectedRangeIndex = 0
+    @State private var sortDescending = false
+    @State private var blurUnwatchedThumbnails = false
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var askEpisodeNumber: Int?
     @State private var showPlayerPicker = false
@@ -531,6 +535,35 @@ private struct SeanimeAnimeSection: View {
 
     private var activeProviderName: String {
         store.seanimeProviders.first(where: { $0.id == selectedProvider })?.name ?? selectedProvider
+    }
+
+    private var episodeRanges: [(label: String, range: ClosedRange<Int>)] {
+        let maxNum = episodes.map(\.number).max() ?? 0
+        guard maxNum > 24 else { return [] }
+        var ranges: [(String, ClosedRange<Int>)] = []
+        var start = 1
+        while start <= maxNum {
+            let end = min(start + 24, maxNum)
+            ranges.append(("\(start)–\(end)", start...end))
+            start += 25
+        }
+        return ranges
+    }
+
+    private var filteredEpisodes: [SeanimeEpisode] {
+        var list = episodes
+        let trimmed = episodeSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            list = list.filter { ep in
+                let richTitle = richMetadata[ep.number]?.title ?? ep.title ?? ""
+                return String(ep.number).contains(trimmed)
+                    || richTitle.localizedCaseInsensitiveContains(trimmed)
+            }
+        } else if !episodeRanges.isEmpty, episodeRanges.indices.contains(selectedRangeIndex) {
+            let r = episodeRanges[selectedRangeIndex].range
+            list = list.filter { r.contains($0.number) }
+        }
+        return sortDescending ? list.sorted { $0.number > $1.number } : list.sorted { $0.number < $1.number }
     }
 
     var body: some View {
@@ -640,25 +673,84 @@ private struct SeanimeAnimeSection: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if !episodes.isEmpty {
-                let displayed = showAllEpisodes ? episodes : Array(episodes.prefix(12))
+                // Search, Sort & Spoiler-Blur Controls
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Filter episodes...", text: $episodeSearch)
+                            .font(.caption)
+                            .textFieldStyle(.plain)
+                        if !episodeSearch.isEmpty {
+                            Button { episodeSearch = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                VStack(spacing: 8) {
-                    ForEach(displayed) { ep in
-                        episodeRow(ep)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            blurUnwatchedThumbnails.toggle()
+                        }
+                    } label: {
+                        Image(systemName: blurUnwatchedThumbnails ? "eye.slash.fill" : "eye.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(blurUnwatchedThumbnails ? store.selectedTheme.accentColor.opacity(0.22) : Color.primary.opacity(0.06), in: Circle())
+                            .foregroundStyle(blurUnwatchedThumbnails ? store.selectedTheme.accentColor : .primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            sortDescending.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !episodeRanges.isEmpty && episodeSearch.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(episodeRanges.indices, id: \.self) { idx in
+                                let active = selectedRangeIndex == idx
+                                Button {
+                                    selectedRangeIndex = idx
+                                } label: {
+                                    Text(episodeRanges[idx].label)
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            active
+                                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                                : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(active ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
 
-                if episodes.count > 12 {
-                    Button {
-                        withAnimation { showAllEpisodes.toggle() }
-                    } label: {
-                        Text(showAllEpisodes ? "Show Less" : "Show All \(episodes.count) Episodes")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                LazyVStack(spacing: 10) {
+                    ForEach(filteredEpisodes) { ep in
+                        episodeRow(ep)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -704,68 +796,113 @@ private struct SeanimeAnimeSection: View {
 
     private func episodeRow(_ ep: SeanimeEpisode) -> some View {
         let watched = ep.number <= currentProgress
-        return Button {
-            launchPlayer(episodeNumber: ep.number)
-        } label: {
-            HStack(spacing: 10) {
-                if let img = ep.image {
-                    PosterImage(urlString: img, cornerRadius: 8)
-                        .frame(width: 64, height: 38)
-                }
+        let rich = richMetadata[ep.number]
+        let thumbURL = rich?.thumbnailURL ?? ep.image ?? item.bannerURL ?? item.coverURL
+        let epTitle = (rich?.title?.isEmpty == false ? rich?.title : ep.title) ?? "Episode \(ep.number)"
+        let shouldBlur = blurUnwatchedThumbnails && !watched
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Ep. \(ep.number)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(watched ? .secondary : .primary)
-                        if watched {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
+        return HStack(spacing: 12) {
+            Button {
+                launchPlayer(episodeNumber: ep.number)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack(alignment: .bottomLeading) {
+                        PosterImage(urlString: thumbURL, cornerRadius: 10)
+                            .frame(width: 112, height: 64)
+                            .blur(radius: shouldBlur ? 8 : 0)
+                            .clipped()
+
+                        Text("E\(ep.number)")
+                            .font(.system(size: 10, weight: .heavy).monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(5)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(epTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(watched ? .secondary : .primary)
+                                .lineLimit(2)
+                            if watched {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
                         }
+
+                        HStack(spacing: 6) {
+                            if let mins = rich?.runtimeMinutes, mins > 0 {
+                                Text("\(mins)m")
+                            }
+                            if let air = rich?.airDate, !air.isEmpty {
+                                Text(air)
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     }
-                    if let title = ep.title, !title.isEmpty {
-                        Text(title)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                Spacer()
-
-                Image(systemName: "play.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(store.selectedTheme.accentColor)
+            Menu {
+                Button {
+                    openInternalPlayer(episodeNumber: ep.number)
+                } label: {
+                    Label("Play in Koma Player", systemImage: "play.rectangle.fill")
+                }
+                Button {
+                    Task { await openExternal(.vlc, episodeNumber: ep.number) }
+                } label: {
+                    Label("Open in VLC", systemImage: "play.circle")
+                }
+                Button {
+                    Task { await openExternal(.infuse, episodeNumber: ep.number) }
+                } label: {
+                    Label("Open in Infuse", systemImage: "film")
+                }
+                Button {
+                    Task { await openExternal(.outplayer, episodeNumber: ep.number) }
+                } label: {
+                    Label("Open in Outplayer", systemImage: "play.tv")
+                }
+                Divider()
+                Button {
+                    Task {
+                        let prov = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
+                        await store.copyAnimeStreamURL(
+                            item: item,
+                            episodeNumber: ep.number,
+                            preferredProvider: prov,
+                            dub: isDub
+                        )
+                    }
+                } label: {
+                    Label("Copy Stream URL", systemImage: "doc.on.doc")
+                }
+                Button {
+                    Task { await store.completeAnimeEpisode(item: item, episodeNumber: ep.number) }
+                } label: {
+                    Label("Mark Watched", systemImage: "checkmark.circle")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button {
-                openInternalPlayer(episodeNumber: ep.number)
-            } label: {
-                Label("Play in Koma Player", systemImage: "play.rectangle.fill")
-            }
-            Button {
-                Task { await openExternal(.vlc, episodeNumber: ep.number) }
-            } label: {
-                Label("Open in VLC", systemImage: "play.circle")
-            }
-            Button {
-                Task { await openExternal(.infuse, episodeNumber: ep.number) }
-            } label: {
-                Label("Open in Infuse", systemImage: "film")
-            }
-            Button {
-                Task { await openExternal(.outplayer, episodeNumber: ep.number) }
-            } label: {
-                Label("Open in Outplayer", systemImage: "play.tv")
-            }
-        }
+        .padding(8)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func launchPlayer(episodeNumber: Int) {
@@ -820,6 +957,8 @@ private struct SeanimeAnimeSection: View {
         errorMessage = nil
         defer { isLoading = false }
 
+        async let metaTask = EpisodeMetadataService.shared.fetchMetadata(anilistId: mediaId)
+
         do {
             let result = try await store.seanime.fetchEpisodesWithFallback(
                 config: store.seanimeConfig,
@@ -836,6 +975,8 @@ private struct SeanimeAnimeSection: View {
             episodes = []
             errorMessage = error.localizedDescription
         }
+
+        richMetadata = await metaTask
     }
 }
 
@@ -848,9 +989,34 @@ private struct SuwayomiMangaSection: View {
     @State private var chapters: [SuwayomiChapter] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var showAllChapters = false
+    @State private var sortDescending = true
+    @State private var selectedRangeIndex = 0
     @State private var showMatchPicker = false
     @State private var readerContext: ReaderLaunchContext?
+
+    private var chapterRanges: [(label: String, slice: ArraySlice<SuwayomiChapter>)] {
+        let sorted = sortDescending ? effectiveChaptersDescending : ascendingChapters
+        guard sorted.count > 30 else { return [] }
+        var ranges: [(String, ArraySlice<SuwayomiChapter>)] = []
+        var idx = 0
+        while idx < sorted.count {
+            let end = min(idx + 30, sorted.count)
+            let slice = sorted[idx..<end]
+            let firstNum = slice.first?.formattedChapterNumber ?? ""
+            let lastNum = slice.last?.formattedChapterNumber ?? ""
+            ranges.append(("\(firstNum)–\(lastNum)", slice))
+            idx += 30
+        }
+        return ranges
+    }
+
+    private var displayedChapters: [SuwayomiChapter] {
+        let sorted = sortDescending ? effectiveChaptersDescending : ascendingChapters
+        if !chapterRanges.isEmpty, chapterRanges.indices.contains(selectedRangeIndex) {
+            return Array(chapterRanges[selectedRangeIndex].slice)
+        }
+        return sorted
+    }
 
     private var offlineRecords: [DownloadedChapterRecord] {
         store.offlineChapters.chapters(for: item.id)
@@ -966,25 +1132,56 @@ private struct SuwayomiMangaSection: View {
             }
 
             if !effectiveChaptersDescending.isEmpty {
-                let displayed = showAllChapters ? effectiveChaptersDescending : Array(effectiveChaptersDescending.prefix(10))
+                HStack {
+                    Text("\(effectiveChaptersDescending.count) Chapters")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            sortDescending.toggle()
+                            selectedRangeIndex = 0
+                        }
+                    } label: {
+                        Label(sortDescending ? "Newest" : "Oldest", systemImage: "arrow.up.arrow.down")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
 
-                VStack(spacing: 8) {
-                    ForEach(displayed) { ch in
-                        chapterRow(ch)
+                if !chapterRanges.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(chapterRanges.indices, id: \.self) { idx in
+                                let active = selectedRangeIndex == idx
+                                Button {
+                                    selectedRangeIndex = idx
+                                } label: {
+                                    Text(chapterRanges[idx].label)
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            active
+                                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                                : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(active ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
 
-                if effectiveChaptersDescending.count > 10 {
-                    Button {
-                        withAnimation { showAllChapters.toggle() }
-                    } label: {
-                        Text(showAllChapters ? "Show Less" : "Show All \(effectiveChaptersDescending.count) Chapters")
-                            .font(.caption.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                LazyVStack(spacing: 8) {
+                    ForEach(displayedChapters) { ch in
+                        chapterRow(ch)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1017,26 +1214,48 @@ private struct SuwayomiMangaSection: View {
         let isOffline = store.offlineChapters.isDownloaded(suwayomiChapterId: ch.id)
         let dlProgress = store.offlineChapters.activeDownloads[ch.id]
 
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Button {
                 openChapter(ch)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Text(ch.formattedChapterNumber)
+                        .font(.caption.weight(.heavy).monospacedDigit())
+                        .frame(minWidth: 38)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(
+                            ch.isRead
+                                ? Color.primary.opacity(0.06)
+                                : store.selectedTheme.accentColor.opacity(0.18),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                        .foregroundStyle(ch.isRead ? Color.secondary : store.selectedTheme.accentColor)
+
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("Ch. \(ch.formattedChapterNumber)")
+                            Text(ch.name)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(ch.isRead ? .secondary : .primary)
+                                .lineLimit(1)
                             if ch.isRead {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.green)
                             }
                         }
-                        Text(ch.name)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            if let scan = ch.scanlator, !scan.isEmpty {
+                                Text(scan)
+                            }
+                            if ch.pageCount > 0 {
+                                Text("· \(ch.pageCount)p")
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     }
                     Spacer()
                 }
@@ -1045,13 +1264,15 @@ private struct SuwayomiMangaSection: View {
             .buttonStyle(.plain)
 
             if let dlProgress {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .scaleEffect(0.75)
-                    Text("\(dlProgress.completedPages)/\(dlProgress.totalPages)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 2.5)
+                    Circle()
+                        .trim(from: 0, to: dlProgress.fraction)
+                        .stroke(store.selectedTheme.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
                 }
+                .frame(width: 24, height: 24)
             } else if isOffline {
                 Image(systemName: "checkmark.icloud.fill")
                     .font(.subheadline)
@@ -1076,9 +1297,30 @@ private struct SuwayomiMangaSection: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contextMenu {
+            Button {
+                openChapter(ch)
+            } label: {
+                Label("Read Chapter", systemImage: "book.fill")
+            }
+            if !isOffline && store.suwayomiConfig.isConfigured {
+                Button {
+                    Task {
+                        await store.downloadChapter(item: item, suwayomiMangaId: ch.mangaId, chapter: ch)
+                    }
+                } label: {
+                    Label("Download Offline", systemImage: "arrow.down.circle")
+                }
+            }
+            if isOffline, let rec = store.offlineChapters.record(for: ch.id) {
+                Button("Delete Offline Chapter", role: .destructive) {
+                    store.offlineChapters.deleteChapter(recordId: rec.id)
+                }
+            }
+        }
     }
 
     private func openChapter(_ chapter: SuwayomiChapter) {

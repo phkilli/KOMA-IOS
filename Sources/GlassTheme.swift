@@ -1,6 +1,7 @@
 import SwiftUI
 import CryptoKit
 import UIKit
+import ImageIO
 
 // MARK: - Persistent Memory + Disk Image Cache
 private actor ImageDownloadDeduplicator {
@@ -51,7 +52,7 @@ final class ImageCacheManager: @unchecked Sendable {
         let fileURL = diskURL(for: urlString)
         return await deduplicator.load(urlString: urlString) { [weak self] in
             if let data = try? Data(contentsOf: fileURL),
-               let diskImage = UIImage(data: data) {
+               let diskImage = await self?.decodeImageOffMain(from: data) {
                 self?.storeInMemory(diskImage, for: urlString)
                 return diskImage
             }
@@ -66,7 +67,7 @@ final class ImageCacheManager: @unchecked Sendable {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                guard let image = UIImage(data: data) else { return nil }
+                guard let image = await self?.decodeImageOffMain(from: data) else { return nil }
                 try? data.write(to: fileURL, options: .atomic)
                 self?.storeInMemory(image, for: urlString)
                 return image
@@ -74,6 +75,26 @@ final class ImageCacheManager: @unchecked Sendable {
                 return nil
             }
         }
+    }
+
+    private func decodeImageOffMain(from data: Data, maxPixelSize: CGFloat = 900) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                    let ui = UIImage(cgImage: cgImage)
+                    return ui.preparingForDisplay() ?? ui
+                }
+            }
+            guard let fallback = UIImage(data: data) else { return nil }
+            return fallback.preparingForDisplay() ?? fallback
+        }.value
     }
 
     func formattedCacheSize() -> String {

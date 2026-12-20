@@ -1167,4 +1167,43 @@ final class KomaStore: ObservableObject {
             showToast(error.localizedDescription)
         }
     }
+
+    func copyAnimeStreamURL(
+        item: MediaItem,
+        episodeNumber: Int,
+        preferredProvider: String,
+        dub: Bool
+    ) async {
+        guard let mediaId = item.anilistId else {
+            showToast("Missing AniList ID for \(item.title)")
+            return
+        }
+        guard seanimeConfig.isConfigured else {
+            showToast("Configure Seanime server in Settings first.")
+            return
+        }
+
+        await loadSeanimeProvidersIfNeeded()
+        let providerToUse = preferredProvider.isEmpty ? seanimeDefaultProvider : preferredProvider
+
+        do {
+            let resolved = try await seanime.fetchSourcesWithFallback(
+                config: seanimeConfig,
+                anilistId: mediaId,
+                episodeNumber: episodeNumber,
+                preferredProvider: providerToUse,
+                allProviders: seanimeProviders,
+                dub: dub
+            )
+            guard let chosen = seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: dub),
+                  let proxied = seanime.proxiedStreamURL(config: seanimeConfig, source: chosen) else {
+                showToast("No playable stream URL found.")
+                return
+            }
+            ExternalPlayerLauncher.copyStreamURL(proxied.url)
+            showToast("Copied Ep. \(episodeNumber) stream URL")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
 }

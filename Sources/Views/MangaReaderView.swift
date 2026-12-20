@@ -522,8 +522,12 @@ struct MangaReaderView: View {
         Task {
             do {
                 let data = try await service.downloadImageData(config: config, urlString: urlString)
-                if let img = UIImage(data: data) {
-                    pageImages[index] = img
+                let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                    guard let rawImg = UIImage(data: data) else { return nil }
+                    return rawImg.preparingForDisplay() ?? rawImg
+                }.value
+                if let decoded {
+                    pageImages[index] = decoded
                     failedPages.remove(index)
                 } else {
                     failedPages.insert(index)
@@ -537,7 +541,7 @@ struct MangaReaderView: View {
 
     private func prefetchAround(index: Int) {
         guard !isReadingOffline else { return }
-        for offset in 1...2 {
+        for offset in 1...4 {
             let next = index + offset
             if remotePageURLs.indices.contains(next) {
                 ensurePageLoaded(index: next)

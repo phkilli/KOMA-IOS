@@ -445,6 +445,19 @@ final class SeanimeService: Sendable {
 
 // MARK: - External iOS Video Player Launcher (VLC, Infuse, Outplayer)
 enum ExternalPlayerLauncher {
+    private static let strictQueryValueAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    static func encodeQueryValue(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: strictQueryValueAllowed) ?? raw
+    }
+
+    @MainActor
+    static func copyStreamURL(_ url: URL) {
+        UIPasteboard.general.string = url.absoluteString
+    }
+
     @MainActor
     static func isInstalled(_ player: AnimePlayerPreference) -> Bool {
         let scheme: String
@@ -465,15 +478,13 @@ enum ExternalPlayerLauncher {
         subtitleURL: URL?,
         isDub: Bool
     ) -> Bool {
-        let encodedStream = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-            ?? streamURL.absoluteString
+        let encodedStream = encodeQueryValue(streamURL.absoluteString)
 
         switch player {
         case .vlc:
             var callbackStr = "vlc-x-callback://x-callback-url/stream?url=\(encodedStream)"
             if !isDub, let sub = subtitleURL {
-                let encodedSub = sub.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-                    ?? sub.absoluteString
+                let encodedSub = encodeQueryValue(sub.absoluteString)
                 callbackStr += "&sub=\(encodedSub)"
             }
             if let callbackURL = URL(string: callbackStr), UIApplication.shared.canOpenURL(callbackURL) {
@@ -506,6 +517,145 @@ enum ExternalPlayerLauncher {
         case .koma, .ask:
             return false
         }
+    }
+}
+
+// MARK: - AniSkip API (Opening / Ending Skip Timestamps)
+struct AniSkipInterval: Hashable, Sendable, Identifiable {
+    var id: String { "\(skipType)-\(startTime)-\(endTime)" }
+    let skipType: String
+    let startTime: Double
+    let endTime: Double
+
+    var label: String {
+        switch skipType.lowercased() {
+        case "op", "mixed-op": return "Skip Intro"
+        case "ed", "mixed-ed": return "Skip Outro"
+        case "recap": return "Skip Recap"
+        default: return "Skip"
+        }
+    }
+}
+
+enum AniSkipService {
+    static func fetchSkipTimes(malId: Int, episodeNumber: Int) async -> [AniSkipInterval] {
+        guard malId > 0, episodeNumber > 0,
+              let url = URL(string: "https://api.aniskip.com/v2/skip-times/\(malId)/\(episodeNumber)?types=op&types=ed&episodeLength=0") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(AniSkipResponse.self, from: data),
+              decoded.found == true else {
+            return []
+        }
+
+        return (decoded.results ?? []).compactMap { item in
+            guard let interval = item.interval,
+                  interval.endTime > interval.startTime else { return nil }
+            return AniSkipInterval(
+                skipType: item.skipType ?? "op",
+                startTime: interval.startTime,
+                endTime: interval.endTime
+            )
+        }
+    }
+}
+
+private struct AniSkipResponse: Decodable {
+    let found: Bool?
+    let results: [AniSkipResult]?
+}
+
+private struct AniSkipResult: Decodable {
+    let interval: AniSkipIntervalDTO?
+    let skipType: String?
+}
+
+private struct AniSkipIntervalDTO: Decodable {
+    let startTime: Double
+    let endTime: Double
+}
+
+// MARK: - AniZip Rich Episode Metadata (16:9 Stills, Titles, Runtime, Summaries)
+struct RichEpisodeMetadata: Hashable, Sendable {
+    let number: Int
+    let title: String?
+    let summary: String?
+    let thumbnailURL: String?
+    let airDate: String?
+    let runtimeMinutes: Int?
+}
+
+actor EpisodeMetadataService {
+    static let shared = EpisodeMetadataService()
+    private var cache: [Int: [Int: RichEpisodeMetadata]] = [:]
+
+    func fetchMetadata(anilistId: Int) async -> [Int: RichEpisodeMetadata] {
+        if let cached = cache[anilistId] {
+            return cached
+        }
+        guard let url = URL(string: "https://api.ani.zip/mappings?anilist_id=\(anilistId)") else {
+            return [:]
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(AniZipMappingResponse.self, from: data),
+              let episodesMap = decoded.episodes else {
+            return [:]
+        }
+
+        var result: [Int: RichEpisodeMetadata] = [:]
+        for (key, ep) in episodesMap {
+            let num = ep.episodeNumber ?? Int(key)
+            guard let num, num > 0 else { continue }
+            let title = ep.title?.en ?? ep.title?.xJat ?? ep.title?.ja
+            let meta = RichEpisodeMetadata(
+                number: num,
+                title: title,
+                summary: ep.overview ?? ep.summary,
+                thumbnailURL: ep.image,
+                airDate: ep.airDate,
+                runtimeMinutes: ep.length
+            )
+            result[num] = meta
+        }
+
+        cache[anilistId] = result
+        return result
+    }
+}
+
+private struct AniZipMappingResponse: Decodable {
+    let episodes: [String: AniZipEpisodeDTO]?
+}
+
+private struct AniZipEpisodeDTO: Decodable {
+    let episodeNumber: Int?
+    let title: AniZipTitleDTO?
+    let overview: String?
+    let summary: String?
+    let image: String?
+    let airDate: String?
+    let length: Int?
+}
+
+private struct AniZipTitleDTO: Decodable {
+    let en: String?
+    let ja: String?
+    let xJat: String?
+
+    enum CodingKeys: String, CodingKey {
+        case en
+        case ja
+        case xJat = "x-jat"
     }
 }
 
