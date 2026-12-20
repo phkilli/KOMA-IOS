@@ -1466,13 +1466,13 @@ struct AnimePlayerView: View {
                         if skipToast {
                             if resumeOffset > 0.5 && (duration <= 0 || resumeOffset < duration) {
                                 let cm = CMTime(seconds: resumeOffset, preferredTimescale: 600)
-                                avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                                _ = await avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                                 currentTime = resumeOffset
                             }
                         } else if resumeOffset > 5 && (duration <= 0 || resumeOffset < duration * 0.90) {
                             let targetSeek = max(0, resumeOffset - 2.0)
                             let cm = CMTime(seconds: targetSeek, preferredTimescale: 600)
-                            avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                            _ = await avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                             currentTime = targetSeek
                             showResumedBanner(at: resumeOffset)
                         }
