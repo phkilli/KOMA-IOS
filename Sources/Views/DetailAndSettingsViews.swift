@@ -9,6 +9,7 @@ struct MediaDetailView: View {
     @State private var progress: Int
     @State private var score: Double // 0...100
     @State private var relatedToOpen: MediaItem?
+    @State private var showAIAssistant = false
 
     init(item: MediaItem) {
         self.item = item
@@ -250,6 +251,20 @@ struct MediaDetailView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showAIAssistant = true
+                } label: {
+                    Label("Ask AI", systemImage: "sparkles")
+                        .font(.caption.weight(.bold))
+                }
+            }
+        }
+        .sheet(isPresented: $showAIAssistant) {
+            KomaAIAssistantView(focusedItem: item)
+                .environmentObject(store)
+        }
         .navigationDestination(item: $relatedToOpen) { nextItem in
             MediaDetailView(item: nextItem)
         }
@@ -271,6 +286,9 @@ struct SettingsView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var isTestingAI = false
+    @State private var aiTestMessage: String?
+    @State private var aiTestSuccess = false
     @State private var isTestingSeanime = false
     @State private var seanimeTestMessage: String?
     @State private var seanimeTestSuccess = false
@@ -359,6 +377,94 @@ struct SettingsView: View {
                         Text(err)
                             .font(.caption)
                             .foregroundStyle(.red)
+                    }
+                }
+
+                // Koma AI Assistant
+                Section("Koma AI Assistant") {
+                    Picker("Provider", selection: $store.aiProvider) {
+                        ForEach(KomaAIProvider.allCases) { prov in
+                            Text(prov.rawValue).tag(prov)
+                        }
+                    }
+
+                    switch store.aiProvider {
+                    case .gemini:
+                        SecureField("Gemini API Key", text: $store.geminiApiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        HStack {
+                            TextField("Model (e.g. gemini-3.8-flash)", text: $store.geminiModel)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                            Menu("Presets") {
+                                Button("gemini-3.8-flash") { store.geminiModel = "gemini-3.8-flash" }
+                                Button("gemini-4-hydrogen") { store.geminiModel = "gemini-4-hydrogen" }
+                                Button("gemini-3.5-flash-lite") { store.geminiModel = "gemini-3.5-flash-lite" }
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+
+                        Picker("Thinking Level", selection: $store.geminiThinkingLevel) {
+                            ForEach(KomaAIThinkingLevel.allCases) { level in
+                                Text(level.displayName).tag(level)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                    case .openAICompatible:
+                        TextField("Base URL (e.g. http://100.x.y.z:11434)", text: $store.openAIBaseURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        SecureField("API Key (Optional)", text: $store.openAIAPIKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        TextField("Model Name", text: $store.openAIModel)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                    case .appleOnDevice:
+                        Text("Uses Apple Foundation Models on iOS 26+ when available on your device.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Toggle("Spoiler Shield by Default", isOn: $store.aiSpoilerShieldDefault)
+
+                    Button {
+                        Task {
+                            isTestingAI = true
+                            aiTestMessage = nil
+                            do {
+                                let reply = try await store.testAIConnection()
+                                aiTestSuccess = true
+                                aiTestMessage = "Connected: \(reply)"
+                            } catch {
+                                aiTestSuccess = false
+                                aiTestMessage = error.localizedDescription
+                            }
+                            isTestingAI = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Test AI Connection", systemImage: "sparkles")
+                            Spacer()
+                            if isTestingAI {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(!store.aiConfig.isConfigured || isTestingAI)
+
+                    if let aiTestMessage {
+                        Text(aiTestMessage)
+                            .font(.caption)
+                            .foregroundStyle(aiTestSuccess ? .green : .red)
                     }
                 }
 

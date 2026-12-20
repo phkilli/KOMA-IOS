@@ -9,6 +9,7 @@ final class KomaStore: ObservableObject {
     let suwayomi = SuwayomiService()
     let seanime = SeanimeService()
     let offlineChapters = OfflineChapterStore()
+    let aiService = KomaAIService()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -120,6 +121,44 @@ final class KomaStore: ObservableObject {
         )
     }
 
+    // Koma AI Assistant
+    @Published var aiProvider: KomaAIProvider {
+        didSet { UserDefaults.standard.set(aiProvider.rawValue, forKey: "koma_ai_provider") }
+    }
+    @Published var geminiApiKey: String {
+        didSet { KeychainHelper.save(geminiApiKey, for: "cfg_gemini_api_key") }
+    }
+    @Published var geminiModel: String {
+        didSet { UserDefaults.standard.set(geminiModel, forKey: "koma_gemini_model") }
+    }
+    @Published var geminiThinkingLevel: KomaAIThinkingLevel {
+        didSet { UserDefaults.standard.set(geminiThinkingLevel.rawValue, forKey: "koma_gemini_thinking_level") }
+    }
+    @Published var openAIBaseURL: String {
+        didSet { UserDefaults.standard.set(openAIBaseURL, forKey: "koma_openai_base_url") }
+    }
+    @Published var openAIAPIKey: String {
+        didSet { KeychainHelper.save(openAIAPIKey, for: "cfg_openai_api_key") }
+    }
+    @Published var openAIModel: String {
+        didSet { UserDefaults.standard.set(openAIModel, forKey: "koma_openai_model") }
+    }
+    @Published var aiSpoilerShieldDefault: Bool {
+        didSet { UserDefaults.standard.set(aiSpoilerShieldDefault, forKey: "koma_ai_spoiler_shield") }
+    }
+
+    var aiConfig: KomaAIConfig {
+        KomaAIConfig(
+            provider: aiProvider,
+            geminiAPIKey: geminiApiKey,
+            geminiModel: geminiModel,
+            thinkingLevel: geminiThinkingLevel,
+            openAIBaseURL: openAIBaseURL,
+            openAIAPIKey: openAIAPIKey,
+            openAIModel: openAIModel
+        )
+    }
+
     init() {
         let savedThemeKey = UserDefaults.standard.string(forKey: "koma_selected_theme") ?? KomaTheme.prismGlass.rawValue
         let loadedTheme = KomaTheme(rawValue: savedThemeKey) ?? .prismGlass
@@ -141,6 +180,21 @@ final class KomaStore: ObservableObject {
         self.seanimePreferDub = UserDefaults.standard.bool(forKey: "koma_seanime_prefer_dub")
         let savedPlayer = UserDefaults.standard.string(forKey: "koma_default_anime_player") ?? AnimePlayerPreference.koma.rawValue
         self.defaultAnimePlayer = AnimePlayerPreference(rawValue: savedPlayer) ?? .koma
+
+        let savedAIProv = UserDefaults.standard.string(forKey: "koma_ai_provider") ?? KomaAIProvider.gemini.rawValue
+        self.aiProvider = KomaAIProvider(rawValue: savedAIProv) ?? .gemini
+        self.geminiApiKey = KeychainHelper.read(for: "cfg_gemini_api_key") ?? ""
+        self.geminiModel = UserDefaults.standard.string(forKey: "koma_gemini_model") ?? "gemini-3.8-flash"
+        let savedThink = UserDefaults.standard.string(forKey: "koma_gemini_thinking_level") ?? KomaAIThinkingLevel.low.rawValue
+        self.geminiThinkingLevel = KomaAIThinkingLevel(rawValue: savedThink) ?? .low
+        self.openAIBaseURL = UserDefaults.standard.string(forKey: "koma_openai_base_url") ?? ""
+        self.openAIAPIKey = KeychainHelper.read(for: "cfg_openai_api_key") ?? ""
+        self.openAIModel = UserDefaults.standard.string(forKey: "koma_openai_model") ?? ""
+        if UserDefaults.standard.object(forKey: "koma_ai_spoiler_shield") == nil {
+            self.aiSpoilerShieldDefault = true
+        } else {
+            self.aiSpoilerShieldDefault = UserDefaults.standard.bool(forKey: "koma_ai_spoiler_shield")
+        }
 
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
@@ -1205,5 +1259,23 @@ final class KomaStore: ObservableObject {
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    // MARK: - Koma AI Assistant
+    func testAIConnection() async throws -> String {
+        try await aiService.testConnection(config: aiConfig)
+    }
+
+    func findAniListTitleForAI(_ title: String) async -> MediaItem? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let local = library.first(where: { $0.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return local
+        }
+        if let results = try? await aniList.search(query: trimmed, category: .all) {
+            let merged = mergeWithLibrary(results)
+            return merged.first
+        }
+        return nil
     }
 }

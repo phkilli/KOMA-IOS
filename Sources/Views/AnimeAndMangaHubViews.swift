@@ -10,6 +10,7 @@ struct AnimeHubView: View {
     @State private var showStudio = false
     @State private var showStats = false
     @State private var showAlerts = false
+    @State private var showAIAssistant = false
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var isLaunchingPlayer = false
     @State private var askPlayItem: MediaItem?
@@ -99,6 +100,9 @@ struct AnimeHubView: View {
             .sheet(isPresented: $showAlerts) {
                 NotificationsCenterSheet().environmentObject(store)
             }
+            .sheet(isPresented: $showAIAssistant) {
+                KomaAIAssistantView(focusedItem: nil).environmentObject(store)
+            }
             .fullScreenCover(item: $playerContext) { ctx in
                 AnimePlayerView(context: ctx)
                     .environmentObject(store)
@@ -161,6 +165,7 @@ struct AnimeHubView: View {
             if store.isLoading {
                 ProgressView().scaleEffect(0.85)
             }
+            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
             hubCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
             hubCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
             hubCircleButton(
@@ -406,6 +411,7 @@ struct MangaHubView: View {
     @State private var showStudio = false
     @State private var showStats = false
     @State private var showDownloads = false
+    @State private var showAIAssistant = false
     @State private var readerContext: ReaderLaunchContext?
     @State private var selectedDropItem: MediaItem?
     @State private var isLaunchingReader = false
@@ -489,6 +495,9 @@ struct MangaHubView: View {
             .sheet(isPresented: $showDownloads) {
                 DownloadsSheet().environmentObject(store)
             }
+            .sheet(isPresented: $showAIAssistant) {
+                KomaAIAssistantView(focusedItem: nil).environmentObject(store)
+            }
             .fullScreenCover(item: $readerContext) { ctx in
                 MangaReaderView(context: ctx)
                     .environmentObject(store)
@@ -504,12 +513,14 @@ struct MangaHubView: View {
             if store.isLoading {
                 ProgressView().scaleEffect(0.85)
             }
+            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
             hubCircleButton(
                 icon: "arrow.down.circle.fill",
                 tint: (!store.offlineChapters.downloadedChapters.isEmpty || store.offlineChapters.pendingSyncCount > 0)
                     ? store.selectedTheme.accentColor
                     : .primary
             ) { showDownloads = true }
+            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
             hubCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
             hubCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
             hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
