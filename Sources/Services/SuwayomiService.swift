@@ -126,14 +126,15 @@ final class SuwayomiService: Sendable {
     func executeGraphQL(
         config: SuwayomiConfig,
         query: String,
-        variables: [String: Any] = [:]
+        variables: [String: Any] = [:],
+        timeout: TimeInterval = 25
     ) async throws -> Data {
         guard config.isConfigured else { throw SuwayomiError.notConfigured }
         guard let url = resolveURL(config: config, path: "/api/graphql") else {
             throw SuwayomiError.invalidURL
         }
 
-        var request = makeRequest(config: config, url: url, method: "POST", timeout: 25)
+        var request = makeRequest(config: config, url: url, method: "POST", timeout: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -196,23 +197,42 @@ final class SuwayomiService: Sendable {
     }
 
     func searchManga(config: SuwayomiConfig, query searchTerm: String) async throws -> [SuwayomiManga] {
-        let gql = """
-        query ($q: String!) {
-          mangas(filter: { title: { includesInsensitive: $q } }) {
-            nodes {
-              id
-              title
-              thumbnailUrl
-              inLibrary
-              source { displayName }
-              chapters { totalCount }
-            }
-          }
+        let trimmed = searchTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 1. Check Suwayomi's local DB first (fast and also verifies server connectivity).
+        let localResults = try await searchLocalManga(config: config, query: trimmed)
+
+        // 2. Run live remote search across installed Suwayomi sources so any manga can be found directly from iPhone.
+        let remoteResults = await searchRemoteSources(config: config, query: trimmed)
+
+        // 3. Merge and deduplicate by manga ID, preserving library state and richer metadata.
+        var mergedById: [Int: SuwayomiManga] = [:]
+        for manga in localResults {
+            mergedById[manga.id] = manga
         }
-        """
-        let data = try await executeGraphQL(config: config, query: gql, variables: ["q": searchTerm])
-        let decoded = try JSONDecoder().decode(SWMangasResponse.self, from: data)
-        return decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+        for manga in remoteResults {
+            if let existing = mergedById[manga.id] {
+                let bestChapters: Int?
+                if let a = existing.chaptersCount, let b = manga.chaptersCount {
+                    bestChapters = max(a, b)
+                } else {
+                    bestChapters = existing.chaptersCount ?? manga.chaptersCount
+                }
+                mergedById[manga.id] = SuwayomiManga(
+                    id: existing.id,
+                    title: existing.title.isEmpty ? manga.title : existing.title,
+                    thumbnailUrl: existing.thumbnailUrl ?? manga.thumbnailUrl,
+                    inLibrary: existing.inLibrary || manga.inLibrary,
+                    sourceName: existing.sourceName ?? manga.sourceName,
+                    chaptersCount: bestChapters
+                )
+            } else {
+                mergedById[manga.id] = manga
+            }
+        }
+
+        return rankSearchResults(Array(mergedById.values), for: trimmed)
     }
 
     func fetchChapters(
@@ -221,53 +241,24 @@ final class SuwayomiService: Sendable {
         refreshOnline: Bool = false
     ) async throws -> [SuwayomiChapter] {
         if refreshOnline {
-            let mutation = """
-            mutation ($mangaId: Int!) {
-              fetchChapters(input: { mangaId: $mangaId }) {
-                chapters {
-                  id
-                  mangaId
-                  name
-                  chapterNumber
-                  isRead
-                  isDownloaded
-                  pageCount
-                  scanlator
-                  uploadDate
-                  lastPageRead
-                }
-              }
-            }
-            """
-            if let data = try? await executeGraphQL(config: config, query: mutation, variables: ["mangaId": mangaId]),
-               let decoded = try? JSONDecoder().decode(SWFetchChaptersMutationResponse.self, from: data),
-               let fetched = decoded.data.fetchChapters?.chapters,
-               !fetched.isEmpty {
-                return sortChaptersDescending(fetched.map { $0.toModel() })
+            if let remote = try? await fetchChaptersOnline(config: config, mangaId: mangaId),
+               !remote.isEmpty {
+                return remote
             }
         }
 
-        let query = """
-        query ($mangaId: Int!) {
-          chapters(condition: { mangaId: $mangaId }, orderBy: SOURCE_ORDER, orderByType: DESC) {
-            nodes {
-              id
-              mangaId
-              name
-              chapterNumber
-              isRead
-              isDownloaded
-              pageCount
-              scanlator
-              uploadDate
-              lastPageRead
-            }
-          }
+        let local = try await fetchChaptersLocal(config: config, mangaId: mangaId)
+        if !local.isEmpty || refreshOnline {
+            return local
         }
-        """
-        let data = try await executeGraphQL(config: config, query: query, variables: ["mangaId": mangaId])
-        let decoded = try JSONDecoder().decode(SWChaptersResponse.self, from: data)
-        return sortChaptersDescending(decoded.data.chapters.nodes.map { $0.toModel() })
+
+        // Newly discovered remote mangas have 0 cached chapters locally—pull them online automatically.
+        if let remote = try? await fetchChaptersOnline(config: config, mangaId: mangaId),
+           !remote.isEmpty {
+            return remote
+        }
+
+        return local
     }
 
     func fetchChapterPages(config: SuwayomiConfig, chapterId: Int) async throws -> [String] {
@@ -278,7 +269,7 @@ final class SuwayomiService: Sendable {
           }
         }
         """
-        let data = try await executeGraphQL(config: config, query: mutation, variables: ["chapterId": chapterId])
+        let data = try await executeGraphQL(config: config, query: mutation, variables: ["chapterId": chapterId], timeout: 35)
         let decoded = try JSONDecoder().decode(SWFetchPagesResponse.self, from: data)
         let rawPages = decoded.data.fetchChapterPages?.pages ?? []
         let resolved = rawPages.compactMap { resolveURL(config: config, path: $0)?.absoluteString }
@@ -331,6 +322,217 @@ final class SuwayomiService: Sendable {
         return data
     }
 
+    // MARK: - Private Search & Chapter Helpers
+
+    private func searchLocalManga(config: SuwayomiConfig, query searchTerm: String) async throws -> [SuwayomiManga] {
+        let gql = """
+        query ($q: String!) {
+          mangas(filter: { title: { includesInsensitive: $q } }) {
+            nodes {
+              id
+              title
+              thumbnailUrl
+              inLibrary
+              source { displayName }
+              chapters { totalCount }
+            }
+          }
+        }
+        """
+        let data = try await executeGraphQL(config: config, query: gql, variables: ["q": searchTerm])
+        let decoded = try JSONDecoder().decode(SWMangasResponse.self, from: data)
+        return decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+    }
+
+    private func fetchInstalledSources(config: SuwayomiConfig) async throws -> [SWSourceItem] {
+        let gql = """
+        query {
+          sources {
+            nodes {
+              id
+              name
+              displayName
+              lang
+              isNsfw
+            }
+          }
+        }
+        """
+        let data = try await executeGraphQL(config: config, query: gql, timeout: 15)
+        let decoded = try JSONDecoder().decode(SWSourcesResponse.self, from: data)
+        return decoded.data.sources.nodes.filter { $0.id != "0" }
+    }
+
+    private func searchRemoteSources(config: SuwayomiConfig, query searchTerm: String) async -> [SuwayomiManga] {
+        guard let allSources = try? await fetchInstalledSources(config: config), !allSources.isEmpty else {
+            return []
+        }
+
+        let preferredLangs: Set<String> = ["en", "all", "multi", "other", "ar"]
+        let filteredSources: [SWSourceItem]
+        if allSources.count > 16 {
+            let preferred = allSources.filter { preferredLangs.contains($0.lang.lowercased()) }
+            filteredSources = Array((preferred.isEmpty ? allSources : preferred).prefix(20))
+        } else {
+            filteredSources = allSources
+        }
+
+        let maxConcurrent = 6
+        var results: [SuwayomiManga] = []
+
+        await withTaskGroup(of: [SuwayomiManga].self) { group in
+            var iterator = filteredSources.makeIterator()
+
+            for _ in 0..<min(maxConcurrent, filteredSources.count) {
+                if let source = iterator.next() {
+                    group.addTask {
+                        await self.searchSingleSource(config: config, source: source, query: searchTerm)
+                    }
+                }
+            }
+
+            while let batch = await group.next() {
+                results.append(contentsOf: batch)
+                if let nextSource = iterator.next() {
+                    group.addTask {
+                        await self.searchSingleSource(config: config, source: nextSource, query: searchTerm)
+                    }
+                }
+            }
+        }
+
+        return results
+    }
+
+    private func searchSingleSource(
+        config: SuwayomiConfig,
+        source: SWSourceItem,
+        query searchTerm: String
+    ) async -> [SuwayomiManga] {
+        let mutation = """
+        mutation ($source: LongString!, $query: String!) {
+          fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: 1 }) {
+            mangas {
+              id
+              title
+              thumbnailUrl
+              inLibrary
+              source { displayName }
+              chapters { totalCount }
+            }
+          }
+        }
+        """
+        let variables: [String: Any] = [
+            "source": source.id,
+            "query": searchTerm
+        ]
+
+        guard let data = try? await executeGraphQL(
+            config: config,
+            query: mutation,
+            variables: variables,
+            timeout: 15
+        ),
+        let decoded = try? JSONDecoder().decode(SWFetchSourceMangaResponse.self, from: data),
+        let mangas = decoded.data.fetchSourceManga?.mangas else {
+            return []
+        }
+
+        let fallbackName = source.displayName ?? source.name
+        return mangas.map { $0.toModel(config: config, service: self, fallbackSourceName: fallbackName) }
+    }
+
+    private func fetchChaptersOnline(config: SuwayomiConfig, mangaId: Int) async throws -> [SuwayomiChapter] {
+        let mutation = """
+        mutation ($mangaId: Int!) {
+          fetchChapters(input: { mangaId: $mangaId }) {
+            chapters {
+              id
+              mangaId
+              name
+              chapterNumber
+              isRead
+              isDownloaded
+              pageCount
+              scanlator
+              uploadDate
+              lastPageRead
+            }
+          }
+        }
+        """
+        let data = try await executeGraphQL(
+            config: config,
+            query: mutation,
+            variables: ["mangaId": mangaId],
+            timeout: 35
+        )
+        let decoded = try JSONDecoder().decode(SWFetchChaptersMutationResponse.self, from: data)
+        let fetched = decoded.data.fetchChapters?.chapters ?? []
+        return sortChaptersDescending(fetched.map { $0.toModel() })
+    }
+
+    private func fetchChaptersLocal(config: SuwayomiConfig, mangaId: Int) async throws -> [SuwayomiChapter] {
+        let query = """
+        query ($mangaId: Int!) {
+          chapters(condition: { mangaId: $mangaId }, orderBy: SOURCE_ORDER, orderByType: DESC) {
+            nodes {
+              id
+              mangaId
+              name
+              chapterNumber
+              isRead
+              isDownloaded
+              pageCount
+              scanlator
+              uploadDate
+              lastPageRead
+            }
+          }
+        }
+        """
+        let data = try await executeGraphQL(config: config, query: query, variables: ["mangaId": mangaId])
+        let decoded = try JSONDecoder().decode(SWChaptersResponse.self, from: data)
+        return sortChaptersDescending(decoded.data.chapters.nodes.map { $0.toModel() })
+    }
+
+    private func rankSearchResults(_ mangas: [SuwayomiManga], for query: String) -> [SuwayomiManga] {
+        let normalizedQuery = normalizeTitle(query)
+        let queryTokens = Set(normalizedQuery.split(separator: " ").map(String.init))
+
+        func matchTier(_ title: String) -> Int {
+            let norm = normalizeTitle(title)
+            if norm == normalizedQuery { return 0 }
+            if norm.hasPrefix(normalizedQuery) { return 1 }
+            if norm.contains(normalizedQuery) { return 2 }
+            if !queryTokens.isEmpty {
+                let titleTokens = Set(norm.split(separator: " ").map(String.init))
+                if queryTokens.isSubset(of: titleTokens) { return 3 }
+            }
+            return 4
+        }
+
+        return mangas.sorted { lhs, rhs in
+            let lTier = matchTier(lhs.title)
+            let rTier = matchTier(rhs.title)
+            if lTier != rTier { return lTier < rTier }
+            if lhs.inLibrary != rhs.inLibrary { return lhs.inLibrary && !rhs.inLibrary }
+            let lCount = lhs.chaptersCount ?? -1
+            let rCount = rhs.chaptersCount ?? -1
+            if lCount != rCount { return lCount > rCount }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    private func normalizeTitle(_ value: String) -> String {
+        let folded = value
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+        let parts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return parts.joined(separator: " ")
+    }
+
     private func sortChaptersDescending(_ chapters: [SuwayomiChapter]) -> [SuwayomiChapter] {
         chapters.sorted {
             if $0.chapterNumber != $1.chapterNumber {
@@ -348,6 +550,55 @@ private struct SWAboutServerResponse: Decodable {
 
 private struct SWAboutServerData: Decodable {
     let aboutServer: SuwayomiServerInfo
+}
+
+private struct SWSourcesResponse: Decodable {
+    let data: SWSourcesData
+}
+
+private struct SWSourcesData: Decodable {
+    let sources: SWSourceConnection
+}
+
+private struct SWSourceConnection: Decodable {
+    let nodes: [SWSourceItem]
+}
+
+private struct SWSourceItem: Decodable, Sendable {
+    let id: String
+    let name: String
+    let displayName: String?
+    let lang: String
+    let isNsfw: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, displayName, lang, isNsfw
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let strId = try? c.decode(String.self, forKey: .id) {
+            id = strId
+        } else {
+            id = String(try c.decode(Int64.self, forKey: .id))
+        }
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        lang = try c.decodeIfPresent(String.self, forKey: .lang) ?? "en"
+        isNsfw = try c.decodeIfPresent(Bool.self, forKey: .isNsfw) ?? false
+    }
+}
+
+private struct SWFetchSourceMangaResponse: Decodable {
+    let data: SWFetchSourceMangaData
+}
+
+private struct SWFetchSourceMangaData: Decodable {
+    let fetchSourceManga: SWFetchSourceMangaPayload?
+}
+
+private struct SWFetchSourceMangaPayload: Decodable {
+    let mangas: [SWMangaNode]?
 }
 
 private struct SWMangasResponse: Decodable {
@@ -370,14 +621,18 @@ private struct SWMangaNode: Decodable {
     let source: SWSourceRef?
     let chapters: SWChapterCountRef?
 
-    func toModel(config: SuwayomiConfig, service: SuwayomiService) -> SuwayomiManga {
+    func toModel(
+        config: SuwayomiConfig,
+        service: SuwayomiService,
+        fallbackSourceName: String? = nil
+    ) -> SuwayomiManga {
         let resolvedThumb = thumbnailUrl.flatMap { service.resolveURL(config: config, path: $0)?.absoluteString }
         return SuwayomiManga(
             id: id,
             title: title,
             thumbnailUrl: resolvedThumb,
             inLibrary: inLibrary ?? false,
-            sourceName: source?.displayName,
+            sourceName: source?.displayName ?? fallbackSourceName,
             chaptersCount: chapters?.totalCount
         )
     }
