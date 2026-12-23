@@ -3278,3 +3278,110 @@ private struct SuwayomiReposAndExtensionsSheet: View {
         }
     }
 }
+
+// MARK: - Direct JS Source Test Sheet
+private struct DirectSourceTestSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    let module: DirectSourceModule
+
+    @State private var query = "Solo Leveling"
+    @State private var isRunning = false
+    @State private var results: [DirectMediaResult] = []
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Module") {
+                    LabeledContent("Name", value: module.name)
+                    LabeledContent("Type", value: module.mediaType.rawValue.uppercased())
+                    LabeledContent("Version", value: module.version)
+                    if module.mediaType == .anime {
+                        LabeledContent("Audio", value: module.audioModes.isEmpty ? "sub" : module.audioModes.joined(separator: ", "))
+                    }
+                }
+
+                Section("Test Search") {
+                    HStack {
+                        TextField("Search query...", text: $query)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await runTest() } }
+                        Button("Run") {
+                            Task { await runTest() }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(isRunning || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if isRunning {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Running JS search...")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if let errorMessage {
+                    Section("Error") {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                } else {
+                    Section("Sample Results (\(results.count))") {
+                        if results.isEmpty {
+                            Text("No results returned for \"\(query)\".")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(results.prefix(20)) { hit in
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: hit.coverUrl, cornerRadius: 8)
+                                        .frame(width: 40, height: 56)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(hit.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(2)
+                                        Text(hit.id)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Test Source")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .task {
+                await runTest()
+            }
+        }
+    }
+
+    private func runTest() async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isRunning = true
+        errorMessage = nil
+        defer { isRunning = false }
+        do {
+            results = try await store.jsRuntime.search(module: module, query: trimmed)
+        } catch {
+            results = []
+            errorMessage = error.localizedDescription
+        }
+    }
+}
