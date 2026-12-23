@@ -53,13 +53,6 @@ struct HomeView: View {
                         await store.refreshAll()
                     }.value
                 }
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { containerWidth = geo.size.width }
-                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
-                    }
-                )
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
@@ -305,9 +298,6 @@ struct LibraryView: View {
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $heroDetailItem) { item in
-                MediaDetailView(item: item)
-            }
             .sheet(isPresented: $showStudio) {
                 KomaStudioSheet().environmentObject(store)
             }
