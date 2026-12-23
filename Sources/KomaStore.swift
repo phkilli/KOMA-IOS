@@ -71,6 +71,7 @@ final class KomaStore: ObservableObject {
     let offlineChapters = OfflineChapterStore()
     let watchHistory = LocalWatchHistoryStore()
     let aiService = KomaAIService()
+    let cloudSync = CloudSyncService()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -103,6 +104,14 @@ final class KomaStore: ObservableObject {
     @Published var selectedLibraryStatus: TrackStatus = .current
     @Published var scheduleOnlyMyLibrary: Bool = true
 
+    // AniList Search & Hub Filters
+    @Published var aniListFilter = AniListSearchFilter()
+    @Published var availableGenres: [String] = AniListTaxonomyCache.fallbackGenres
+    @Published var availableTags: [AniListTagOption] = AniListTaxonomyCache.fallbackTags
+    @Published var filteredBrowseAnime: [MediaItem] = []
+    @Published var filteredBrowseManga: [MediaItem] = []
+    @Published var isLoadingFilteredBrowse = false
+
     // UI State
     @Published var isLoading = false
     @Published var isLoadingDrops = false
@@ -112,6 +121,27 @@ final class KomaStore: ObservableObject {
     @Published var toastMessage: String?
     @Published var undoSnapshot: UndoSnapshot?
     private var isSwitchingProfile = false
+    private var cloudPushTask: Task<Void, Never>?
+    private var lastAutoPullAt: Date = .distantPast
+
+    // Cross-Device GitHub Gist Sync
+    @Published var githubSyncToken: String {
+        didSet { KeychainHelper.save(githubSyncToken, for: "cfg_github_sync_token") }
+    }
+    @Published var githubSyncGistId: String {
+        didSet { KeychainHelper.save(githubSyncGistId, for: "cfg_github_sync_gist_id") }
+    }
+    @Published var lastCloudSyncAt: Date? {
+        didSet {
+            if let lastCloudSyncAt {
+                UserDefaults.standard.set(lastCloudSyncAt.timeIntervalSince1970, forKey: "koma_last_cloud_sync_at")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "koma_last_cloud_sync_at")
+            }
+        }
+    }
+    @Published var isSyncingCloud = false
+    @Published var cloudSyncError: String?
 
     // Theme
     @Published var themeMode: AppThemeMode {
@@ -303,6 +333,10 @@ final class KomaStore: ObservableObject {
         self.openAIBaseURL = UserDefaults.standard.string(forKey: "koma_openai_base_url") ?? ""
         self.openAIAPIKey = KeychainHelper.read(for: "cfg_openai_api_key") ?? ""
         self.openAIModel = UserDefaults.standard.string(forKey: "koma_openai_model") ?? ""
+        self.githubSyncToken = (KeychainHelper.read(for: "cfg_github_sync_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.githubSyncGistId = (KeychainHelper.read(for: "cfg_github_sync_gist_id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedSyncTs = UserDefaults.standard.double(forKey: "koma_last_cloud_sync_at")
+        self.lastCloudSyncAt = savedSyncTs > 0 ? Date(timeIntervalSince1970: savedSyncTs) : nil
         if UserDefaults.standard.object(forKey: "koma_ai_spoiler_shield") == nil {
             self.aiSpoilerShieldDefault = true
         } else {
@@ -333,6 +367,7 @@ final class KomaStore: ObservableObject {
 
     func bootstrap() async {
         await refreshAll()
+        await autoPullCloudSyncIfNeeded()
     }
 
     // MARK: - Filtered & Sorted Views
@@ -908,20 +943,55 @@ final class KomaStore: ObservableObject {
 
     // MARK: - Local Ratings & Full Detail Update
     private static let localRatingsKey = "koma_local_ratings"
+    private static let localRatingsV2Key = "koma_local_ratings_v2"
+
+    func timestampedRatingsMap() -> [String: TimestampedLocalRating] {
+        if let data = UserDefaults.standard.data(forKey: Self.localRatingsV2Key),
+           let decoded = try? JSONDecoder().decode([String: TimestampedLocalRating].self, from: data) {
+            return decoded
+        }
+        // Migrate legacy [String: Int] ratings if present
+        let legacy = (UserDefaults.standard.dictionary(forKey: Self.localRatingsKey) as? [String: Int]) ?? [:]
+        var migrated: [String: TimestampedLocalRating] = [:]
+        let now = Date()
+        for (k, v) in legacy where v > 0 {
+            migrated[k] = TimestampedLocalRating(score100: v, note: nil, updatedAt: now)
+        }
+        if !migrated.isEmpty {
+            saveTimestampedRatingsMap(migrated)
+        }
+        return migrated
+    }
+
+    private func saveTimestampedRatingsMap(_ map: [String: TimestampedLocalRating]) {
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: Self.localRatingsV2Key)
+        }
+        let legacy = map.mapValues { $0.score100 }
+        UserDefaults.standard.set(legacy, forKey: Self.localRatingsKey)
+    }
+
+    func allLocalRatings() -> [String: Int] {
+        timestampedRatingsMap().mapValues { $0.score100 }
+    }
 
     func localRating(for itemId: String) -> Int? {
-        let map = UserDefaults.standard.dictionary(forKey: Self.localRatingsKey) as? [String: Int]
-        return map?[itemId]
+        timestampedRatingsMap()[itemId]?.score100
     }
 
     private func saveLocalRating(_ score100: Int, for itemId: String) {
-        var map = (UserDefaults.standard.dictionary(forKey: Self.localRatingsKey) as? [String: Int]) ?? [:]
+        var map = timestampedRatingsMap()
         if score100 > 0 {
-            map[itemId] = min(max(score100, 0), 100)
+            let existingNote = map[itemId]?.note
+            map[itemId] = TimestampedLocalRating(
+                score100: min(max(score100, 0), 100),
+                note: existingNote,
+                updatedAt: Date()
+            )
         } else {
-            map.removeValue(forKey: itemId)
+            map[itemId] = TimestampedLocalRating(score100: 0, note: nil, updatedAt: Date())
         }
-        UserDefaults.standard.set(map, forKey: Self.localRatingsKey)
+        saveTimestampedRatingsMap(map)
     }
 
     func saveRating(for item: MediaItem, score100: Int, statusOverride: TrackStatus? = nil) async {
@@ -930,6 +1000,7 @@ final class KomaStore: ObservableObject {
         let targetStatus = statusOverride ?? item.status ?? .current
         saveLocalRating(clamped, for: item.id)
         upsertLocalItem(item, status: targetStatus, progress: item.progress, score: clamped)
+        scheduleCloudSyncPush()
 
         let ratingLabel = clamped > 0 ? String(format: "Rated %.1f / 10", Double(clamped) / 10.0) : "Rating cleared"
 
@@ -974,6 +1045,7 @@ final class KomaStore: ObservableObject {
         let clampedScore = min(max(score, 0), 100)
         saveLocalRating(clampedScore, for: item.id)
         upsertLocalItem(item, status: status, progress: progress, score: clampedScore)
+        scheduleCloudSyncPush()
 
         switch item.source {
         case .anilist:
@@ -1009,10 +1081,43 @@ final class KomaStore: ObservableObject {
         }
     }
 
-    // MARK: - Unified Search (AniList + TMDB with Zero Overlap)
+    // MARK: - Unified Search & AniList Filters
+    func loadAniListTaxonomyIfNeeded() async {
+        let result = await aniList.fetchGenresAndTags()
+        if !result.genres.isEmpty {
+            availableGenres = result.genres
+        }
+        if !result.tags.isEmpty {
+            availableTags = result.tags
+        }
+    }
+
+    func loadFilteredHubBrowse(category: MediaCategory, filter: AniListSearchFilter) async {
+        guard filter.isActive else {
+            if category == .anime {
+                filteredBrowseAnime = []
+            } else {
+                filteredBrowseManga = []
+            }
+            return
+        }
+
+        isLoadingFilteredBrowse = true
+        defer { isLoadingFilteredBrowse = false }
+
+        if let alResults = try? await aniList.search(query: "", category: category, filter: filter) {
+            let merged = mergeWithLibrary(alResults)
+            if category == .anime {
+                filteredBrowseAnime = merged
+            } else {
+                filteredBrowseManga = merged
+            }
+        }
+    }
+
     func search(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || aniListFilter.isActive else {
             searchResults = []
             return
         }
@@ -1022,12 +1127,12 @@ final class KomaStore: ObservableObject {
         var combined: [MediaItem] = []
 
         if selectedCategory == .all || selectedCategory == .anime || selectedCategory == .manga {
-            if let alResults = try? await aniList.search(query: trimmed, category: selectedCategory) {
+            if let alResults = try? await aniList.search(query: trimmed, category: selectedCategory, filter: aniListFilter) {
                 combined.append(contentsOf: alResults)
             }
         }
 
-        if selectedCategory == .all || selectedCategory == .tv || selectedCategory == .movie {
+        if !trimmed.isEmpty && (selectedCategory == .all || selectedCategory == .tv || selectedCategory == .movie) {
             if !tmdbApiKey.isEmpty {
                 if let tmdbResults = try? await traktTMDB.searchTMDB(query: trimmed, category: selectedCategory, tmdbKey: tmdbApiKey) {
                     combined.append(contentsOf: tmdbResults)
@@ -1422,6 +1527,7 @@ final class KomaStore: ObservableObject {
 
     func completeAnimeEpisode(item: MediaItem, episodeNumber: Int) async {
         StreakManager.shared.recordActivity()
+        scheduleCloudSyncPush()
         let existingItem = library.first(where: { $0.id == item.id }) ?? item
         guard episodeNumber > existingItem.progress else {
             showToast("Finished Ep. \(episodeNumber)")
@@ -1610,5 +1716,155 @@ final class KomaStore: ObservableObject {
             return merged.first
         }
         return nil
+    }
+
+    // MARK: - Cross-Device GitHub Gist Sync
+    func buildSyncPayload() -> KomaSyncPayload {
+        let home = profileURLSummary(for: .homeWiFi)
+        let remote = profileURLSummary(for: .remoteTailscale)
+        return KomaSyncPayload(
+            version: 1,
+            exportedAt: Date(),
+            watchHistory: watchHistory.allRecordsSnapshot(),
+            localRatings: timestampedRatingsMap(),
+            homeSeanimeURL: home.seanime.isEmpty ? nil : home.seanime,
+            homeSuwayomiURL: home.suwayomi.isEmpty ? nil : home.suwayomi,
+            remoteSeanimeURL: remote.seanime.isEmpty ? nil : remote.seanime,
+            remoteSuwayomiURL: remote.suwayomi.isEmpty ? nil : remote.suwayomi,
+            suwayomiPreferredLanguages: suwayomiPreferredLanguages
+        )
+    }
+
+    func applyRemoteSyncPayload(_ remote: KomaSyncPayload) {
+        _ = watchHistory.mergeRemoteRecords(remote.watchHistory)
+
+        var mergedRatings = timestampedRatingsMap()
+        var ratingsChanged = false
+        for (itemId, remoteRating) in remote.localRatings {
+            if let localRating = mergedRatings[itemId] {
+                if remoteRating.updatedAt > localRating.updatedAt {
+                    mergedRatings[itemId] = remoteRating
+                    ratingsChanged = true
+                }
+            } else {
+                mergedRatings[itemId] = remoteRating
+                ratingsChanged = true
+            }
+        }
+        if ratingsChanged {
+            saveTimestampedRatingsMap(mergedRatings)
+            for (itemId, r) in mergedRatings {
+                if let idx = library.firstIndex(where: { $0.id == itemId }), r.score100 > 0 {
+                    library[idx].score = r.score100
+                }
+            }
+            OfflineLibraryCache.save(library)
+        }
+
+        if let homeSea = remote.homeSeanimeURL, !homeSea.isEmpty,
+           (KeychainHelper.read(for: Self.seanimeProfileKey(for: .homeWiFi)) ?? "").isEmpty {
+            KeychainHelper.save(homeSea, for: Self.seanimeProfileKey(for: .homeWiFi))
+            if activeServerProfile == .homeWiFi && seanimeServerURL.isEmpty {
+                seanimeServerURL = homeSea
+            }
+        }
+        if let homeSuw = remote.homeSuwayomiURL, !homeSuw.isEmpty,
+           (KeychainHelper.read(for: Self.suwayomiProfileKey(for: .homeWiFi)) ?? "").isEmpty {
+            KeychainHelper.save(homeSuw, for: Self.suwayomiProfileKey(for: .homeWiFi))
+            if activeServerProfile == .homeWiFi && suwayomiServerURL.isEmpty {
+                suwayomiServerURL = homeSuw
+            }
+        }
+        if let remSea = remote.remoteSeanimeURL, !remSea.isEmpty,
+           (KeychainHelper.read(for: Self.seanimeProfileKey(for: .remoteTailscale)) ?? "").isEmpty {
+            KeychainHelper.save(remSea, for: Self.seanimeProfileKey(for: .remoteTailscale))
+            if activeServerProfile == .remoteTailscale && seanimeServerURL.isEmpty {
+                seanimeServerURL = remSea
+            }
+        }
+        if let remSuw = remote.remoteSuwayomiURL, !remSuw.isEmpty,
+           (KeychainHelper.read(for: Self.suwayomiProfileKey(for: .remoteTailscale)) ?? "").isEmpty {
+            KeychainHelper.save(remSuw, for: Self.suwayomiProfileKey(for: .remoteTailscale))
+            if activeServerProfile == .remoteTailscale && suwayomiServerURL.isEmpty {
+                suwayomiServerURL = remSuw
+            }
+        }
+        if let langs = remote.suwayomiPreferredLanguages, !langs.isEmpty {
+            suwayomiPreferredLanguages = langs
+        }
+    }
+
+    func autoPullCloudSyncIfNeeded() async {
+        let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        if Date().timeIntervalSince(lastAutoPullAt) < 45 { return }
+        lastAutoPullAt = Date()
+        await syncWithGitHubGist(manual: false)
+    }
+
+    func scheduleCloudSyncPush() {
+        let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        cloudPushTask?.cancel()
+        cloudPushTask = Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await syncWithGitHubGist(manual: false)
+        }
+    }
+
+    func syncWithGitHubGist(manual: Bool = false) async {
+        let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else {
+            if manual { cloudSyncError = CloudSyncError.missingToken.localizedDescription }
+            return
+        }
+        guard !isSyncingCloud else { return }
+        isSyncingCloud = true
+        cloudSyncError = nil
+        defer { isSyncingCloud = false }
+
+        do {
+            var gistId = githubSyncGistId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if gistId.isEmpty {
+                if let discovered = try await cloudSync.discoverGistId(token: token) {
+                    gistId = discovered
+                    githubSyncGistId = discovered
+                } else {
+                    let created = try await cloudSync.createPrivateGist(token: token, payload: buildSyncPayload())
+                    githubSyncGistId = created
+                    lastCloudSyncAt = Date()
+                    if manual { showToast("Created private sync Gist") }
+                    return
+                }
+            }
+
+            if let remote = try await cloudSync.pullPayload(token: token, gistId: gistId) {
+                applyRemoteSyncPayload(remote)
+            }
+
+            try await cloudSync.pushPayload(token: token, gistId: gistId, payload: buildSyncPayload())
+            lastCloudSyncAt = Date()
+            if manual { showToast("Synced with GitHub Gist") }
+        } catch {
+            cloudSyncError = error.localizedDescription
+            if manual { showToast("Sync failed: \(error.localizedDescription)") }
+        }
+    }
+
+    func exportSyncJSON() -> String? {
+        try? cloudSync.encodePayload(buildSyncPayload())
+    }
+
+    func importSyncJSON(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let decoded = try? cloudSync.decodePayload(from: trimmed) else {
+            return false
+        }
+        applyRemoteSyncPayload(decoded)
+        scheduleCloudSyncPush()
+        showToast("Imported backup successfully")
+        return true
     }
 }

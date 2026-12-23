@@ -794,47 +794,68 @@ final class KomaAIService: @unchecked Sendable {
     }
 }
 
-// MARK: - Trimmed Token-Efficient AniList Context & Spoiler Shield Builder
+// MARK: - Trimmed Token-Efficient AniList & Watch-History Context Builder
 enum KomaAIContextBuilder {
     static func buildSystemPrompt(
         library: [MediaItem],
+        watchHistory: [LocalAnimeWatchRecord] = [],
+        localRatings: [String: Int] = [:],
+        preferDub: Bool = false,
         focusedItem: MediaItem?,
         spoilerShield: Bool
     ) -> String {
         var lines: [String] = [
             "You are Koma AI, a sharp, concise anime, manga, and manhwa companion inside the Koma iOS app.",
             "Wrap every recommended anime, manga, manhwa, or light novel title in double brackets like [[Title Name]] so Koma renders tappable cards.",
-            "NEVER recommend any title listed below as active, seen, or dropped."
+            "NEVER recommend any title listed below as recently watched, active, seen, or dropped."
         ]
 
         let aniListItems = library.filter { $0.source == .anilist }
+        func effectiveScore(_ item: MediaItem) -> Int {
+            let local = localRatings[item.id] ?? 0
+            return max(item.score, local)
+        }
 
-        // 1. Currently watching / reading with exact progress
+        // 1. Live On-Device Watch Memory (most recently watched episodes & timestamps)
+        let recentWatch = watchHistory.prefix(12)
+        if !recentWatch.isEmpty {
+            let summary = recentWatch.map { rec in
+                "\(rec.title) (\(rec.formattedResumeLabel), \(rec.prefersDub ? "Dub" : "Sub"))"
+            }.joined(separator: "; ")
+            lines.append("Recently watched on-device: \(summary).")
+        }
+
+        let dubCount = watchHistory.filter(\.prefersDub).count
+        let audioPrefLabel = (preferDub || dubCount > watchHistory.count / 2) ? "English Dub" : "Japanese Sub"
+        lines.append("Preferred anime audio: \(audioPrefLabel).")
+
+        // 2. Currently watching / reading on AniList
         let currentItems = aniListItems
             .filter { $0.status == .current }
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(16)
+            .prefix(14)
         if !currentItems.isEmpty {
             let summary = currentItems.map { "\($0.title) (\($0.unitLabel) \($0.progress)\($0.totalCount.map { "/\($0)" } ?? ""))" }
                 .joined(separator: "; ")
-            lines.append("Active now: \(summary).")
+            lines.append("Active on AniList: \(summary).")
         }
 
-        // 2. Top 20 favorites (scored/completed)
+        // 3. Top favorites (8-10★ merging AniList + local ratings)
         let topFavorites = aniListItems
-            .filter { $0.status == .completed || $0.score >= 80 }
-            .sorted { ($0.score, $0.updatedAt) > ($1.score, $1.updatedAt) }
+            .filter { $0.status == .completed || effectiveScore($0) >= 80 }
+            .sorted { (effectiveScore($0), $0.updatedAt) > (effectiveScore($1), $1.updatedAt) }
             .prefix(20)
         if !topFavorites.isEmpty {
             let summary = topFavorites.map { item in
-                item.score > 0 ? "\(item.title) [\(item.score)]" : item.title
+                let s = effectiveScore(item)
+                return s > 0 ? "\(item.title) [\(String(format: "%.1f", Double(s) / 10.0))★]" : item.title
             }.joined(separator: ", ")
-            lines.append("Top 20 favorites: \(summary).")
+            lines.append("Top-rated favorites: \(summary).")
         }
 
-        // 3. Favorite genres
+        // 4. Favorite genres
         var genreCounts: [String: Int] = [:]
-        for item in aniListItems where item.status == .completed || item.status == .current {
+        for item in aniListItems where item.status == .completed || item.status == .current || effectiveScore(item) >= 75 {
             for g in item.genres {
                 genreCounts[g, default: 0] += 1
             }
@@ -844,21 +865,28 @@ enum KomaAIContextBuilder {
             lines.append("Favorite genres: \(topGenres.joined(separator: ", ")).")
         }
 
-        // 4. Dropped titles
-        let dropped = aniListItems.filter { $0.status == .dropped }.prefix(20).map(\.title)
-        if !dropped.isEmpty {
-            lines.append("Dropped: \(dropped.joined(separator: ", ")).")
+        // 5. Low-rated (<=5★) & Dropped titles (avoid similar tropes)
+        let dislikedOrDropped = aniListItems
+            .filter { $0.status == .dropped || (effectiveScore($0) > 0 && effectiveScore($0) <= 50) }
+            .prefix(20)
+            .map(\.title)
+        if !dislikedOrDropped.isEmpty {
+            lines.append("Dropped or low-rated (avoid similar tropes): \(dislikedOrDropped.joined(separator: ", ")).")
         }
 
-        // 5. Compact comma-separated seen-title list capped at 150 names (zero synopses)
+        // 6. Compact exclusion list (library + local watch history)
         let excludedInTop = Set(topFavorites.map(\.id) + currentItems.map(\.id))
-        let seenNames = aniListItems
+        var seenNames = aniListItems
             .filter { !excludedInTop.contains($0.id) && ($0.status == .completed || $0.status == .paused || $0.status == .planning) }
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(150)
+            .prefix(135)
             .map(\.title)
+        let existingTitleSet = Set(seenNames.map { $0.lowercased() } + recentWatch.map { $0.title.lowercased() })
+        for rec in watchHistory.dropFirst(12).prefix(15) where !existingTitleSet.contains(rec.title.lowercased()) {
+            seenNames.append(rec.title)
+        }
         if !seenNames.isEmpty {
-            lines.append("Already in library (do not recommend): \(seenNames.joined(separator: ", ")).")
+            lines.append("Already seen/in library (do not recommend): \(seenNames.joined(separator: ", ")).")
         }
 
         if let focused = focusedItem {

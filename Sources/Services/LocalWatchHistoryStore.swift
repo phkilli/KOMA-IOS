@@ -431,6 +431,54 @@ final class LocalWatchHistoryStore: ObservableObject {
         persistInBackground()
     }
 
+    func allRecordsSnapshot() -> [Int: LocalAnimeWatchRecord] {
+        recordsByAniListId
+    }
+
+    @discardableResult
+    func mergeRemoteRecords(_ remote: [Int: LocalAnimeWatchRecord]) -> Bool {
+        var didChange = false
+
+        for (anilistId, remoteRec) in remote {
+            guard var localRec = recordsByAniListId[anilistId] else {
+                recordsByAniListId[anilistId] = remoteRec
+                didChange = true
+                continue
+            }
+
+            // Merge per-episode progress using last-write-wins by updatedAt
+            var mergedEpisodes = localRec.episodes
+            var episodesChanged = false
+            for (epNum, remoteEp) in remoteRec.episodes {
+                if let localEp = mergedEpisodes[epNum] {
+                    if remoteEp.updatedAt > localEp.updatedAt {
+                        mergedEpisodes[epNum] = remoteEp
+                        episodesChanged = true
+                    }
+                } else {
+                    mergedEpisodes[epNum] = remoteEp
+                    episodesChanged = true
+                }
+            }
+
+            if remoteRec.lastWatchedAt > localRec.lastWatchedAt {
+                localRec = remoteRec
+                localRec.episodes = mergedEpisodes
+                recordsByAniListId[anilistId] = localRec
+                didChange = true
+            } else if episodesChanged {
+                localRec.episodes = mergedEpisodes
+                recordsByAniListId[anilistId] = localRec
+                didChange = true
+            }
+        }
+
+        if didChange {
+            persistInBackground()
+        }
+        return didChange
+    }
+
     // MARK: - Private Helpers
     private func makeBaseRecord(
         from item: MediaItem,

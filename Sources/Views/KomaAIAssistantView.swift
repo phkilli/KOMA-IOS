@@ -16,6 +16,7 @@ struct KomaAIAssistantView: View {
     @State private var spoilerShield = true
     @State private var selectedRecommendedItem: MediaItem?
     @State private var isResolvingTitle = false
+    @State private var resolvedMediaByTitle: [String: MediaItem] = [:]
 
     private var starterPrompts: [String] {
         if focusedItem != nil {
@@ -27,10 +28,10 @@ struct KomaAIAssistantView: View {
             ]
         }
         return [
-            "Recommend an anime from my favorites",
-            "Short gripping anime tonight",
-            "Manhwa similar to what I'm reading",
-            "Roast my AniList taste"
+            "Based on what I just watched",
+            "Like my top-rated favorites",
+            "Next Dubbed Binge",
+            "New Manhwa/Manga Pick"
         ]
     }
 
@@ -307,29 +308,53 @@ struct KomaAIAssistantView: View {
                             .foregroundStyle(.secondary)
 
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 ForEach(msg.recommendedTitles, id: \.self) { title in
+                                    let resolved = resolvedMediaByTitle[title]
                                     Button {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        openTitle(title)
+                                        if let resolved {
+                                            selectedRecommendedItem = resolved
+                                        } else {
+                                            openTitle(title)
+                                        }
                                     } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "play.square.stack.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(store.selectedTheme.accentColor)
-                                            Text(title)
-                                                .font(.caption.weight(.bold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
+                                        HStack(spacing: 8) {
+                                            if let resolved {
+                                                PosterImage(urlString: resolved.coverURL, cornerRadius: 6)
+                                                    .frame(width: 28, height: 40)
+                                            } else {
+                                                Image(systemName: "play.square.stack.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                            }
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(resolved?.title ?? title)
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                if let resolved {
+                                                    HStack(spacing: 4) {
+                                                        Text(resolved.badgeText)
+                                                        if let avg = resolved.averageScore, avg > 0 {
+                                                            Text("· \(avg)%")
+                                                        }
+                                                    }
+                                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                }
+                                            }
+
                                             Image(systemName: "chevron.right")
                                                 .font(.system(size: 9, weight: .bold))
                                                 .foregroundStyle(.secondary)
                                         }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(store.selectedTheme.accentColor.opacity(0.14), in: Capsule())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(store.selectedTheme.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                         .overlay(
-                                            Capsule()
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 .strokeBorder(store.selectedTheme.accentColor.opacity(0.35), lineWidth: 0.5)
                                         )
                                     }
@@ -461,6 +486,9 @@ struct KomaAIAssistantView: View {
         let configSnapshot = store.aiConfig
         let systemPrompt = KomaAIContextBuilder.buildSystemPrompt(
             library: store.library,
+            watchHistory: store.watchHistory.sortedRecords,
+            localRatings: store.allLocalRatings(),
+            preferDub: store.seanimePreferDub,
             focusedItem: focusedItem,
             spoilerShield: spoilerShield
         )
@@ -495,6 +523,9 @@ struct KomaAIAssistantView: View {
                         rawGeminiPartsJSON: finalReply.rawGeminiPartsJSON
                     )
                 }
+                if !finalReply.recommendedTitles.isEmpty {
+                    Task { await resolveRecommendedCards(for: finalReply.recommendedTitles) }
+                }
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
             } catch is CancellationError {
                 // Keep whatever partial text already streamed; remove empty placeholder if stopped before first token
@@ -512,6 +543,15 @@ struct KomaAIAssistantView: View {
                 }
                 lastFailedPrompt = text
                 errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func resolveRecommendedCards(for titles: [String]) async {
+        for title in titles.prefix(6) {
+            if resolvedMediaByTitle[title] != nil { continue }
+            if let found = await store.findAniListTitleForAI(title) {
+                resolvedMediaByTitle[title] = found
             }
         }
     }

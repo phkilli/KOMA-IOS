@@ -1,5 +1,118 @@
 import Foundation
 
+enum AdultContentFilter: String, CaseIterable, Identifiable, Codable, Sendable {
+    case safeOnly = "Safe"
+    case includeAdult = "All + 18+"
+    case adultOnly = "18+ Only"
+
+    var id: String { rawValue }
+}
+
+enum AniListBrowseSort: String, CaseIterable, Identifiable, Codable, Sendable {
+    case trending = "TRENDING_DESC"
+    case popularity = "POPULARITY_DESC"
+    case score = "SCORE_DESC"
+    case newest = "START_DATE_DESC"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .trending: return "Trending"
+        case .popularity: return "Popular"
+        case .score: return "Top Rated"
+        case .newest: return "Newest"
+        }
+    }
+}
+
+struct AniListTagOption: Hashable, Identifiable, Codable, Sendable {
+    var id: String { name }
+    let name: String
+    let category: String?
+    let isAdult: Bool
+}
+
+struct AniListSearchFilter: Equatable, Hashable, Sendable {
+    var adultFilter: AdultContentFilter = .safeOnly
+    var genres: Set<String> = []
+    var tags: Set<String> = []
+    var formats: Set<String> = []
+    var countryOfOrigin: String? = nil
+    var sort: AniListBrowseSort = .popularity
+
+    var activeCount: Int {
+        var count = genres.count + tags.count + formats.count
+        if adultFilter != .safeOnly { count += 1 }
+        if countryOfOrigin != nil { count += 1 }
+        if sort != .popularity { count += 1 }
+        return count
+    }
+
+    var isActive: Bool {
+        adultFilter != .safeOnly
+            || !genres.isEmpty
+            || !tags.isEmpty
+            || !formats.isEmpty
+            || countryOfOrigin != nil
+            || sort != .popularity
+    }
+
+    mutating func reset() {
+        adultFilter = .safeOnly
+        genres.removeAll()
+        tags.removeAll()
+        formats.removeAll()
+        countryOfOrigin = nil
+        sort = .popularity
+    }
+}
+
+actor AniListTaxonomyCache {
+    static let shared = AniListTaxonomyCache()
+
+    static let fallbackGenres: [String] = [
+        "Action", "Adventure", "Comedy", "Drama", "Ecchi", "Fantasy",
+        "Hentai", "Horror", "Mahou Shoujo", "Mecha", "Music", "Mystery",
+        "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports",
+        "Supernatural", "Thriller"
+    ]
+
+    static let fallbackTags: [AniListTagOption] = [
+        AniListTagOption(name: "Isekai", category: "Setting-Fantasy", isAdult: false),
+        AniListTagOption(name: "Reincarnation", category: "Theme-Fantasy", isAdult: false),
+        AniListTagOption(name: "Villainess", category: "Cast-Traits", isAdult: false),
+        AniListTagOption(name: "Harem", category: "Theme-Romance", isAdult: false),
+        AniListTagOption(name: "Overpowered Protagonist", category: "Cast-Traits", isAdult: false),
+        AniListTagOption(name: "Male Protagonist", category: "Cast-Main Cast", isAdult: false),
+        AniListTagOption(name: "Female Protagonist", category: "Cast-Main Cast", isAdult: false),
+        AniListTagOption(name: "Dungeon", category: "Setting-Scene", isAdult: false),
+        AniListTagOption(name: "Magic", category: "Theme-Fantasy", isAdult: false),
+        AniListTagOption(name: "Martial Arts", category: "Theme-Action", isAdult: false),
+        AniListTagOption(name: "School", category: "Setting-Scene", isAdult: false),
+        AniListTagOption(name: "Time Skip", category: "Theme-Other", isAdult: false),
+        AniListTagOption(name: "Regression", category: "Theme-Fantasy", isAdult: false),
+        AniListTagOption(name: "Revenge", category: "Theme-Drama", isAdult: false),
+        AniListTagOption(name: "Cultivation", category: "Theme-Action", isAdult: false),
+        AniListTagOption(name: "Full Color", category: "Technical", isAdult: false),
+        AniListTagOption(name: "Nudity", category: "Sexual Content", isAdult: true),
+        AniListTagOption(name: "Borderline H", category: "Sexual Content", isAdult: true)
+    ]
+
+    private var cachedGenres: [String]?
+    private var cachedTags: [AniListTagOption]?
+
+    func cached() -> (genres: [String], tags: [AniListTagOption])? {
+        guard let cachedGenres, let cachedTags else { return nil }
+        return (cachedGenres, cachedTags)
+    }
+
+    func store(genres: [String], tags: [AniListTagOption]) {
+        if !genres.isEmpty { cachedGenres = genres }
+        if !tags.isEmpty { cachedTags = tags }
+    }
+}
+
 final class AniListService {
     private let endpoint = URL(string: "https://graphql.anilist.co")!
 
@@ -133,19 +246,104 @@ final class AniListService {
         return mapMedia(media, entry: media.mediaListEntry)
     }
 
-    func search(query text: String, category: MediaCategory) async throws -> [MediaItem] {
-        var typeClause = ""
-        let variables: [String: Any] = ["search": text]
-        if category == .anime {
-            typeClause = ", type: ANIME"
-        } else if category == .manga {
-            typeClause = ", type: MANGA"
+    func fetchGenresAndTags() async -> (genres: [String], tags: [AniListTagOption]) {
+        if let cached = await AniListTaxonomyCache.shared.cached() {
+            return cached
         }
 
         let query = """
-        query ($search: String) {
+        query {
+          GenreCollection
+          MediaTagCollection {
+            name
+            category
+            isAdult
+          }
+        }
+        """
+
+        if let data = try? await execute(query: query, variables: [:], token: nil),
+           let decoded = try? JSONDecoder().decode(ALTaxonomyResponse.self, from: data) {
+            let genres = (decoded.data.GenreCollection ?? []).filter { !$0.isEmpty }
+            let tags = (decoded.data.MediaTagCollection ?? [])
+                .filter { !$0.name.isEmpty }
+                .map { AniListTagOption(name: $0.name, category: $0.category, isAdult: $0.isAdult ?? false) }
+            if !genres.isEmpty || !tags.isEmpty {
+                let finalGenres = genres.isEmpty ? AniListTaxonomyCache.fallbackGenres : genres
+                let finalTags = tags.isEmpty ? AniListTaxonomyCache.fallbackTags : tags
+                await AniListTaxonomyCache.shared.store(genres: finalGenres, tags: finalTags)
+                return (finalGenres, finalTags)
+            }
+        }
+
+        return (AniListTaxonomyCache.fallbackGenres, AniListTaxonomyCache.fallbackTags)
+    }
+
+    func search(
+        query text: String,
+        category: MediaCategory,
+        filter: AniListSearchFilter = AniListSearchFilter()
+    ) async throws -> [MediaItem] {
+        let trimmedQuery = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var varDecls: [String] = []
+        var mediaArgs: [String] = ["sort: [\(filter.sort.rawValue)]"]
+        var variables: [String: Any] = [:]
+
+        if !trimmedQuery.isEmpty {
+            varDecls.append("$search: String")
+            mediaArgs.append("search: $search")
+            variables["search"] = trimmedQuery
+        }
+
+        if category == .anime {
+            mediaArgs.append("type: ANIME")
+        } else if category == .manga {
+            mediaArgs.append("type: MANGA")
+        }
+
+        switch filter.adultFilter {
+        case .safeOnly:
+            mediaArgs.append("isAdult: false")
+        case .includeAdult:
+            break // Omit isAdult so AniList returns both Safe and 18+ titles
+        case .adultOnly:
+            mediaArgs.append("isAdult: true")
+        }
+
+        if !filter.genres.isEmpty {
+            varDecls.append("$genres: [String]")
+            mediaArgs.append("genre_in: $genres")
+            variables["genres"] = Array(filter.genres).sorted()
+        }
+
+        if !filter.tags.isEmpty {
+            varDecls.append("$tags: [String]")
+            mediaArgs.append("tag_in: $tags")
+            variables["tags"] = Array(filter.tags).sorted()
+        }
+
+        let allowedFormats: Set<String> = [
+            "TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC", "MANGA", "NOVEL", "ONE_SHOT"
+        ]
+        let validFormats = filter.formats
+            .map { $0.uppercased() }
+            .filter { allowedFormats.contains($0) }
+            .sorted()
+        if !validFormats.isEmpty {
+            mediaArgs.append("format_in: [\(validFormats.joined(separator: ", "))]")
+        }
+
+        if let country = filter.countryOfOrigin?.uppercased(), !country.isEmpty {
+            varDecls.append("$country: CountryCode")
+            mediaArgs.append("countryOfOrigin: $country")
+            variables["country"] = country
+        }
+
+        let headerVars = varDecls.isEmpty ? "" : "(\(varDecls.joined(separator: ", ")))"
+        let query = """
+        query \(headerVars) {
           Page(page: 1, perPage: 30) {
-            media(search: $search\(typeClause), sort: POPULARITY_DESC) {
+            media(\(mediaArgs.joined(separator: ", "))) {
               \(mediaFields)
             }
           }
@@ -445,6 +643,21 @@ final class AniListService {
 }
 
 // MARK: - AniList DTOs
+private struct ALTaxonomyResponse: Decodable {
+    let data: ALTaxonomyData
+}
+
+private struct ALTaxonomyData: Decodable {
+    let GenreCollection: [String]?
+    let MediaTagCollection: [ALMediaTagDTO]?
+}
+
+private struct ALMediaTagDTO: Decodable {
+    let name: String
+    let category: String?
+    let isAdult: Bool?
+}
+
 private struct ALViewerResponse: Decodable {
     struct Payload: Decodable { let Viewer: Viewer }
     struct Viewer: Decodable { let id: Int; let name: String }

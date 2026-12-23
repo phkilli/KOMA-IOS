@@ -443,6 +443,7 @@ struct AnimePlayerView: View {
         }
         .onDisappear {
             persistCurrentWatchPosition(force: true)
+            store.scheduleCloudSyncPush()
             streamLoadTask?.cancel()
             hudHideTask?.cancel()
             upNextTimerTask?.cancel()

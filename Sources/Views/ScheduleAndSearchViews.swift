@@ -437,6 +437,7 @@ struct SearchView: View {
     @Binding var showSettings: Bool
     @State private var query = ""
     @State private var searchSuwayomiSources = false
+    @State private var showFilterSheet = false
     @State private var showNotifications = false
     @State private var showStudio = false
 
@@ -459,10 +460,21 @@ struct SearchView: View {
 
                         CategoryAndSortBar(showSort: false)
                             .onChange(of: store.selectedCategory) { _, _ in
-                                if !query.isEmpty {
+                                if !query.isEmpty || store.aniListFilter.isActive {
                                     Task { await runActiveSearch() }
                                 }
                             }
+
+                        if store.selectedCategory == .all || store.selectedCategory == .anime || store.selectedCategory == .manga {
+                            MediaFilterBar(
+                                filter: $store.aniListFilter,
+                                category: store.selectedCategory,
+                                showFilterSheet: $showFilterSheet,
+                                onFilterChanged: {
+                                    Task { await runActiveSearch() }
+                                }
+                            )
+                        }
 
                         if store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
                             suwayomiSourceToggleBar
@@ -472,7 +484,7 @@ struct SearchView: View {
                             ProgressView("Searching trackers...")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
-                        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.aniListFilter.isActive {
                             searchResultsContent
                         } else {
                             discoverFeedContent
@@ -496,6 +508,15 @@ struct SearchView: View {
             }
             .sheet(isPresented: $showStudio) {
                 KomaStudioSheet().environmentObject(store)
+            }
+            .sheet(isPresented: $showFilterSheet) {
+                MediaFilterSheet(
+                    filter: $store.aniListFilter,
+                    category: store.selectedCategory
+                ) {
+                    Task { await runActiveSearch() }
+                }
+                .environmentObject(store)
             }
         }
     }
@@ -603,8 +624,11 @@ struct SearchView: View {
 
     private func runActiveSearch() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if searchSuwayomiSources && store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+        guard !trimmed.isEmpty || store.aniListFilter.isActive else {
+            store.searchResults = []
+            return
+        }
+        if !trimmed.isEmpty && searchSuwayomiSources && store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
             async let trackerTask: Void = store.search(query: trimmed)
             async let suwayomiTask: Void = store.searchAllSuwayomiSources(query: trimmed)
             _ = await (trackerTask, suwayomiTask)
@@ -873,5 +897,365 @@ private struct DiscoverPosterCard: View {
             accentCaption: item.status != nil,
             width: 128
         )
+    }
+}
+
+// MARK: - Shared AniList Filter Bar & Searchable Filter Sheet
+struct MediaFilterBar: View {
+    @EnvironmentObject var store: KomaStore
+    @Binding var filter: AniListSearchFilter
+    let category: MediaCategory
+    @Binding var showFilterSheet: Bool
+    let onFilterChanged: () -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showFilterSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                            .font(.caption.weight(.bold))
+                        Text("Filters")
+                            .font(.caption.weight(.bold))
+                        if filter.activeCount > 0 {
+                            Text("\(filter.activeCount)")
+                                .font(.system(size: 10, weight: .heavy).monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.24), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        filter.isActive
+                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(filter.isActive ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+
+                // Quick 18+ / NSFW cycle chip
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    switch filter.adultFilter {
+                    case .safeOnly: filter.adultFilter = .includeAdult
+                    case .includeAdult: filter.adultFilter = .adultOnly
+                    case .adultOnly: filter.adultFilter = .safeOnly
+                    }
+                    onFilterChanged()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: filter.adultFilter == .safeOnly ? "eye.slash" : "18.circle.fill")
+                            .font(.caption2.weight(.bold))
+                        Text(filter.adultFilter.rawValue)
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(
+                        filter.adultFilter != .safeOnly
+                            ? AnyShapeStyle(Color.red.opacity(0.85))
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(filter.adultFilter != .safeOnly ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+
+                // Quick Isekai tag toggle
+                let isIsekai = filter.tags.contains("Isekai")
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if isIsekai {
+                        filter.tags.remove("Isekai")
+                    } else {
+                        filter.tags.insert("Isekai")
+                    }
+                    onFilterChanged()
+                } label: {
+                    Text("Isekai")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            isIsekai
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isIsekai ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+
+                // Quick Manhwa (KR) toggle for Manga / All
+                if category == .all || category == .manga {
+                    let isManhwa = filter.countryOfOrigin == "KR"
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        filter.countryOfOrigin = isManhwa ? nil : "KR"
+                        onFilterChanged()
+                    } label: {
+                        Text("Manhwa")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                isManhwa
+                                    ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                    : AnyShapeStyle(Color.primary.opacity(0.08)),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isManhwa ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Quick Sort Menu
+                Menu {
+                    ForEach(AniListBrowseSort.allCases) { option in
+                        Button {
+                            filter.sort = option
+                            onFilterChanged()
+                        } label: {
+                            Label(option.displayName, systemImage: filter.sort == option ? "checkmark" : "arrow.up.arrow.down")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.caption2.weight(.bold))
+                        Text(filter.sort.displayName)
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .foregroundStyle(.primary)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+struct MediaFilterSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @Binding var filter: AniListSearchFilter
+    let category: MediaCategory
+    let onApply: () -> Void
+
+    @State private var draft: AniListSearchFilter
+    @State private var filterSearchText = ""
+
+    init(
+        filter: Binding<AniListSearchFilter>,
+        category: MediaCategory,
+        onApply: @escaping () -> Void
+    ) {
+        _filter = filter
+        self.category = category
+        self.onApply = onApply
+        _draft = State(initialValue: filter.wrappedValue)
+    }
+
+    private var matchingGenres: [String] {
+        let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.availableGenres }
+        return store.availableGenres.filter { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var matchingTags: [AniListTagOption] {
+        let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pool = store.availableTags.filter { tag in
+            if draft.adultFilter == .safeOnly && tag.isAdult {
+                return false
+            }
+            return true
+        }
+        guard !q.isEmpty else {
+            return Array(pool.prefix(40))
+        }
+        return Array(pool.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || ($0.category?.localizedCaseInsensitiveContains(q) ?? false)
+        }.prefix(60))
+    }
+
+    private var formatOptions: [(label: String, format: String?, country: String?)] {
+        if category == .anime {
+            return [
+                ("TV", "TV", nil),
+                ("Movie", "MOVIE", nil),
+                ("OVA", "OVA", nil),
+                ("ONA", "ONA", nil)
+            ]
+        } else if category == .manga {
+            return [
+                ("Manga (JP)", nil, "JP"),
+                ("Manhwa (KR)", nil, "KR"),
+                ("Manhua (CN)", nil, "CN"),
+                ("Light Novel", "NOVEL", nil),
+                ("One Shot", "ONE_SHOT", nil)
+            ]
+        } else {
+            return [
+                ("TV", "TV", nil),
+                ("Movie", "MOVIE", nil),
+                ("Manga (JP)", nil, "JP"),
+                ("Manhwa (KR)", nil, "KR"),
+                ("Manhua (CN)", nil, "CN"),
+                ("Light Novel", "NOVEL", nil)
+            ]
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Dedicated Filter Search Bar
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Search filters, genres, or tags (e.g. isekai, adult, ecchi)...", text: $filterSearchText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !filterSearchText.isEmpty {
+                            Button { filterSearchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                // Content Rating (3-state isAdult)
+                Section("Content Rating") {
+                    Picker("Content Rating", selection: $draft.adultFilter) {
+                        ForEach(AdultContentFilter.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                // Sort
+                Section("Sort By") {
+                    Picker("Sort", selection: $draft.sort) {
+                        ForEach(AniListBrowseSort.allCases) { sortOption in
+                            Text(sortOption.displayName).tag(sortOption)
+                        }
+                    }
+                }
+
+                // Format / Origin
+                Section("Format & Origin") {
+                    chipGrid(items: formatOptions.map(\.label)) { label in
+                        guard let opt = formatOptions.first(where: { $0.label == label }) else { return false }
+                        if let fmt = opt.format { return draft.formats.contains(fmt) }
+                        if let c = opt.country { return draft.countryOfOrigin == c }
+                        return false
+                    } onTap: { label in
+                        guard let opt = formatOptions.first(where: { $0.label == label }) else { return }
+                        if let fmt = opt.format {
+                            if draft.formats.contains(fmt) { draft.formats.remove(fmt) } else { draft.formats.insert(fmt) }
+                        } else if let c = opt.country {
+                            draft.countryOfOrigin = (draft.countryOfOrigin == c) ? nil : c
+                        }
+                    }
+                }
+
+                // Genres
+                if !matchingGenres.isEmpty {
+                    Section("Genres (\(matchingGenres.count))") {
+                        chipGrid(items: matchingGenres) { genre in
+                            draft.genres.contains(genre)
+                        } onTap: { genre in
+                            if draft.genres.contains(genre) {
+                                draft.genres.remove(genre)
+                            } else {
+                                draft.genres.insert(genre)
+                            }
+                        }
+                    }
+                }
+
+                // Tags
+                if !matchingTags.isEmpty {
+                    Section("Tags (\(matchingTags.count))") {
+                        chipGrid(items: matchingTags.map(\.name)) { tagName in
+                            draft.tags.contains(tagName)
+                        } onTap: { tagName in
+                            if draft.tags.contains(tagName) {
+                                draft.tags.remove(tagName)
+                            } else {
+                                draft.tags.insert(tagName)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Filters")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Reset") {
+                        draft.reset()
+                    }
+                    .foregroundStyle(.red)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Apply") {
+                        filter = draft
+                        onApply()
+                        dismiss()
+                    }
+                    .fontWeight(.bold)
+                }
+            }
+            .task {
+                await store.loadAniListTaxonomyIfNeeded()
+            }
+        }
+    }
+
+    private func chipGrid(
+        items: [String],
+        isSelected: @escaping (String) -> Bool,
+        onTap: @escaping (String) -> Void
+    ) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], alignment: .leading, spacing: 8) {
+            ForEach(items, id: \.self) { label in
+                let selected = isSelected(label)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTap(label)
+                } label: {
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            selected
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.07)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(selected ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }

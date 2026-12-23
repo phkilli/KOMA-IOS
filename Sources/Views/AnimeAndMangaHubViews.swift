@@ -12,6 +12,8 @@ struct AnimeHubView: View {
     @State private var showStats = false
     @State private var showAlerts = false
     @State private var showAIAssistant = false
+    @State private var hubFilter = AniListSearchFilter()
+    @State private var showFilterSheet = false
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var detailToOpen: MediaItem?
     @State private var isLaunchingPlayer = false
@@ -64,6 +66,19 @@ struct AnimeHubView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 24) {
                         headerRow
+
+                        MediaFilterBar(
+                            filter: $hubFilter,
+                            category: .anime,
+                            showFilterSheet: $showFilterSheet,
+                            onFilterChanged: {
+                                Task { await store.loadFilteredHubBrowse(category: .anime, filter: hubFilter) }
+                            }
+                        )
+
+                        if hubFilter.isActive {
+                            filteredAnimeBrowseSection
+                        }
 
                         // Editorial Hero Showcase
                         if let featured = featuredAnimeEntry {
@@ -159,6 +174,12 @@ struct AnimeHubView: View {
             .sheet(isPresented: $showAIAssistant) {
                 KomaAIAssistantView(focusedItem: nil).environmentObject(store)
             }
+            .sheet(isPresented: $showFilterSheet) {
+                MediaFilterSheet(filter: $hubFilter, category: .anime) {
+                    Task { await store.loadFilteredHubBrowse(category: .anime, filter: hubFilter) }
+                }
+                .environmentObject(store)
+            }
             .fullScreenCover(item: $playerContext) { ctx in
                 AnimePlayerView(context: ctx)
                     .environmentObject(store)
@@ -239,6 +260,40 @@ struct AnimeHubView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
+    }
+
+    private var filteredAnimeBrowseSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                KomaSectionHeader(title: "Filtered Anime", subtitle: "\(store.filteredBrowseAnime.count) results")
+                Button("Reset") {
+                    hubFilter.reset()
+                    store.filteredBrowseAnime = []
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(store.selectedTheme.accentColor)
+                .padding(.trailing, 16)
+            }
+
+            if store.isLoadingFilteredBrowse && store.filteredBrowseAnime.isEmpty {
+                KomaSkeletonPosterRail()
+            } else if store.filteredBrowseAnime.isEmpty {
+                Text("No anime matched your active filters.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 14) {
+                    ForEach(store.filteredBrowseAnime) { item in
+                        NavigationLink(destination: MediaDetailView(item: item)) {
+                            KomaPosterCard(item: item, width: 162)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
     }
 
     private var continueWatchingSection: some View {
@@ -573,6 +628,8 @@ struct MangaHubView: View {
     @State private var showStats = false
     @State private var showDownloads = false
     @State private var showAIAssistant = false
+    @State private var hubFilter = AniListSearchFilter()
+    @State private var showFilterSheet = false
     @State private var readerContext: ReaderLaunchContext?
     @State private var detailToOpen: MediaItem?
     @State private var isLaunchingReader = false
@@ -608,6 +665,19 @@ struct MangaHubView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 24) {
                         headerRow
+
+                        MediaFilterBar(
+                            filter: $hubFilter,
+                            category: .manga,
+                            showFilterSheet: $showFilterSheet,
+                            onFilterChanged: {
+                                Task { await store.loadFilteredHubBrowse(category: .manga, filter: hubFilter) }
+                            }
+                        )
+
+                        if hubFilter.isActive {
+                            filteredMangaBrowseSection
+                        }
 
                         if let hero = featuredManga {
                             let isCurrent = hero.status == .current
@@ -686,6 +756,12 @@ struct MangaHubView: View {
             .sheet(isPresented: $showAIAssistant) {
                 KomaAIAssistantView(focusedItem: nil).environmentObject(store)
             }
+            .sheet(isPresented: $showFilterSheet) {
+                MediaFilterSheet(filter: $hubFilter, category: .manga) {
+                    Task { await store.loadFilteredHubBrowse(category: .manga, filter: hubFilter) }
+                }
+                .environmentObject(store)
+            }
             .fullScreenCover(item: $readerContext) { ctx in
                 MangaReaderView(context: ctx)
                     .environmentObject(store)
@@ -758,6 +834,40 @@ struct MangaHubView: View {
                                 Label("+1 Chapter on AniList", systemImage: "plus.circle")
                             }
                         }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var filteredMangaBrowseSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                KomaSectionHeader(title: "Filtered Manga & Manhwa", subtitle: "\(store.filteredBrowseManga.count) results")
+                Button("Reset") {
+                    hubFilter.reset()
+                    store.filteredBrowseManga = []
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(store.selectedTheme.accentColor)
+                .padding(.trailing, 16)
+            }
+
+            if store.isLoadingFilteredBrowse && store.filteredBrowseManga.isEmpty {
+                KomaSkeletonPosterRail()
+            } else if store.filteredBrowseManga.isEmpty {
+                Text("No manga matched your active filters.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 14) {
+                    ForEach(store.filteredBrowseManga) { item in
+                        NavigationLink(destination: MediaDetailView(item: item)) {
+                            KomaPosterCard(item: item, width: 162)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
