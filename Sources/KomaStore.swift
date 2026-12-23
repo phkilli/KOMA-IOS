@@ -292,17 +292,19 @@ final class KomaStore: ObservableObject {
         let savedLangs = UserDefaults.standard.stringArray(forKey: "koma_suwayomi_preferred_langs")
         self.suwayomiPreferredLanguages = (savedLangs?.isEmpty == false) ? savedLangs! : ["en", "all", "multi", "ar"]
 
-        self.suwayomiServerURL = KeychainHelper.read(for: "cfg_suwayomi_url") ?? ""
+        let initialSuwayomiURL = KeychainHelper.read(for: "cfg_suwayomi_url") ?? ""
+        let initialSeanimeURL = KeychainHelper.read(for: "cfg_seanime_url") ?? ""
+        self.suwayomiServerURL = initialSuwayomiURL
         self.suwayomiUsername = KeychainHelper.read(for: "cfg_suwayomi_username") ?? ""
         self.suwayomiPassword = KeychainHelper.read(for: "cfg_suwayomi_password") ?? ""
-        self.seanimeServerURL = KeychainHelper.read(for: "cfg_seanime_url") ?? ""
+        self.seanimeServerURL = initialSeanimeURL
 
         // Migrate existing URLs into the active profile slot if empty
-        if (KeychainHelper.read(for: Self.suwayomiProfileKey(for: loadedProfile)) ?? "").isEmpty && !self.suwayomiServerURL.isEmpty {
-            KeychainHelper.save(self.suwayomiServerURL, for: Self.suwayomiProfileKey(for: loadedProfile))
+        if (KeychainHelper.read(for: Self.suwayomiProfileKey(for: loadedProfile)) ?? "").isEmpty && !initialSuwayomiURL.isEmpty {
+            KeychainHelper.save(initialSuwayomiURL, for: Self.suwayomiProfileKey(for: loadedProfile))
         }
-        if (KeychainHelper.read(for: Self.seanimeProfileKey(for: loadedProfile)) ?? "").isEmpty && !self.seanimeServerURL.isEmpty {
-            KeychainHelper.save(self.seanimeServerURL, for: Self.seanimeProfileKey(for: loadedProfile))
+        if (KeychainHelper.read(for: Self.seanimeProfileKey(for: loadedProfile)) ?? "").isEmpty && !initialSeanimeURL.isEmpty {
+            KeychainHelper.save(initialSeanimeURL, for: Self.seanimeProfileKey(for: loadedProfile))
         }
         self.seanimeAuthToken = KeychainHelper.read(for: "cfg_seanime_token") ?? ""
         self.seanimeDefaultProvider = UserDefaults.standard.string(forKey: "koma_seanime_provider") ?? ""

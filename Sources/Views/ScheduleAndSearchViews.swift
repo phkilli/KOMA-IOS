@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Weekly Airing Schedule & Latest Manga Drops Screen
 struct ScheduleView: View {

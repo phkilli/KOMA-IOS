@@ -1346,79 +1346,7 @@ struct SettingsView: View {
             }
 
             // Cross-Device Sync (Private GitHub Gist)
-            Section {
-                SecureField("GitHub Token (gist scope)", text: $store.githubSyncToken)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                HStack {
-                    TextField("Gist ID (auto-discovered if blank)", text: $store.githubSyncGistId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    if !store.githubSyncGistId.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = store.githubSyncGistId
-                            store.showToast("Copied Gist ID")
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let lastSync = store.lastCloudSyncAt {
-                    HStack {
-                        Text("Last Synced")
-                        Spacer()
-                        Text(lastSync, style: .relative)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Button {
-                    Task { await store.syncWithGitHubGist(manual: true) }
-                } label: {
-                    HStack {
-                        Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
-                        Spacer()
-                        if store.isSyncingCloud {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(store.githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
-
-                if let syncErr = store.cloudSyncError {
-                    Text(syncErr)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                Button {
-                    if let json = store.exportSyncJSON() {
-                        UIPasteboard.general.string = json
-                        store.showToast("Copied JSON backup to clipboard")
-                    }
-                } label: {
-                    Label("Export JSON Backup", systemImage: "square.and.arrow.up")
-                }
-
-                Button {
-                    showImportSyncSheet = true
-                } label: {
-                    Label("Import JSON Backup", systemImage: "square.and.arrow.down")
-                }
-            } header: {
-                sectionHeaderWithDot(
-                    "Cross-Device Sync (iPhone ↔ iPad)",
-                    state: store.githubSyncToken.isEmpty ? .inactive : (store.cloudSyncError == nil ? .connected : .warning)
-                )
-            } footer: {
-                Text("Uses a private GitHub Gist (koma_sync_v1.json) to sync exact playback timestamps, local ratings, and server URLs with zero paid Apple entitlements.")
-            }
+            crossDeviceSyncSection
 
             // Trakt + TMDB Connection
             Section {
@@ -1498,6 +1426,82 @@ struct SettingsView: View {
                 store.showToast("Cleared local watch history")
             }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var crossDeviceSyncSection: some View {
+        Section {
+            SecureField("GitHub Token (gist scope)", text: $store.githubSyncToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            HStack {
+                TextField("Gist ID (auto-discovered if blank)", text: $store.githubSyncGistId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                if !store.githubSyncGistId.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = store.githubSyncGistId
+                        store.showToast("Copied Gist ID")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let lastSync = store.lastCloudSyncAt {
+                HStack {
+                    Text("Last Synced")
+                    Spacer()
+                    Text(lastSync, style: .relative)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                Task { await store.syncWithGitHubGist(manual: true) }
+            } label: {
+                HStack {
+                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    Spacer()
+                    if store.isSyncingCloud {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(store.githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
+
+            if let syncErr = store.cloudSyncError {
+                Text(syncErr)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            Button {
+                if let json = store.exportSyncJSON() {
+                    UIPasteboard.general.string = json
+                    store.showToast("Copied JSON backup to clipboard")
+                }
+            } label: {
+                Label("Export JSON Backup", systemImage: "square.and.arrow.up")
+            }
+
+            Button {
+                showImportSyncSheet = true
+            } label: {
+                Label("Import JSON Backup", systemImage: "square.and.arrow.down")
+            }
+        } header: {
+            sectionHeaderWithDot(
+                "Cross-Device Sync (iPhone ↔ iPad)",
+                state: store.githubSyncToken.isEmpty ? .inactive : (store.cloudSyncError == nil ? .connected : .warning)
+            )
+        } footer: {
+            Text("Uses a private GitHub Gist (koma_sync_v1.json) to sync exact playback timestamps, local ratings, and server URLs with zero paid Apple entitlements.")
         }
     }
 

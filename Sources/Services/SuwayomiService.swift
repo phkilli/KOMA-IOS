@@ -446,7 +446,7 @@ final class SuwayomiService: Sendable {
         ]
         let data = try await executeGraphQL(config: config, query: mutation, variables: variables, timeout: 45)
         let decoded = try JSONDecoder().decode(SWUpdateExtensionResponse.self, from: data)
-        return decoded.data.updateExtension?.extension?.toModel(config: config, service: self)
+        return decoded.data.updateExtension?.updatedExtension?.toModel(config: config, service: self)
     }
 
     func fetchChapters(
@@ -1039,7 +1039,11 @@ private struct SWUpdateExtensionData: Decodable {
 }
 
 private struct SWUpdateExtensionPayload: Decodable {
-    let `extension`: SWExtensionNode?
+    let updatedExtension: SWExtensionNode?
+
+    enum CodingKeys: String, CodingKey {
+        case updatedExtension = "extension"
+    }
 }
 
 private struct SWExtensionNode: Decodable {
