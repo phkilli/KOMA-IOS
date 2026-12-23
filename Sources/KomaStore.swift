@@ -72,6 +72,8 @@ final class KomaStore: ObservableObject {
     let watchHistory = LocalWatchHistoryStore()
     let aiService = KomaAIService()
     let cloudSync = CloudSyncService()
+    let directRepos = DirectRepoService()
+    let jsRuntime = JSExtensionRuntime()
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -120,6 +122,8 @@ final class KomaStore: ObservableObject {
     @Published var isSearching = false
     @Published var isSearchingSuwayomi = false
     @Published var suwayomiSearchResults: [SuwayomiManga] = []
+    @Published var isSearchingDirectSources = false
+    @Published var directSearchResults: [DirectMediaResult] = []
     @Published var toastMessage: String?
     @Published var undoSnapshot: UndoSnapshot?
     private var isSwitchingProfile = false
@@ -145,7 +149,7 @@ final class KomaStore: ObservableObject {
     @Published var isSyncingCloud = false
     @Published var cloudSyncError: String?
 
-    // Theme
+    // Theme & Launch
     @Published var themeMode: AppThemeMode {
         didSet { UserDefaults.standard.set(themeMode.rawValue, forKey: "koma_theme_mode") }
     }
@@ -156,6 +160,9 @@ final class KomaStore: ObservableObject {
                 themeMode = selectedTheme.preferredMode
             }
         }
+    }
+    @Published var animatedLaunchScreenEnabled: Bool {
+        didSet { UserDefaults.standard.set(animatedLaunchScreenEnabled, forKey: "koma_animated_launch_screen") }
     }
 
     // API Keys (Editable directly in Settings without rebuilding)
@@ -282,6 +289,11 @@ final class KomaStore: ObservableObject {
 
         let savedMode = UserDefaults.standard.string(forKey: "koma_theme_mode") ?? loadedTheme.preferredMode.rawValue
         self.themeMode = AppThemeMode(rawValue: savedMode) ?? loadedTheme.preferredMode
+        if UserDefaults.standard.object(forKey: "koma_animated_launch_screen") == nil {
+            self.animatedLaunchScreenEnabled = true
+        } else {
+            self.animatedLaunchScreenEnabled = UserDefaults.standard.bool(forKey: "koma_animated_launch_screen")
+        }
 
         self.aniListClientId = KeychainHelper.read(for: "cfg_anilist_client_id") ?? AppConfig.defaultAniListClientId
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
@@ -367,12 +379,38 @@ final class KomaStore: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+
+        directRepos.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     func bootstrap() async {
         await refreshAll()
         await autoPullCloudSyncIfNeeded()
         await loadDubCatalogIfNeeded()
+    }
+
+    func homePrewarmImageURLs() -> [String] {
+        var seen = Set<String>()
+        var urls: [String] = []
+        func appendURL(_ raw: String?) {
+            guard let raw, !raw.isEmpty, seen.insert(raw).inserted else { return }
+            urls.append(raw)
+        }
+        appendURL(quickTrackItem?.coverURL)
+        for item in filteredItems(status: .current).prefix(6) {
+            appendURL(item.bannerURL ?? item.coverURL)
+        }
+        for item in filteredItems(status: .planning).prefix(6) {
+            appendURL(item.coverURL)
+        }
+        for item in filteredItems(status: .completed).prefix(4) {
+            appendURL(item.coverURL)
+        }
+        return Array(urls.prefix(14))
     }
 
     func loadDubCatalogIfNeeded() async {
@@ -1466,6 +1504,240 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    // MARK: - Direct JS Sources (No-Laptop Extensions)
+    struct DirectSourceBinding: Codable, Hashable, Sendable {
+        let moduleId: String
+        let mediaId: String
+        let title: String
+        let moduleName: String
+    }
+
+    private static let directMangaMapKey = "koma_direct_manga_map_v1"
+    private static let directAnimeMapKey = "koma_direct_anime_map_v1"
+
+    func directMangaBinding(for mediaItemId: String) -> DirectSourceBinding? {
+        guard let data = UserDefaults.standard.data(forKey: Self.directMangaMapKey),
+              let map = try? JSONDecoder().decode([String: DirectSourceBinding].self, from: data) else {
+            return nil
+        }
+        return map[mediaItemId]
+    }
+
+    func saveDirectMangaBinding(_ binding: DirectSourceBinding?, for mediaItemId: String) {
+        var map: [String: DirectSourceBinding] = [:]
+        if let data = UserDefaults.standard.data(forKey: Self.directMangaMapKey),
+           let decoded = try? JSONDecoder().decode([String: DirectSourceBinding].self, from: data) {
+            map = decoded
+        }
+        if let binding {
+            map[mediaItemId] = binding
+        } else {
+            map.removeValue(forKey: mediaItemId)
+        }
+        if let encoded = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(encoded, forKey: Self.directMangaMapKey)
+        }
+        objectWillChange.send()
+    }
+
+    func directAnimeBinding(for mediaItemId: String) -> DirectSourceBinding? {
+        guard let data = UserDefaults.standard.data(forKey: Self.directAnimeMapKey),
+              let map = try? JSONDecoder().decode([String: DirectSourceBinding].self, from: data) else {
+            return nil
+        }
+        return map[mediaItemId]
+    }
+
+    func saveDirectAnimeBinding(_ binding: DirectSourceBinding?, for mediaItemId: String) {
+        var map: [String: DirectSourceBinding] = [:]
+        if let data = UserDefaults.standard.data(forKey: Self.directAnimeMapKey),
+           let decoded = try? JSONDecoder().decode([String: DirectSourceBinding].self, from: data) {
+            map = decoded
+        }
+        if let binding {
+            map[mediaItemId] = binding
+        } else {
+            map.removeValue(forKey: mediaItemId)
+        }
+        if let encoded = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(encoded, forKey: Self.directAnimeMapKey)
+        }
+        objectWillChange.send()
+    }
+
+    func searchDirectModules(
+        modules: [DirectSourceModule],
+        query: String,
+        alternativeQueries: [String] = []
+    ) async -> [(module: DirectSourceModule, result: DirectMediaResult)] {
+        let candidates = ([query] + alternativeQueries)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let primary = candidates.first, !modules.isEmpty else { return [] }
+
+        let runtime = self.jsRuntime
+        var collected: [(module: DirectSourceModule, result: DirectMediaResult)] = []
+
+        await withTaskGroup(of: [(DirectSourceModule, DirectMediaResult)].self) { group in
+            for mod in modules {
+                group.addTask {
+                    if let hits = try? await runtime.search(module: mod, query: primary), !hits.isEmpty {
+                        return hits.map { (mod, $0) }
+                    }
+                    for alt in candidates.dropFirst().prefix(1) {
+                        if let altHits = try? await runtime.search(module: mod, query: alt), !altHits.isEmpty {
+                            return altHits.map { (mod, $0) }
+                        }
+                    }
+                    return []
+                }
+            }
+            for await batch in group {
+                collected.append(contentsOf: batch)
+            }
+        }
+
+        let normPrimary = primary.lowercased()
+        return collected.sorted { lhs, rhs in
+            let lTitle = lhs.result.title.lowercased()
+            let rTitle = rhs.result.title.lowercased()
+            let lExact = lTitle == normPrimary
+            let rExact = rTitle == normPrimary
+            if lExact != rExact { return lExact }
+            let lPrefix = lTitle.hasPrefix(normPrimary)
+            let rPrefix = rTitle.hasPrefix(normPrimary)
+            if lPrefix != rPrefix { return lPrefix }
+            return lTitle < rTitle
+        }
+    }
+
+    func searchAllDirectMangaSources(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modules = directRepos.enabledMangaModules
+        guard !trimmed.isEmpty, !modules.isEmpty else {
+            directSearchResults = []
+            return
+        }
+        isSearchingDirectSources = true
+        defer { isSearchingDirectSources = false }
+        let pairs = await searchDirectModules(modules: modules, query: trimmed)
+        directSearchResults = pairs.map { $0.result }
+    }
+
+    func mediaItem(from directResult: DirectMediaResult, category: MediaCategory) -> MediaItem {
+        let itemId = "direct-\(directResult.sourceId)-\(directResult.id)"
+        let binding = DirectSourceBinding(
+            moduleId: directResult.sourceId,
+            mediaId: directResult.id,
+            title: directResult.title,
+            moduleName: directResult.moduleName ?? directResult.sourceId
+        )
+        if category == .manga {
+            saveDirectMangaBinding(binding, for: itemId)
+        } else if category == .anime {
+            saveDirectAnimeBinding(binding, for: itemId)
+        }
+
+        return MediaItem(
+            id: itemId,
+            source: .anilist,
+            category: category,
+            anilistId: nil,
+            traktId: nil,
+            tmdbId: nil,
+            title: directResult.title,
+            subtitle: directResult.moduleName ?? directResult.sourceId,
+            synopsis: "Direct JS Source: \(directResult.moduleName ?? directResult.sourceId)",
+            coverURL: directResult.coverUrl,
+            bannerURL: nil,
+            accentHex: nil,
+            status: nil,
+            progress: 0,
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: category == .manga ? "MANGA" : "TV",
+            countryOfOrigin: nil,
+            genres: [],
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: []
+        )
+    }
+
+    func downloadDirectChapter(
+        item: MediaItem,
+        module: DirectSourceModule,
+        mangaId: String,
+        chapter: DirectChapter
+    ) async {
+        do {
+            _ = try await offlineChapters.downloadDirectChapter(
+                item: item,
+                module: module,
+                mangaId: mangaId,
+                chapter: chapter,
+                runtime: jsRuntime
+            )
+            showToast("Downloaded Ch \(chapter.formattedChapterNumber)")
+        } catch {
+            if !isCancelledError(error) {
+                showToast("Download failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func completeDirectChapter(item: MediaItem, chapter: DirectChapter) async {
+        StreakManager.shared.recordActivity()
+        offlineChapters.markLocalRead(suwayomiChapterId: chapter.stableNegativeIntId)
+
+        let completedChapterNum = max(1, Int(floor(chapter.number)))
+        let existingItem = library.first(where: { $0.id == item.id }) ?? item
+        let shouldAdvance = completedChapterNum > existingItem.progress
+
+        var needsAniListSync = false
+        if shouldAdvance {
+            let isDone = existingItem.totalCount != nil && completedChapterNum >= existingItem.totalCount!
+            let nextStatus: TrackStatus = isDone ? .completed : (existingItem.status == .planning || existingItem.status == nil ? .current : (existingItem.status ?? .current))
+            upsertLocalItem(existingItem, status: nextStatus, progress: completedChapterNum, score: existingItem.score)
+
+            if existingItem.source == .anilist,
+               let token = auth.aniListToken,
+               let mediaId = existingItem.anilistId {
+                do {
+                    try await aniList.updateEntry(
+                        token: token,
+                        mediaId: mediaId,
+                        status: nextStatus,
+                        progress: completedChapterNum,
+                        score: existingItem.score
+                    )
+                } catch {
+                    needsAniListSync = true
+                }
+            }
+        }
+
+        if needsAniListSync {
+            offlineChapters.queueOfflineSync(
+                mediaItemId: existingItem.id,
+                anilistId: existingItem.anilistId,
+                mangaTitle: existingItem.title,
+                chapterNumber: completedChapterNum,
+                suwayomiChapterId: nil,
+                needsAniListSync: true,
+                needsSuwayomiSync: false
+            )
+            showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+        } else {
+            showToast("Completed Ch \(chapter.formattedChapterNumber)")
+        }
+    }
+
     func flushPendingOfflineSyncs() async {
         let queue = offlineChapters.pendingSyncs
         guard !queue.isEmpty else { return }
@@ -1761,7 +2033,9 @@ final class KomaStore: ObservableObject {
             homeSuwayomiURL: home.suwayomi.isEmpty ? nil : home.suwayomi,
             remoteSeanimeURL: remote.seanime.isEmpty ? nil : remote.seanime,
             remoteSuwayomiURL: remote.suwayomi.isEmpty ? nil : remote.suwayomi,
-            suwayomiPreferredLanguages: suwayomiPreferredLanguages
+            suwayomiPreferredLanguages: suwayomiPreferredLanguages,
+            directRepoURLs: directRepos.savedRepoURLs(),
+            enabledDirectModuleIds: Array(directRepos.enabledModuleIds).sorted()
         )
     }
 
@@ -1821,6 +2095,13 @@ final class KomaStore: ObservableObject {
         }
         if let langs = remote.suwayomiPreferredLanguages, !langs.isEmpty {
             suwayomiPreferredLanguages = langs
+        }
+        if remote.directRepoURLs != nil || remote.enabledDirectModuleIds != nil {
+            let repoURLs = remote.directRepoURLs
+            let enabledIds = remote.enabledDirectModuleIds
+            Task {
+                await directRepos.mergeFromCloudSync(repoURLs: repoURLs, enabledIds: enabledIds)
+            }
         }
     }
 

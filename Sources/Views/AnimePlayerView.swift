@@ -12,6 +12,9 @@ struct AnimePlayerLaunchContext: Identifiable {
     let initialProvider: String
     let initialDub: Bool
     let providers: [SeanimeProvider]
+    var directModule: DirectSourceModule? = nil
+    var directMediaId: String? = nil
+    var directEpisodes: [DirectEpisode] = []
 }
 
 enum SubtitleFontSizeOption: String, CaseIterable, Identifiable {
@@ -49,6 +52,9 @@ struct AnimePlayerView: View {
     @State private var currentEpisodeNumber: Int
     @State private var selectedProvider: String
     @State private var isDub: Bool
+    @State private var activeDirectModule: DirectSourceModule?
+    @State private var activeDirectMediaId: String?
+    @State private var directEpisodes: [DirectEpisode]
 
     @State private var sources: [SeanimeVideoSource] = []
     @State private var selectedSource: SeanimeVideoSource?
@@ -137,9 +143,46 @@ struct AnimePlayerView: View {
         _selectedProvider = State(initialValue: context.initialProvider)
         _isDub = State(initialValue: context.initialDub)
         _activeAudioIsDub = State(initialValue: context.initialDub)
-        let resolvedName = context.providers.first(where: { $0.id == context.initialProvider })?.name
-            ?? context.initialProvider
+        _activeDirectModule = State(initialValue: context.directModule)
+        _activeDirectMediaId = State(initialValue: context.directMediaId)
+        _directEpisodes = State(initialValue: context.directEpisodes)
+        let resolvedName: String
+        if let directMod = context.directModule {
+            resolvedName = directMod.name
+        } else {
+            resolvedName = context.providers.first(where: { $0.id == context.initialProvider })?.name
+                ?? context.initialProvider
+        }
         _activeProviderName = State(initialValue: resolvedName)
+    }
+
+    private var currentDirectEpisode: DirectEpisode? {
+        directEpisodes.first(where: { $0.number == currentEpisodeNumber })
+    }
+
+    private var canToggleSubDubInHUD: Bool {
+        guard let directMod = activeDirectModule else { return true }
+        if let ep = currentDirectEpisode {
+            return ep.hasSub && ep.hasDub
+        }
+        return directMod.supportsSub && directMod.supportsDub
+    }
+
+    private var allSwitchableProviders: [SeanimeProvider] {
+        var combined = context.providers.isEmpty ? store.seanimeProviders : context.providers
+        let existingIds = Set(combined.map(\.id))
+        for mod in store.directRepos.enabledAnimeModules where !existingIds.contains(mod.id) {
+            combined.append(
+                SeanimeProvider(
+                    id: mod.id,
+                    name: "\(mod.name) (JS)",
+                    lang: mod.lang,
+                    episodeServers: nil,
+                    supportsDub: mod.supportsDub
+                )
+            )
+        }
+        return combined
     }
 
     private var accentColor: Color {
@@ -465,10 +508,14 @@ struct AnimePlayerView: View {
             set: { if !$0 { externalAlertMessage = nil } }
         )) {
             Button("Copy Stream URL") {
-                if let src = selectedSource,
-                   let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
-                    ExternalPlayerLauncher.copyStreamURL(proxied.url)
-                    store.showToast("Stream URL copied")
+                if let src = selectedSource {
+                    if activeDirectModule != nil, let directURL = URL(string: src.url) {
+                        ExternalPlayerLauncher.copyStreamURL(directURL)
+                        store.showToast("Stream URL copied")
+                    } else if let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
+                        ExternalPlayerLauncher.copyStreamURL(proxied.url)
+                        store.showToast("Stream URL copied")
+                    }
                 }
             }
             Button("OK", role: .cancel) {}
@@ -478,8 +525,9 @@ struct AnimePlayerView: View {
         .sheet(isPresented: $showSettingsSheet) {
             PlayerSettingsSheet(
                 isDub: activeAudioIsDub,
+                canToggleAudio: canToggleSubDubInHUD,
                 selectedProvider: selectedProvider,
-                providers: context.providers.isEmpty ? store.seanimeProviders : context.providers,
+                providers: allSwitchableProviders,
                 sources: sources,
                 selectedSource: selectedSource,
                 playbackRate: $playbackRate,
@@ -673,6 +721,10 @@ struct AnimePlayerView: View {
                             .lineLimit(1)
 
                         Button {
+                            guard canToggleSubDubInHUD else {
+                                store.showToast("Only \(activeAudioIsDub ? "Dub" : "Sub") is available for this episode")
+                                return
+                            }
                             switchAudioMode(to: !activeAudioIsDub)
                             resetHUDTimer()
                         } label: {
@@ -786,10 +838,14 @@ struct AnimePlayerView: View {
                     }
                     Divider()
                     Button {
-                        if let src = selectedSource,
-                           let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
-                            ExternalPlayerLauncher.copyStreamURL(proxied.url)
-                            store.showToast("Stream URL copied")
+                        if let src = selectedSource {
+                            if activeDirectModule != nil, let directURL = URL(string: src.url) {
+                                ExternalPlayerLauncher.copyStreamURL(directURL)
+                                store.showToast("Stream URL copied")
+                            } else if let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
+                                ExternalPlayerLauncher.copyStreamURL(proxied.url)
+                                store.showToast("Stream URL copied")
+                            }
                         }
                     } label: {
                         Label("Copy Stream URL", systemImage: "doc.on.doc")
@@ -1153,18 +1209,26 @@ struct AnimePlayerView: View {
         try? session.setActive(true)
     }
 
-    private func loadSources() async {
-        guard let mediaId = context.item.anilistId else {
-            isLoading = false
-            errorMessage = "Missing AniList ID for this anime."
-            return
+    private func mapDirectStreams(_ list: [DirectStreamSource]) -> [SeanimeVideoSource] {
+        list.map { stream in
+            SeanimeVideoSource(
+                server: activeDirectModule?.name ?? "Direct JS",
+                url: stream.url,
+                quality: stream.quality,
+                type: stream.url.lowercased().contains(".m3u8") ? "m3u8" : "mp4",
+                headers: stream.headers.isEmpty ? nil : stream.headers,
+                subtitles: stream.subtitles.map { sub in
+                    SeanimeSubtitle(
+                        url: sub.url,
+                        language: sub.label.isEmpty ? sub.lang.uppercased() : sub.label,
+                        isDefault: sub.lang.lowercased().hasPrefix("en")
+                    )
+                }
+            )
         }
-        guard store.seanimeConfig.isConfigured else {
-            isLoading = false
-            errorMessage = "Seanime server is not configured in Settings."
-            return
-        }
+    }
 
+    private func loadSources() async {
         cleanupPlayer()
         isLoading = true
         isBuffering = true
@@ -1183,6 +1247,85 @@ struct AnimePlayerView: View {
                     skipIntervals = fetched
                 }
             }
+        }
+
+        if let directMod = activeDirectModule {
+            do {
+                let resolvedMediaId: String
+                if let existingId = activeDirectMediaId, !existingId.isEmpty {
+                    resolvedMediaId = existingId
+                } else {
+                    let hits = await store.searchDirectModules(
+                        modules: [directMod],
+                        query: context.item.title,
+                        alternativeQueries: [context.item.subtitle].compactMap { $0 }
+                    )
+                    guard let best = hits.first else {
+                        throw JSExtensionError.invalidReturnValue("No match found in \(directMod.name) for \"\(context.item.title)\".", logs: [])
+                    }
+                    resolvedMediaId = best.result.id
+                    activeDirectMediaId = resolvedMediaId
+                }
+
+                if directEpisodes.isEmpty {
+                    let fetchedEps = try await store.jsRuntime.getEpisodes(module: directMod, mediaId: resolvedMediaId)
+                    directEpisodes = fetchedEps
+                    episodes = fetchedEps.map { ep in
+                        SeanimeEpisode(number: ep.number, title: ep.title, image: nil, description: nil)
+                    }
+                }
+
+                guard let targetEp = directEpisodes.first(where: { $0.number == currentEpisodeNumber }) ?? directEpisodes.first else {
+                    throw JSExtensionError.invalidReturnValue("Episode \(currentEpisodeNumber) not found in \(directMod.name).", logs: [])
+                }
+                currentEpisodeNumber = targetEp.number
+
+                var effectiveDub = isDub
+                if effectiveDub && !targetEp.hasDub && targetEp.hasSub {
+                    effectiveDub = false
+                    isDub = false
+                    store.showToast("Dub unavailable for Ep. \(targetEp.number) — playing Sub")
+                } else if !effectiveDub && !targetEp.hasSub && targetEp.hasDub {
+                    effectiveDub = true
+                    isDub = true
+                    store.showToast("Sub unavailable for Ep. \(targetEp.number) — playing Dub")
+                }
+
+                let rawStreams = try await store.jsRuntime.getStreams(
+                    module: directMod,
+                    episodeId: targetEp.id,
+                    audioMode: effectiveDub ? "dub" : "sub"
+                )
+                let mapped = mapDirectStreams(rawStreams)
+                activeAudioIsDub = effectiveDub
+                activeProviderName = directMod.name
+                selectedProvider = directMod.id
+                sources = mapped
+                isLoading = false
+
+                if let preferred = store.seanime.preferredVideoSource(from: mapped, dub: effectiveDub) ?? mapped.first {
+                    selectSource(preferred)
+                } else {
+                    errorMessage = "No playable video sources returned by \(directMod.name)."
+                }
+            } catch {
+                if error is CancellationError { return }
+                isLoading = false
+                isBuffering = false
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        guard let mediaId = context.item.anilistId else {
+            isLoading = false
+            errorMessage = "Missing AniList ID for this anime."
+            return
+        }
+        guard store.seanimeConfig.isConfigured else {
+            isLoading = false
+            errorMessage = "Seanime server is not configured in Settings."
+            return
         }
 
         await store.loadSeanimeProvidersIfNeeded()
@@ -1224,6 +1367,62 @@ struct AnimePlayerView: View {
     }
 
     private func switchAudioMode(to targetDub: Bool) {
+        if let directMod = activeDirectModule {
+            guard let targetEp = currentDirectEpisode else { return }
+            if targetDub && !targetEp.hasDub {
+                store.showToast("English Dub not available for Ep. \(currentEpisodeNumber)")
+                return
+            }
+            if !targetDub && !targetEp.hasSub {
+                store.showToast("Japanese Sub not available for Ep. \(currentEpisodeNumber)")
+                return
+            }
+            let previousDub = activeAudioIsDub
+            let capturedTime = currentTime
+            streamLoadTask?.cancel()
+            isDub = targetDub
+            store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: directMod.id)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                switchingBannerText = targetDub ? "Switching to Dub..." : "Switching to Sub..."
+            }
+            streamLoadTask = Task {
+                do {
+                    let rawStreams = try await store.jsRuntime.getStreams(
+                        module: directMod,
+                        episodeId: targetEp.id,
+                        audioMode: targetDub ? "dub" : "sub"
+                    )
+                    guard !Task.isCancelled else { return }
+                    let mapped = mapDirectStreams(rawStreams)
+                    guard let preferred = store.seanime.preferredVideoSource(from: mapped, dub: targetDub) ?? mapped.first else {
+                        throw SeanimeError.noSources
+                    }
+                    activeAudioIsDub = targetDub
+                    sources = mapped
+                    selectSource(
+                        preferred,
+                        preserveTime: capturedTime,
+                        useReplaceCurrentItem: player != nil
+                    )
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        switchingBannerText = nil
+                    }
+                    store.showToast("Switched to \(targetDub ? "English Dub" : "Japanese Sub")")
+                } catch is CancellationError {
+                    return
+                } catch {
+                    isDub = previousDub
+                    activeAudioIsDub = previousDub
+                    store.watchHistory.setPreferredAudio(item: context.item, isDub: previousDub, provider: directMod.id)
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        switchingBannerText = nil
+                    }
+                    store.showToast("No \(targetDub ? "English Dub" : "Sub") found — staying on \(previousDub ? "Dub" : "Sub")")
+                }
+            }
+            return
+        }
+
         guard let mediaId = context.item.anilistId else { return }
         let previousDub = activeAudioIsDub
         let previousProvider = selectedProvider
@@ -1294,11 +1493,90 @@ struct AnimePlayerView: View {
     }
 
     private func switchProvider(to targetProviderId: String) {
-        guard let mediaId = context.item.anilistId, targetProviderId != selectedProvider else { return }
+        guard targetProviderId != selectedProvider else { return }
+
+        if let directMod = store.directRepos.module(byId: targetProviderId) {
+            let previousProvider = selectedProvider
+            let previousProviderName = activeProviderName
+            let previousDirectMod = activeDirectModule
+            let previousDirectMediaId = activeDirectMediaId
+            let previousDirectEps = directEpisodes
+            let capturedTime = currentTime
+
+            streamLoadTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                switchingBannerText = "Loading \(directMod.name)..."
+            }
+
+            streamLoadTask = Task {
+                do {
+                    let hits = await store.searchDirectModules(
+                        modules: [directMod],
+                        query: context.item.title,
+                        alternativeQueries: [context.item.subtitle].compactMap { $0 }
+                    )
+                    guard let best = hits.first else {
+                        throw JSExtensionError.invalidReturnValue("No match in \(directMod.name).", logs: [])
+                    }
+                    let eps = try await store.jsRuntime.getEpisodes(module: directMod, mediaId: best.result.id)
+                    guard let targetEp = eps.first(where: { $0.number == currentEpisodeNumber }) ?? eps.first else {
+                        throw JSExtensionError.invalidReturnValue("Episode \(currentEpisodeNumber) not found.", logs: [])
+                    }
+                    let effectiveDub = (activeAudioIsDub && targetEp.hasDub) || (!targetEp.hasSub && targetEp.hasDub)
+                    let rawStreams = try await store.jsRuntime.getStreams(
+                        module: directMod,
+                        episodeId: targetEp.id,
+                        audioMode: effectiveDub ? "dub" : "sub"
+                    )
+                    guard !Task.isCancelled else { return }
+                    activeDirectModule = directMod
+                    activeDirectMediaId = best.result.id
+                    directEpisodes = eps
+                    episodes = eps.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                    let mapped = mapDirectStreams(rawStreams)
+                    guard let preferred = store.seanime.preferredVideoSource(from: mapped, dub: effectiveDub) ?? mapped.first else {
+                        throw SeanimeError.noSources
+                    }
+
+                    selectedProvider = directMod.id
+                    activeProviderName = directMod.name
+                    activeAudioIsDub = effectiveDub
+                    isDub = effectiveDub
+                    sources = mapped
+                    store.watchHistory.setPreferredAudio(item: context.item, isDub: effectiveDub, provider: directMod.id)
+
+                    selectSource(
+                        preferred,
+                        preserveTime: capturedTime,
+                        useReplaceCurrentItem: player != nil
+                    )
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        switchingBannerText = nil
+                    }
+                    store.showToast("Playing via \(directMod.name)")
+                } catch is CancellationError {
+                    return
+                } catch {
+                    activeDirectModule = previousDirectMod
+                    activeDirectMediaId = previousDirectMediaId
+                    directEpisodes = previousDirectEps
+                    selectedProvider = previousProvider
+                    activeProviderName = previousProviderName
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        switchingBannerText = nil
+                    }
+                    store.showToast(error.localizedDescription)
+                }
+            }
+            return
+        }
+
+        guard let mediaId = context.item.anilistId else { return }
         let previousProvider = selectedProvider
         let previousProviderName = activeProviderName
+        let previousDirectMod = activeDirectModule
         let capturedTime = currentTime
-        let targetName = (context.providers.isEmpty ? store.seanimeProviders : context.providers)
+        let targetName = allSwitchableProviders
             .first(where: { $0.id == targetProviderId })?.name ?? targetProviderId
 
         streamLoadTask?.cancel()
@@ -1325,6 +1603,7 @@ struct AnimePlayerView: View {
                     throw SeanimeError.noSources
                 }
 
+                activeDirectModule = nil
                 episodes = resolved.episodes
                 selectedProvider = resolved.providerId
                 activeProviderName = resolved.providerName
@@ -1343,6 +1622,7 @@ struct AnimePlayerView: View {
             } catch is CancellationError {
                 return
             } catch {
+                activeDirectModule = previousDirectMod
                 selectedProvider = previousProvider
                 activeProviderName = previousProviderName
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -1750,8 +2030,17 @@ struct AnimePlayerView: View {
     }
 
     private func openCurrentInExternal(_ target: AnimePlayerPreference) {
-        guard let source = selectedSource,
-              let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: source) else {
+        guard let source = selectedSource else {
+            store.showToast("Stream is not ready yet.")
+            return
+        }
+        let resolvedStreamURL: URL?
+        if activeDirectModule != nil {
+            resolvedStreamURL = URL(string: source.url)
+        } else {
+            resolvedStreamURL = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: source)?.url
+        }
+        guard let streamURL = resolvedStreamURL else {
             store.showToast("Stream is not ready yet.")
             return
         }
@@ -1766,7 +2055,7 @@ struct AnimePlayerView: View {
 
         let opened = ExternalPlayerLauncher.open(
             player: target,
-            streamURL: proxied.url,
+            streamURL: streamURL,
             subtitleURL: subURL,
             isDub: isDub
         )
@@ -1919,6 +2208,7 @@ private struct PlayerSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let isDub: Bool
+    let canToggleAudio: Bool
     let selectedProvider: String
     let providers: [SeanimeProvider]
     let sources: [SeanimeVideoSource]
@@ -1943,19 +2233,23 @@ private struct PlayerSettingsSheet: View {
         NavigationStack {
             Form {
                 Section("Audio") {
-                    Picker("Language", selection: Binding(
-                        get: { isDub },
-                        set: { newVal in
-                            if newVal != isDub {
-                                onToggleDub(newVal)
-                                dismiss()
+                    if canToggleAudio {
+                        Picker("Language", selection: Binding(
+                            get: { isDub },
+                            set: { newVal in
+                                if newVal != isDub {
+                                    onToggleDub(newVal)
+                                    dismiss()
+                                }
                             }
+                        )) {
+                            Text("Japanese (Sub)").tag(false)
+                            Text("English (Dub)").tag(true)
                         }
-                    )) {
-                        Text("Japanese (Sub)").tag(false)
-                        Text("English (Dub)").tag(true)
+                        .pickerStyle(.segmented)
+                    } else {
+                        LabeledContent("Language", value: isDub ? "English (Dub Only)" : "Japanese (Sub Only)")
                     }
-                    .pickerStyle(.segmented)
                 }
 
                 if !providers.isEmpty {

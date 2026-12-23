@@ -80,15 +80,28 @@ final class KomaAppDelegate: NSObject, UIApplicationDelegate {
 struct KomaApp: App {
     @UIApplicationDelegateAdaptor(KomaAppDelegate.self) private var appDelegate
     @StateObject private var store = KomaStore()
+    @State private var launchCoordinator = AppLaunchCoordinator()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some Scene {
         WindowGroup {
-            RootTabView()
-                .environmentObject(store)
-                .preferredColorScheme(store.themeMode.colorScheme)
-                .task {
-                    await store.bootstrap()
+            ZStack {
+                RootTabView()
+                    .environmentObject(store)
+                    .scaleEffect((launchCoordinator.isSplashVisible && !launchCoordinator.isExiting && !reduceMotion) ? 0.97 : 1.0)
+                    .animation(.easeOut(duration: 0.42), value: launchCoordinator.isExiting)
+                    .animation(.easeOut(duration: 0.42), value: launchCoordinator.isSplashVisible)
+
+                if launchCoordinator.isSplashVisible {
+                    KomaLaunchOverlayView(coordinator: launchCoordinator)
+                        .environmentObject(store)
+                        .zIndex(10)
                 }
+            }
+            .preferredColorScheme(store.themeMode.colorScheme)
+            .onAppear {
+                launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
+            }
         }
     }
 }

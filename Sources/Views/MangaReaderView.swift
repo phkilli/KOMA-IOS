@@ -6,6 +6,9 @@ struct ReaderLaunchContext: Identifiable {
     let item: MediaItem
     let chapters: [SuwayomiChapter] // Sorted ascending by chapterNumber
     let initialIndex: Int
+    var directModule: DirectSourceModule? = nil
+    var directChapters: [DirectChapter] = []
+    var directMangaId: String? = nil
 }
 
 enum MangaReaderMode: String, CaseIterable, Identifiable {
@@ -36,7 +39,7 @@ struct MangaReaderView: View {
 
     @State private var pageCount = 0
     @State private var currentPage = 0
-    @State private var remotePageURLs: [String] = []
+    @State private var remotePages: [DirectPage] = []
     @State private var pageImages: [Int: UIImage] = [:]
     @State private var loadingPages: Set<Int> = []
     @State private var failedPages: Set<Int> = []
@@ -59,6 +62,17 @@ struct MangaReaderView: View {
     private var activeChapter: SuwayomiChapter? {
         guard context.chapters.indices.contains(currentChapterIndex) else { return nil }
         return context.chapters[currentChapterIndex]
+    }
+
+    private var activeDirectChapter: DirectChapter? {
+        guard context.directModule != nil else { return nil }
+        if context.directChapters.indices.contains(currentChapterIndex) {
+            return context.directChapters[currentChapterIndex]
+        }
+        if let ch = activeChapter {
+            return context.directChapters.first(where: { $0.stableNegativeIntId == ch.id })
+        }
+        return nil
     }
 
     private var hasPreviousChapter: Bool {
@@ -320,15 +334,24 @@ struct MangaReaderView: View {
 
                 if let ch = activeChapter,
                    !store.offlineChapters.isDownloaded(suwayomiChapterId: ch.id),
-                   store.suwayomiConfig.isConfigured {
+                   (context.directModule != nil || store.suwayomiConfig.isConfigured) {
                     let isDownloading = store.offlineChapters.activeDownloads[ch.id] != nil
                     Button {
                         Task {
-                            await store.downloadChapter(
-                                item: context.item,
-                                suwayomiMangaId: ch.mangaId,
-                                chapter: ch
-                            )
+                            if let directMod = context.directModule, let directCh = activeDirectChapter {
+                                await store.downloadDirectChapter(
+                                    item: context.item,
+                                    module: directMod,
+                                    mangaId: context.directMangaId ?? context.item.id,
+                                    chapter: directCh
+                                )
+                            } else {
+                                await store.downloadChapter(
+                                    item: context.item,
+                                    suwayomiMangaId: ch.mangaId,
+                                    chapter: ch
+                                )
+                            }
                         }
                     } label: {
                         if isDownloading {
@@ -464,7 +487,7 @@ struct MangaReaderView: View {
         pageImages = [:]
         loadingPages = []
         failedPages = []
-        remotePageURLs = []
+        remotePages = []
         currentPage = 0
         pageCount = 0
 
@@ -483,6 +506,23 @@ struct MangaReaderView: View {
         }
 
         isReadingOffline = false
+
+        if let directMod = context.directModule, let directCh = activeDirectChapter {
+            do {
+                let pages = try await store.jsRuntime.getPages(module: directMod, chapterId: directCh.id)
+                remotePages = pages
+                pageCount = pages.count
+                isLoadingChapter = false
+
+                ensurePageLoaded(index: 0)
+                prefetchAround(index: 0)
+            } catch {
+                isLoadingChapter = false
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+
         guard store.suwayomiConfig.isConfigured else {
             isLoadingChapter = false
             errorMessage = "This chapter is not downloaded and Suwayomi server is not configured."
@@ -494,7 +534,7 @@ struct MangaReaderView: View {
                 config: store.suwayomiConfig,
                 chapterId: chapter.id
             )
-            remotePageURLs = pages
+            remotePages = pages.enumerated().map { DirectPage(index: $0.offset, url: $0.element, headers: [:]) }
             pageCount = pages.count
             isLoadingChapter = false
 
@@ -508,20 +548,39 @@ struct MangaReaderView: View {
 
     private func ensurePageLoaded(index: Int) {
         guard !isReadingOffline,
-              remotePageURLs.indices.contains(index),
+              remotePages.indices.contains(index),
               pageImages[index] == nil,
               !loadingPages.contains(index) else {
             return
         }
 
         loadingPages.insert(index)
-        let urlString = remotePageURLs[index]
+        let page = remotePages[index]
+        let isDirect = context.directModule != nil
         let config = store.suwayomiConfig
         let service = store.suwayomi
 
         Task {
             do {
-                let data = try await service.downloadImageData(config: config, urlString: urlString)
+                let data: Data
+                if isDirect {
+                    guard let pageURL = URL(string: page.url) else {
+                        throw DirectRepoError.invalidURL
+                    }
+                    var req = URLRequest(url: pageURL)
+                    req.timeoutInterval = 30
+                    for (k, v) in page.headers {
+                        req.setValue(v, forHTTPHeaderField: k)
+                    }
+                    let (respData, response) = try await URLSession.shared.data(for: req)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        throw DirectRepoError.httpError(http.statusCode)
+                    }
+                    data = respData
+                } else {
+                    data = try await service.downloadImageData(config: config, urlString: page.url)
+                }
+
                 let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
                     guard let rawImg = UIImage(data: data) else { return nil }
                     return rawImg.preparingForDisplay() ?? rawImg
@@ -543,7 +602,7 @@ struct MangaReaderView: View {
         guard !isReadingOffline else { return }
         for offset in 1...4 {
             let next = index + offset
-            if remotePageURLs.indices.contains(next) {
+            if remotePages.indices.contains(next) {
                 ensurePageLoaded(index: next)
             }
         }
@@ -578,8 +637,13 @@ struct MangaReaderView: View {
             return
         }
         syncedChapterIds.insert(chapter.id)
+        let directCh = activeDirectChapter
         Task {
-            await store.completeChapter(item: context.item, chapter: chapter, pageCount: pageCount)
+            if let directCh {
+                await store.completeDirectChapter(item: context.item, chapter: directCh)
+            } else {
+                await store.completeChapter(item: context.item, chapter: chapter, pageCount: pageCount)
+            }
         }
     }
 }

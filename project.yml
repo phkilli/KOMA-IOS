@@ -28,7 +28,8 @@ targets:
         CFBundleDisplayName: Koma
         LSRequiresIPhoneOS: true
         UIApplicationSupportsIndirectInputEvents: true
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

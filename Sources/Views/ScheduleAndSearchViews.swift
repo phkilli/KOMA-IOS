@@ -477,7 +477,7 @@ struct SearchView: View {
                             )
                         }
 
-                        if store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+                        if (store.suwayomiConfig.isConfigured || !store.directRepos.enabledMangaModules.isEmpty) && (store.selectedCategory == .all || store.selectedCategory == .manga) {
                             suwayomiSourceToggleBar
                         }
 
@@ -575,6 +575,7 @@ struct SearchView: View {
                     query = ""
                     store.searchResults = []
                     store.suwayomiSearchResults = []
+                    store.directSearchResults = []
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -587,21 +588,38 @@ struct SearchView: View {
     }
 
     private var suwayomiSourceToggleBar: some View {
-        HStack {
+        let hasSuwayomi = store.suwayomiConfig.isConfigured
+        let hasDirect = !store.directRepos.enabledMangaModules.isEmpty
+        let labelText: String = {
+            if hasDirect && hasSuwayomi { return "Search Direct & Suwayomi Sources" }
+            if hasDirect { return "Search Direct JS Sources" }
+            return "Search All Suwayomi Sources"
+        }()
+
+        return HStack {
             Button {
                 searchSuwayomiSources.toggle()
-                if searchSuwayomiSources && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Task { await store.searchAllSuwayomiSources(query: query) }
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if searchSuwayomiSources && !trimmed.isEmpty {
+                    Task {
+                        if hasSuwayomi {
+                            await store.searchAllSuwayomiSources(query: trimmed)
+                        }
+                        if hasDirect {
+                            await store.searchAllDirectMangaSources(query: trimmed)
+                        }
+                    }
                 } else if !searchSuwayomiSources {
                     store.suwayomiSearchResults = []
+                    store.directSearchResults = []
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
+                    Image(systemName: hasDirect && !hasSuwayomi ? "puzzlepiece.extension.fill" : "antenna.radiowaves.left.and.right")
                         .font(.caption.weight(.bold))
-                    Text("Search All Suwayomi Sources")
+                    Text(labelText)
                         .font(.caption.weight(.semibold))
-                    if store.isSearchingSuwayomi {
+                    if store.isSearchingSuwayomi || store.isSearchingDirectSources {
                         ProgressView()
                             .scaleEffect(0.7)
                     }
@@ -629,10 +647,12 @@ struct SearchView: View {
             store.searchResults = []
             return
         }
-        if !trimmed.isEmpty && searchSuwayomiSources && store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+        let canSearchSources = !trimmed.isEmpty && searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
+        if canSearchSources {
             async let trackerTask: Void = store.search(query: trimmed)
-            async let suwayomiTask: Void = store.searchAllSuwayomiSources(query: trimmed)
-            _ = await (trackerTask, suwayomiTask)
+            async let suwayomiTask: Void = store.suwayomiConfig.isConfigured ? store.searchAllSuwayomiSources(query: trimmed) : ()
+            async let directTask: Void = !store.directRepos.enabledMangaModules.isEmpty ? store.searchAllDirectMangaSources(query: trimmed) : ()
+            _ = await (trackerTask, suwayomiTask, directTask)
         } else {
             await store.search(query: trimmed)
         }
@@ -640,9 +660,13 @@ struct SearchView: View {
 
     @ViewBuilder
     private var searchResultsContent: some View {
-        let showSuwayomiSection = searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
+        let showSourceSection = searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
+        let showSuwayomiSection = showSourceSection && store.suwayomiConfig.isConfigured
+        let showDirectSection = showSourceSection && !store.directRepos.enabledMangaModules.isEmpty
+        let noSuwayomiResults = !showSuwayomiSection || (store.suwayomiSearchResults.isEmpty && !store.isSearchingSuwayomi)
+        let noDirectResults = !showDirectSection || (store.directSearchResults.isEmpty && !store.isSearchingDirectSources)
 
-        if store.displayedSearchResults.isEmpty && (!showSuwayomiSection || (store.suwayomiSearchResults.isEmpty && !store.isSearchingSuwayomi)) {
+        if store.displayedSearchResults.isEmpty && noSuwayomiResults && noDirectResults {
             VStack(spacing: 8) {
                 Image(systemName: "sparkle.magnifyingglass")
                     .font(.largeTitle)
@@ -662,6 +686,39 @@ struct SearchView: View {
                         }
                     }
                     .padding(.horizontal, 16)
+                }
+
+                if showDirectSection {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Direct JS Sources")
+                                .font(.headline.weight(.bold))
+                            Spacer()
+                            if store.isSearchingDirectSources {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Text("\(store.directSearchResults.count) found")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+
+                        if store.directSearchResults.isEmpty && !store.isSearchingDirectSources {
+                            Text("No matching manga returned by enabled Direct JS modules.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                        } else {
+                            LazyVStack(spacing: 10) {
+                                ForEach(store.directSearchResults, id: \.uniqueKey) { result in
+                                    directSearchRow(result)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
 
                 if showSuwayomiSection {
@@ -698,6 +755,45 @@ struct SearchView: View {
                 }
             }
         }
+    }
+
+    private func directSearchRow(_ result: DirectMediaResult) -> some View {
+        NavigationLink(destination: MediaDetailView(item: store.mediaItem(from: result, category: .manga))) {
+            HStack(spacing: 12) {
+                PosterImage(urlString: result.coverUrl, cornerRadius: 12)
+                    .frame(width: 56, height: 80)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(result.title)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(.primary)
+
+                    HStack(spacing: 6) {
+                        Text(result.moduleName ?? result.sourceId)
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(store.selectedTheme.accentColor.opacity(0.20), in: Capsule())
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                        Text("JS")
+                            .font(.system(size: 9, weight: .heavy))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(10)
+            .komaEditorialCard(cornerRadius: 16)
+        }
+        .buttonStyle(.plain)
     }
 
     private func suwayomiSearchRow(_ manga: SuwayomiManga) -> some View {

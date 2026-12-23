@@ -1,0 +1,725 @@
+import Foundation
+import JavaScriptCore
+
+// MARK: - Direct JS Extension Models
+
+enum DirectMediaType: String, Codable, Hashable, Sendable {
+    case manga
+    case anime
+}
+
+struct DirectSourceModule: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let mediaType: DirectMediaType
+    let version: String
+    let lang: String
+    let isNsfw: Bool
+    let audioModes: [String]
+    let scriptPath: String
+    let baseUrl: String?
+    let repoURL: String
+    let scriptURL: String
+
+    var supportsSub: Bool {
+        if mediaType == .manga { return false }
+        if audioModes.isEmpty { return true }
+        return audioModes.contains { $0.lowercased() == "sub" }
+    }
+
+    var supportsDub: Bool {
+        if mediaType == .manga { return false }
+        return audioModes.contains { $0.lowercased() == "dub" }
+    }
+
+    var sanitizedFileKey: String {
+        let raw = "\(repoURL)|\(id)"
+        var hash: UInt64 = 14695981039346656037
+        for byte in raw.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let cleanId = id.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        return "\(cleanId)-\(String(hash, radix: 16))"
+    }
+}
+
+struct DirectMediaResult: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let coverUrl: String?
+    let sourceId: String
+    var moduleName: String? = nil
+
+    var uniqueKey: String {
+        "\(sourceId)::\(id)"
+    }
+}
+
+struct DirectChapter: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let number: Double
+    let name: String
+    let scanlator: String?
+    let uploadDate: String?
+
+    var formattedChapterNumber: String {
+        if number.rounded() == number {
+            return String(Int(number))
+        }
+        return String(format: "%.1f", number)
+    }
+
+    var sanitizedFolderNumber: String {
+        formattedChapterNumber
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+    }
+
+    /// Deterministic negative Int ID so offline chapter records never collide with positive Suwayomi IDs.
+    var stableNegativeIntId: Int {
+        var hash: UInt64 = 14695981039346656037
+        for byte in id.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let masked = Int(hash & 0x3FFF_FFFF)
+        return -(masked + 1)
+    }
+
+    func asSuwayomiChapter(mangaId: Int = -1) -> SuwayomiChapter {
+        SuwayomiChapter(
+            id: stableNegativeIntId,
+            mangaId: mangaId,
+            name: name,
+            chapterNumber: number,
+            isRead: false,
+            isDownloaded: false,
+            pageCount: 0,
+            scanlator: scanlator,
+            uploadDate: uploadDate,
+            lastPageRead: 0
+        )
+    }
+}
+
+struct DirectPage: Codable, Identifiable, Hashable, Sendable {
+    var id: String { "\(index)-\(url)" }
+    let index: Int
+    let url: String
+    let headers: [String: String]
+}
+
+struct DirectEpisode: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let number: Int
+    let title: String?
+    let hasSub: Bool
+    let hasDub: Bool
+}
+
+struct DirectSubtitle: Codable, Identifiable, Hashable, Sendable {
+    var id: String { url }
+    let url: String
+    let lang: String
+    let label: String
+}
+
+struct DirectStreamSource: Codable, Identifiable, Hashable, Sendable {
+    var id: String { "\(quality)|\(url)" }
+    let url: String
+    let headers: [String: String]
+    let subtitles: [DirectSubtitle]
+    let quality: String
+}
+
+// MARK: - Runtime Errors
+
+enum JSExtensionError: LocalizedError, Sendable {
+    case scriptMissing(String)
+    case jsException(String, logs: [String])
+    case functionNotFound(String, logs: [String])
+    case invalidReturnValue(String, logs: [String])
+    case timeout(String, logs: [String])
+    case cancelled
+
+    var logs: [String] {
+        switch self {
+        case .scriptMissing:
+            return []
+        case .jsException(_, let logs),
+             .functionNotFound(_, let logs),
+             .invalidReturnValue(_, let logs),
+             .timeout(_, let logs):
+            return logs
+        case .cancelled:
+            return []
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .scriptMissing(let detail):
+            return "Script not cached: \(detail)"
+        case .jsException(let msg, _):
+            return "JS error: \(msg)"
+        case .functionNotFound(let fn, _):
+            return "Module does not export '\(fn)'."
+        case .invalidReturnValue(let detail, _):
+            return "Invalid module return value: \(detail)"
+        case .timeout(let fn, _):
+            return "Module '\(fn)' timed out after 30s."
+        case .cancelled:
+            return "Operation was cancelled."
+        }
+    }
+}
+
+// MARK: - Thread-Safe Helpers
+
+private final class JSLogBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func append(_ level: String, _ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.count < 200 {
+            entries.append("[\(level)] \(message)")
+        }
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
+private final class OneShotContinuation<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var onSettled: (() -> Void)?
+
+    init(_ continuation: CheckedContinuation<T, Error>, onSettled: @escaping () -> Void) {
+        self.continuation = continuation
+        self.onSettled = onSettled
+    }
+
+    func resume(with result: Result<T, Error>) {
+        let cont: CheckedContinuation<T, Error>?
+        let cleanup: (() -> Void)?
+        lock.lock()
+        cont = continuation
+        continuation = nil
+        cleanup = onSettled
+        onSettled = nil
+        lock.unlock()
+
+        if let cont {
+            switch result {
+            case .success(let value):
+                cont.resume(returning: value)
+            case .failure(let error):
+                cont.resume(throwing: error)
+            }
+        }
+        cleanup?()
+    }
+}
+
+// MARK: - JavaScriptCore Runtime
+
+final class JSExtensionRuntime: @unchecked Sendable {
+
+    func search(module: DirectSourceModule, query: String) async throws -> [DirectMediaResult] {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [query])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        let resultJSON = try await invokeScript(script: script, functionName: "search", argsJSON: argsJSON)
+        return try decodeSearchResults(from: resultJSON, module: module)
+    }
+
+    func getChapters(module: DirectSourceModule, mediaId: String) async throws -> [DirectChapter] {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [mediaId])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        let resultJSON = try await invokeScript(script: script, functionName: "getChapters", argsJSON: argsJSON)
+        return try decodeChapters(from: resultJSON)
+    }
+
+    func getPages(module: DirectSourceModule, chapterId: String) async throws -> [DirectPage] {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [chapterId])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        let resultJSON = try await invokeScript(script: script, functionName: "getPages", argsJSON: argsJSON)
+        return try decodePages(from: resultJSON)
+    }
+
+    func getEpisodes(module: DirectSourceModule, mediaId: String) async throws -> [DirectEpisode] {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [mediaId])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        let resultJSON = try await invokeScript(script: script, functionName: "getEpisodes", argsJSON: argsJSON)
+        return try decodeEpisodes(from: resultJSON)
+    }
+
+    func getStreams(module: DirectSourceModule, episodeId: String, audioMode: String) async throws -> [DirectStreamSource] {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let normalizedMode = audioMode.lowercased() == "dub" ? "dub" : "sub"
+        let argsData = try JSONSerialization.data(withJSONObject: [episodeId, normalizedMode])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        let resultJSON = try await invokeScript(script: script, functionName: "getStream", argsJSON: argsJSON)
+        return try decodeStreams(from: resultJSON)
+    }
+
+    func getStream(module: DirectSourceModule, episodeId: String, audioMode: String) async throws -> DirectStreamSource {
+        let streams = try await getStreams(module: module, episodeId: episodeId, audioMode: audioMode)
+        guard let first = streams.first else {
+            throw JSExtensionError.invalidReturnValue("getStream returned no playable URL.", logs: [])
+        }
+        return first
+    }
+
+    func testSearch(module: DirectSourceModule, query: String) async -> (results: [DirectMediaResult], logs: [String], error: String?) {
+        let logsBuffer = JSLogBuffer()
+        do {
+            let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+            let argsData = try JSONSerialization.data(withJSONObject: [query])
+            let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+            let resultJSON = try await invokeScript(
+                script: script,
+                functionName: "search",
+                argsJSON: argsJSON,
+                externalLogBuffer: logsBuffer
+            )
+            let results = try decodeSearchResults(from: resultJSON, module: module)
+            return (results, logsBuffer.snapshot(), nil)
+        } catch let jsErr as JSExtensionError {
+            let combinedLogs = jsErr.logs.isEmpty ? logsBuffer.snapshot() : jsErr.logs
+            return ([], combinedLogs, jsErr.localizedDescription)
+        } catch {
+            return ([], logsBuffer.snapshot(), error.localizedDescription)
+        }
+    }
+
+    // MARK: - Isolated JSContext Execution
+
+    private func invokeScript(
+        script: String,
+        functionName: String,
+        argsJSON: String,
+        externalLogBuffer: JSLogBuffer? = nil
+    ) async throws -> String {
+        let jsQueue = DispatchQueue(label: "com.koma.js.\(UUID().uuidString)", qos: .userInitiated)
+        let logBuffer = externalLogBuffer ?? JSLogBuffer()
+
+        var guardRef: OneShotContinuation<String>?
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                var vmHolder: JSVirtualMachine? = JSVirtualMachine()
+                var contextHolder: JSContext? = JSContext(virtualMachine: vmHolder!)
+
+                let oneShot = OneShotContinuation(continuation) {
+                    jsQueue.async {
+                        contextHolder = nil
+                        vmHolder = nil
+                    }
+                }
+                guardRef = oneShot
+
+                jsQueue.asyncAfter(deadline: .now() + 30) {
+                    oneShot.resume(with: .failure(JSExtensionError.timeout(functionName, logs: logBuffer.snapshot())))
+                }
+
+                jsQueue.async {
+                    guard let context = contextHolder else { return }
+
+                    context.exceptionHandler = { _, exception in
+                        let message = exception?.toString() ?? "Unknown JavaScript exception"
+                        logBuffer.append("error", message)
+                        oneShot.resume(with: .failure(JSExtensionError.jsException(message, logs: logBuffer.snapshot())))
+                    }
+
+                    // 1. Console bridge
+                    let consoleBlock: @convention(block) (String, String) -> Void = { level, msg in
+                        logBuffer.append(level, msg)
+                    }
+                    context.setObject(unsafeBitCast(consoleBlock, to: AnyObject.self), forKeyedSubscript: "__komaConsoleLog" as NSString)
+
+                    // 2. Base64 polyfills (atob / btoa)
+                    let atobBlock: @convention(block) (String) -> String = { encoded in
+                        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let data = Data(base64Encoded: trimmed, options: .ignoreUnknownCharacters),
+                              let str = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                            return ""
+                        }
+                        return str
+                    }
+                    context.setObject(unsafeBitCast(atobBlock, to: AnyObject.self), forKeyedSubscript: "__komaAtob" as NSString)
+
+                    let btoaBlock: @convention(block) (String) -> String = { plain in
+                        guard let data = plain.data(using: .utf8) else { return "" }
+                        return data.base64EncodedString()
+                    }
+                    context.setObject(unsafeBitCast(btoaBlock, to: AnyObject.self), forKeyedSubscript: "__komaBtoa" as NSString)
+
+                    // 3. HTTP fetch bridge (komaFetch / fetchv2)
+                    let fetchBlock: @convention(block) (String, String, JSValue?, JSValue?) -> Void = { urlStr, optionsJSON, resolveFn, rejectFn in
+                        guard let url = URL(string: urlStr) else {
+                            jsQueue.async {
+                                _ = rejectFn?.call(withArguments: ["Invalid URL: \(urlStr)"])
+                            }
+                            return
+                        }
+
+                        var request = URLRequest(url: url)
+                        request.timeoutInterval = 20
+                        request.httpMethod = "GET"
+
+                        if let optData = optionsJSON.data(using: .utf8),
+                           let opts = try? JSONSerialization.jsonObject(with: optData) as? [String: Any] {
+                            if let method = opts["method"] as? String, !method.isEmpty {
+                                request.httpMethod = method.uppercased()
+                            }
+                            if let headers = opts["headers"] as? [String: Any] {
+                                for (k, v) in headers {
+                                    request.setValue(String(describing: v), forHTTPHeaderField: k)
+                                }
+                            }
+                            if let bodyStr = opts["body"] as? String {
+                                request.httpBody = bodyStr.data(using: .utf8)
+                            }
+                        }
+
+                        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+                            if let error {
+                                jsQueue.async {
+                                    _ = rejectFn?.call(withArguments: [error.localizedDescription])
+                                }
+                                return
+                            }
+
+                            let http = response as? HTTPURLResponse
+                            let status = http?.statusCode ?? 0
+                            let ok = (200...299).contains(status)
+                            var respHeaders: [String: String] = [:]
+                            if let allFields = http?.allHeaderFields {
+                                for (k, v) in allFields {
+                                    respHeaders[String(describing: k).lowercased()] = String(describing: v)
+                                }
+                            }
+
+                            let bodyString: String
+                            if let data {
+                                bodyString = String(data: data, encoding: .utf8)
+                                    ?? String(data: data, encoding: .isoLatin1)
+                                    ?? ""
+                            } else {
+                                bodyString = ""
+                            }
+
+                            let payload: [String: Any] = [
+                                "status": status,
+                                "ok": ok,
+                                "headers": respHeaders,
+                                "body": bodyString,
+                                "finalUrl": response?.url?.absoluteString ?? urlStr
+                            ]
+
+                            if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+                               let jsonStr = String(data: jsonData, encoding: .utf8) {
+                                jsQueue.async {
+                                    _ = resolveFn?.call(withArguments: [jsonStr])
+                                }
+                            } else {
+                                jsQueue.async {
+                                    _ = rejectFn?.call(withArguments: ["Failed to serialize HTTP response."])
+                                }
+                            }
+                        }
+                        task.resume()
+                    }
+                    context.setObject(unsafeBitCast(fetchBlock, to: AnyObject.self), forKeyedSubscript: "__komaNativeFetch" as NSString)
+
+                    // 4. Completion callbacks
+                    let onResolveBlock: @convention(block) (String) -> Void = { resultStr in
+                        oneShot.resume(with: .success(resultStr))
+                    }
+                    context.setObject(unsafeBitCast(onResolveBlock, to: AnyObject.self), forKeyedSubscript: "__komaOnResolve" as NSString)
+
+                    let onRejectBlock: @convention(block) (String) -> Void = { errorMsg in
+                        if errorMsg.hasPrefix("__KOMA_MISSING_FN__:") {
+                            let fn = String(errorMsg.dropFirst("__KOMA_MISSING_FN__:".count))
+                            oneShot.resume(with: .failure(JSExtensionError.functionNotFound(fn, logs: logBuffer.snapshot())))
+                        } else {
+                            oneShot.resume(with: .failure(JSExtensionError.jsException(errorMsg, logs: logBuffer.snapshot())))
+                        }
+                    }
+                    context.setObject(unsafeBitCast(onRejectBlock, to: AnyObject.self), forKeyedSubscript: "__komaOnReject" as NSString)
+
+                    // 5. Evaluate runtime bootstrap + user script + invocation
+                    context.evaluateScript(Self.bootstrapJS)
+                    if context.exception != nil { return }
+
+                    context.evaluateScript(script)
+                    if context.exception != nil { return }
+
+                    if let invokeFn = context.objectForKeyedSubscript("__komaInvoke") {
+                        _ = invokeFn.call(withArguments: [functionName, argsJSON])
+                    } else {
+                        oneShot.resume(with: .failure(JSExtensionError.jsException("Bootstrap __komaInvoke missing.", logs: logBuffer.snapshot())))
+                    }
+                }
+            }
+        } onCancel: {
+            guardRef?.resume(with: .failure(JSExtensionError.cancelled))
+        }
+    }
+
+    private static let bootstrapJS = """
+    var globalThis = this;
+    var console = {
+      log: function () { __komaConsoleLog("log", Array.prototype.slice.call(arguments).map(String).join(" ")); },
+      info: function () { __komaConsoleLog("info", Array.prototype.slice.call(arguments).map(String).join(" ")); },
+      warn: function () { __komaConsoleLog("warn", Array.prototype.slice.call(arguments).map(String).join(" ")); },
+      error: function () { __komaConsoleLog("error", Array.prototype.slice.call(arguments).map(String).join(" ")); }
+    };
+    function atob(str) { return __komaAtob(String(str || "")); }
+    function btoa(str) { return __komaBtoa(String(str || "")); }
+    function komaFetch(url, options) {
+      return new Promise(function (resolve, reject) {
+        var optJson = "{}";
+        try { optJson = JSON.stringify(options || {}); } catch (e) {}
+        __komaNativeFetch(String(url), optJson, function (rawJson) {
+          try {
+            resolve(JSON.parse(rawJson));
+          } catch (err) {
+            reject(err);
+          }
+        }, function (errMsg) {
+          reject(new Error(String(errMsg || "Network error")));
+        });
+      });
+    }
+    var fetchv2 = komaFetch;
+    function __komaInvoke(fnName, argsJson) {
+      try {
+        var fn = null;
+        if (typeof KomaSource === "object" && KomaSource !== null && typeof KomaSource[fnName] === "function") {
+          fn = KomaSource[fnName];
+        } else if (typeof globalThis[fnName] === "function") {
+          fn = globalThis[fnName];
+        } else {
+          try {
+            var candidate = (0, eval)(fnName);
+            if (typeof candidate === "function") {
+              fn = candidate;
+            }
+          } catch (_) {}
+        }
+        if (typeof fn !== "function") {
+          __komaOnReject("__KOMA_MISSING_FN__:" + fnName);
+          return;
+        }
+        var args = JSON.parse(argsJson || "[]");
+        Promise.resolve().then(function () {
+          return fn.apply(typeof KomaSource === "object" && KomaSource !== null ? KomaSource : null, args);
+        }).then(function (result) {
+          var out = JSON.stringify(typeof result === "undefined" ? null : result);
+          __komaOnResolve(typeof out === "string" ? out : "null");
+        }).catch(function (err) {
+          var msg = err && err.message ? String(err.message) : String(err || "Promise rejected");
+          __komaOnReject(msg);
+        });
+      } catch (err) {
+        var syncMsg = err && err.message ? String(err.message) : String(err || "Invocation failed");
+        __komaOnReject(syncMsg);
+      }
+    }
+    """
+
+    // MARK: - JSON Decoders
+
+    private func decodeSearchResults(from json: String, module: DirectSourceModule) throws -> [DirectMediaResult] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            if json.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                return []
+            }
+            throw JSExtensionError.invalidReturnValue("Expected array from search()", logs: [])
+        }
+        return raw.compactMap { dict in
+            guard let idVal = dict["id"] else { return nil }
+            let id = String(describing: idVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+            let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Untitled"
+            let cover = (dict["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceId = (dict["sourceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return DirectMediaResult(
+                id: id,
+                title: title.isEmpty ? "Untitled" : title,
+                coverUrl: (cover?.isEmpty == false) ? cover : nil,
+                sourceId: (sourceId?.isEmpty == false) ? sourceId! : module.id,
+                moduleName: module.name
+            )
+        }
+    }
+
+    private func decodeChapters(from json: String) throws -> [DirectChapter] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            if json.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                return []
+            }
+            throw JSExtensionError.invalidReturnValue("Expected array from getChapters()", logs: [])
+        }
+        return raw.compactMap { dict in
+            guard let idVal = dict["id"] else { return nil }
+            let id = String(describing: idVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+
+            let number: Double
+            if let num = dict["number"] as? Double {
+                number = num
+            } else if let numInt = dict["number"] as? Int {
+                number = Double(numInt)
+            } else if let numStr = dict["number"] as? String, let parsed = Double(numStr) {
+                number = parsed
+            } else {
+                number = 0
+            }
+
+            let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Chapter \(number)"
+            let scanlator = dict["scanlator"] as? String
+            let uploadDate = dict["uploadDate"] as? String
+            return DirectChapter(
+                id: id,
+                number: number,
+                name: name.isEmpty ? "Chapter \(number)" : name,
+                scanlator: scanlator,
+                uploadDate: uploadDate
+            )
+        }
+    }
+
+    private func decodePages(from json: String) throws -> [DirectPage] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw JSExtensionError.invalidReturnValue("Expected array from getPages()", logs: [])
+        }
+
+        var pages: [DirectPage] = []
+        for (idx, item) in raw.enumerated() {
+            if let urlStr = item as? String {
+                let clean = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    pages.append(DirectPage(index: idx, url: clean, headers: [:]))
+                }
+            } else if let dict = item as? [String: Any],
+                      let urlStr = dict["url"] as? String {
+                let clean = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    var headers: [String: String] = [:]
+                    if let rawHeaders = dict["headers"] as? [String: Any] {
+                        for (k, v) in rawHeaders {
+                            headers[k] = String(describing: v)
+                        }
+                    }
+                    pages.append(DirectPage(index: idx, url: clean, headers: headers))
+                }
+            }
+        }
+        return pages
+    }
+
+    private func decodeEpisodes(from json: String) throws -> [DirectEpisode] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            if json.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                return []
+            }
+            throw JSExtensionError.invalidReturnValue("Expected array from getEpisodes()", logs: [])
+        }
+
+        let mapped: [DirectEpisode] = raw.compactMap { dict in
+            guard let idVal = dict["id"] else { return nil }
+            let id = String(describing: idVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+
+            let epNumber: Int
+            if let num = dict["number"] as? Int {
+                epNumber = num
+            } else if let numD = dict["number"] as? Double {
+                epNumber = Int(numD.rounded())
+            } else if let numStr = dict["number"] as? String, let parsed = Double(numStr) {
+                epNumber = Int(parsed.rounded())
+            } else {
+                epNumber = 1
+            }
+
+            let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasSub = (dict["hasSub"] as? Bool) ?? true
+            let hasDub = (dict["hasDub"] as? Bool) ?? false
+
+            return DirectEpisode(
+                id: id,
+                number: max(1, epNumber),
+                title: (title?.isEmpty == false) ? title : nil,
+                hasSub: hasSub,
+                hasDub: hasDub
+            )
+        }
+        return mapped.sorted { $0.number < $1.number }
+    }
+
+    private func decodeStreams(from json: String) throws -> [DirectStreamSource] {
+        guard let data = json.data(using: .utf8),
+              let rawObj = try? JSONSerialization.jsonObject(with: data) else {
+            throw JSExtensionError.invalidReturnValue("Expected stream object or array from getStream()", logs: [])
+        }
+
+        let dicts: [[String: Any]]
+        if let arr = rawObj as? [[String: Any]] {
+            dicts = arr
+        } else if let single = rawObj as? [String: Any] {
+            dicts = [single]
+        } else {
+            throw JSExtensionError.invalidReturnValue("Expected stream object or array from getStream()", logs: [])
+        }
+
+        return dicts.compactMap { dict in
+            guard let urlStr = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !urlStr.isEmpty else {
+                return nil
+            }
+
+            var headers: [String: String] = [:]
+            if let rawHeaders = dict["headers"] as? [String: Any] {
+                for (k, v) in rawHeaders {
+                    headers[k] = String(describing: v)
+                }
+            }
+
+            var subtitles: [DirectSubtitle] = []
+            if let rawSubs = dict["subtitles"] as? [[String: Any]] {
+                for sub in rawSubs {
+                    guard let subUrl = (sub["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !subUrl.isEmpty else { continue }
+                    let lang = (sub["lang"] as? String) ?? "en"
+                    let label = (sub["label"] as? String) ?? lang.uppercased()
+                    subtitles.append(DirectSubtitle(url: subUrl, lang: lang, label: label))
+                }
+            }
+
+            let quality = (dict["quality"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "auto"
+            return DirectStreamSource(
+                url: urlStr,
+                headers: headers,
+                subtitles: subtitles,
+                quality: quality.isEmpty ? "auto" : quality
+            )
+        }
+    }
+}

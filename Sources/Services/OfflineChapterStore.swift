@@ -212,6 +212,99 @@ final class OfflineChapterStore: ObservableObject {
         return record
     }
 
+    func downloadDirectChapter(
+        item: MediaItem,
+        module: DirectSourceModule,
+        mangaId: String,
+        chapter: DirectChapter,
+        runtime: JSExtensionRuntime
+    ) async throws -> DownloadedChapterRecord {
+        let pages = try await runtime.getPages(module: module, chapterId: chapter.id)
+        guard !pages.isEmpty else {
+            throw JSExtensionError.invalidReturnValue("No pages returned for chapter \(chapter.formattedChapterNumber).", logs: [])
+        }
+
+        let safeManga = mangaId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        let folderName = "direct-\(module.id)-\(safeManga)-\(chapter.sanitizedFolderNumber)"
+        let chapterDir = rootDirectory.appendingPathComponent(folderName, isDirectory: true)
+
+        if fileManager.fileExists(atPath: chapterDir.path) {
+            try? fileManager.removeItem(at: chapterDir)
+        }
+        ensureDirectoryExcludedFromBackup(chapterDir)
+
+        let chapterKey = chapter.stableNegativeIntId
+        activeDownloads[chapterKey] = ChapterDownloadProgress(
+            chapterId: chapterKey,
+            completedPages: 0,
+            totalPages: pages.count
+        )
+        defer {
+            activeDownloads.removeValue(forKey: chapterKey)
+        }
+
+        var savedFilenames: [String] = []
+        var totalBytes: Int64 = 0
+
+        for (index, page) in pages.enumerated() {
+            try Task.checkCancellation()
+            guard let pageURL = URL(string: page.url) else {
+                throw DirectRepoError.invalidURL
+            }
+            var req = URLRequest(url: pageURL)
+            req.timeoutInterval = 30
+            for (k, v) in page.headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw DirectRepoError.httpError(http.statusCode)
+            }
+            guard !data.isEmpty else {
+                throw JSExtensionError.invalidReturnValue("Empty image data for page \(index + 1).", logs: [])
+            }
+
+            let ext = sanitizedExtension(from: page.url)
+            let filename = String(format: "page_%03d.%@", index, ext)
+            let fileURL = chapterDir.appendingPathComponent(filename)
+            try data.write(to: fileURL, options: .atomic)
+            savedFilenames.append(filename)
+            totalBytes += Int64(data.count)
+
+            activeDownloads[chapterKey] = ChapterDownloadProgress(
+                chapterId: chapterKey,
+                completedPages: index + 1,
+                totalPages: pages.count
+            )
+        }
+
+        let record = DownloadedChapterRecord(
+            id: folderName,
+            folderName: folderName,
+            mediaItemId: item.id,
+            anilistId: item.anilistId,
+            mangaTitle: item.title,
+            coverURL: item.coverURL,
+            mangaSubTypeRaw: item.mangaSubType.rawValue,
+            suwayomiMangaId: -1,
+            suwayomiChapterId: chapterKey,
+            chapterNumber: chapter.number,
+            chapterName: chapter.name,
+            pageFilenames: savedFilenames,
+            totalBytes: totalBytes,
+            downloadedAt: Date(),
+            isRead: false,
+            needsAniListSync: false,
+            needsSuwayomiSync: false
+        )
+
+        downloadedChapters.removeAll { $0.suwayomiChapterId == chapterKey || $0.folderName == folderName }
+        downloadedChapters.insert(record, at: 0)
+        saveManifest()
+        return record
+    }
+
     func deleteChapter(recordId: String) {
         guard let idx = downloadedChapters.firstIndex(where: { $0.id == recordId }) else { return }
         let rec = downloadedChapters.remove(at: idx)

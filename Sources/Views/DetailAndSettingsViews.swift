@@ -694,8 +694,9 @@ struct MediaDetailView: View {
     private func handlePrimaryHeroAction() async {
         switch item.category {
         case .anime:
-            guard store.seanimeConfig.isConfigured else {
-                store.showToast("Configure Seanime server in Settings to stream.")
+            let hasDirectAnime = !store.directRepos.enabledAnimeModules.isEmpty
+            guard store.seanimeConfig.isConfigured || hasDirectAnime else {
+                store.showToast("Configure Seanime or add a Direct JS repo in Settings.")
                 return
             }
             let targetEp: Int
@@ -734,9 +735,69 @@ struct MediaDetailView: View {
     }
 
     private func launchHeroInternalAnime(episodeNumber: Int, dub: Bool, provider: String) async {
-        guard let mediaId = item.anilistId else { return }
         isLaunchingHeroMedia = true
         defer { isLaunchingHeroMedia = false }
+
+        let boundDirect = store.directAnimeBinding(for: item.id)
+        let explicitDirectMod = store.directRepos.module(byId: provider)
+            ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) }
+        let shouldUseDirect = explicitDirectMod != nil || (!store.seanimeConfig.isConfigured && !store.directRepos.enabledAnimeModules.isEmpty)
+
+        if shouldUseDirect {
+            let candidateModules: [DirectSourceModule]
+            if let explicitDirectMod {
+                candidateModules = [explicitDirectMod]
+            } else {
+                candidateModules = store.directRepos.enabledAnimeModules
+            }
+
+            if let firstMod = candidateModules.first {
+                var resolvedMod = firstMod
+                var resolvedMediaId = boundDirect?.moduleId == firstMod.id ? boundDirect?.mediaId : nil
+                if resolvedMediaId == nil {
+                    let hits = await store.searchDirectModules(
+                        modules: candidateModules,
+                        query: item.title,
+                        alternativeQueries: [item.subtitle].compactMap { $0 }
+                    )
+                    if let best = hits.first {
+                        resolvedMod = best.module
+                        resolvedMediaId = best.result.id
+                        store.saveDirectAnimeBinding(
+                            KomaStore.DirectSourceBinding(
+                                moduleId: best.module.id,
+                                mediaId: best.result.id,
+                                title: best.result.title,
+                                moduleName: best.module.name
+                            ),
+                            for: item.id
+                        )
+                    }
+                }
+
+                if let mediaIdStr = resolvedMediaId {
+                    let directEps = (try? await store.jsRuntime.getEpisodes(module: resolvedMod, mediaId: mediaIdStr)) ?? []
+                    let mappedEps = directEps.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                    let eps = mappedEps.isEmpty
+                        ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
+                        : mappedEps
+                    heroPlayerContext = AnimePlayerLaunchContext(
+                        item: liveItem,
+                        episodes: eps,
+                        initialEpisodeNumber: episodeNumber,
+                        initialProvider: resolvedMod.id,
+                        initialDub: dub,
+                        providers: store.seanimeProviders,
+                        directModule: resolvedMod,
+                        directMediaId: mediaIdStr,
+                        directEpisodes: directEps
+                    )
+                    return
+                }
+            }
+        }
+
+        guard let mediaId = item.anilistId else { return }
 
         await store.loadSeanimeProvidersIfNeeded()
         let fallback = try? await store.seanime.fetchEpisodesWithFallback(
@@ -763,11 +824,34 @@ struct MediaDetailView: View {
 
     private func launchHeroMangaReader() async {
         let offline = store.offlineChapters.chapters(for: item.id)
-        if !offline.isEmpty && !store.suwayomiConfig.isConfigured {
+        let hasDirectManga = !store.directRepos.enabledMangaModules.isEmpty
+
+        if !offline.isEmpty && !store.suwayomiConfig.isConfigured && !hasDirectManga {
             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
             let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
             heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
             return
+        }
+
+        if let bound = store.directMangaBinding(for: item.id),
+           let mod = store.directRepos.module(byId: bound.moduleId) {
+            isLaunchingHeroMedia = true
+            defer { isLaunchingHeroMedia = false }
+            if let fetched = try? await store.jsRuntime.getChapters(module: mod, mediaId: bound.mediaId),
+               !fetched.isEmpty {
+                let ascDirect = fetched.sorted { $0.number < $1.number }
+                let ascSuw = ascDirect.map { $0.asSuwayomiChapter() }
+                let idx = ascSuw.firstIndex(where: { $0.chapterNumber > Double(progress) }) ?? 0
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: ascSuw,
+                    initialIndex: idx,
+                    directModule: mod,
+                    directChapters: ascDirect,
+                    directMangaId: bound.mediaId
+                )
+                return
+            }
         }
 
         if store.suwayomiConfig.isConfigured {
@@ -798,11 +882,46 @@ struct MediaDetailView: View {
             }
         }
 
+        if hasDirectManga {
+            isLaunchingHeroMedia = true
+            defer { isLaunchingHeroMedia = false }
+            let hits = await store.searchDirectModules(
+                modules: store.directRepos.enabledMangaModules,
+                query: item.title,
+                alternativeQueries: [item.subtitle].compactMap { $0 }
+            )
+            if let best = hits.first,
+               let fetched = try? await store.jsRuntime.getChapters(module: best.module, mediaId: best.result.id),
+               !fetched.isEmpty {
+                store.saveDirectMangaBinding(
+                    KomaStore.DirectSourceBinding(
+                        moduleId: best.module.id,
+                        mediaId: best.result.id,
+                        title: best.result.title,
+                        moduleName: best.module.name
+                    ),
+                    for: item.id
+                )
+                let ascDirect = fetched.sorted { $0.number < $1.number }
+                let ascSuw = ascDirect.map { $0.asSuwayomiChapter() }
+                let idx = ascSuw.firstIndex(where: { $0.chapterNumber > Double(progress) }) ?? 0
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: ascSuw,
+                    initialIndex: idx,
+                    directModule: best.module,
+                    directChapters: ascDirect,
+                    directMangaId: best.result.id
+                )
+                return
+            }
+        }
+
         if !offline.isEmpty {
             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
             heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: 0)
         } else {
-            store.showToast("Configure Suwayomi in Settings or match chapters below.")
+            store.showToast("Add a Direct JS repo or configure Suwayomi in Settings.")
         }
     }
 }
@@ -1000,6 +1119,11 @@ struct SettingsView: View {
     @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
     @State private var showImportSyncSheet = false
+    @State private var directRepoURLInput = ""
+    @State private var isAddingDirectRepo = false
+    @State private var directRepoStatusMessage: String?
+    @State private var directRepoStatusSuccess = false
+    @State private var testingDirectModule: DirectSourceModule?
 
     private var aniListHealth: KomaHealthState {
         store.auth.aniListToken != nil ? .connected : .inactive
@@ -1041,6 +1165,8 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Toggle("Animated Launch Screen", isOn: $store.animatedLaunchScreenEnabled)
             }
 
             // AniList Connection
@@ -1169,6 +1295,9 @@ struct SettingsView: View {
             } header: {
                 sectionHeaderWithDot("Koma AI Assistant", state: aiHealth)
             }
+
+            // Direct Repos (No Laptop)
+            directReposSection
 
             // Server Profiles (Home Wi-Fi vs. Remote / Tailscale)
             Section {
@@ -1427,6 +1556,10 @@ struct SettingsView: View {
             ImportSyncJSONSheet()
                 .environmentObject(store)
         }
+        .sheet(item: $testingDirectModule) { mod in
+            DirectSourceTestSheet(module: mod)
+                .environmentObject(store)
+        }
         .confirmationDialog(
             "Clear all local episode timestamps and watch history on this iPhone?",
             isPresented: $showClearHistoryConfirm,
@@ -1437,6 +1570,166 @@ struct SettingsView: View {
                 store.showToast("Cleared local watch history")
             }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var directReposSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("Repo index.json or module manifest.json URL", text: $directRepoURLInput)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                Button {
+                    Task { await addDirectRepo(url: directRepoURLInput) }
+                } label: {
+                    if isAddingDirectRepo {
+                        ProgressView()
+                    } else {
+                        Text("Add Repo")
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .disabled(directRepoURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingDirectRepo)
+            }
+
+            if !store.directRepos.repos.contains(where: { $0.url.caseInsensitiveCompare(DirectRepoService.defaultKomaRepoURL) == .orderedSame }) {
+                Button {
+                    Task { await addDirectRepo(url: DirectRepoService.defaultKomaRepoURL) }
+                } label: {
+                    Label("Add phkilli/koma-repo (Manga & Anime)", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .disabled(isAddingDirectRepo)
+            }
+
+            if !store.directRepos.repos.isEmpty {
+                Button {
+                    Task {
+                        await store.directRepos.refreshAllReposAndScripts()
+                        store.showToast("Refreshed Direct JS scripts")
+                    }
+                } label: {
+                    HStack {
+                        Label("Refresh Scripts", systemImage: "arrow.clockwise")
+                        Spacer()
+                        if store.directRepos.isRefreshing {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(store.directRepos.isRefreshing)
+            }
+
+            if let msg = directRepoStatusMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(directRepoStatusSuccess ? .green : .red)
+            }
+
+            if let repoErr = store.directRepos.lastError {
+                Text(repoErr)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            ForEach(store.directRepos.repos) { repo in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(repo.name)
+                            .font(.subheadline.weight(.bold))
+                        Spacer()
+                        Text("\(repo.modules.count) module(s)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(repo.url)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        store.directRepos.removeRepo(urlString: repo.url)
+                        store.scheduleCloudSyncPush()
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+
+                ForEach(repo.modules) { mod in
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { store.directRepos.isModuleEnabled(mod.id) },
+                            set: { enabled in
+                                store.directRepos.setModuleEnabled(mod.id, enabled: enabled)
+                                store.scheduleCloudSyncPush()
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(mod.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(mod.mediaType.rawValue.uppercased())
+                                        .font(.system(size: 9, weight: .heavy))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                    if mod.supportsDub {
+                                        Text("SUB/DUB")
+                                            .font(.system(size: 9, weight: .heavy))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(store.selectedTheme.accentColor)
+                                    }
+                                    if mod.isNsfw {
+                                        Text("18+")
+                                            .font(.system(size: 9, weight: .heavy))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.red.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                                Text("v\(mod.version) · \(mod.lang.uppercased())")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Button("Test") {
+                            testingDirectModule = mod
+                        }
+                        .font(.caption.weight(.bold))
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        } header: {
+            sectionHeaderWithDot(
+                "Direct Repos (No Laptop)",
+                state: store.directRepos.repos.isEmpty ? .inactive : .connected
+            )
+        } footer: {
+            Text("Runs pure JavaScript modules natively on-device via JavaScriptCore. Swipe a repo left to remove it.")
+        }
+    }
+
+    private func addDirectRepo(url: String) async {
+        isAddingDirectRepo = true
+        directRepoStatusMessage = nil
+        defer { isAddingDirectRepo = false }
+        do {
+            let record = try await store.directRepos.addRepo(urlString: url)
+            directRepoURLInput = ""
+            directRepoStatusSuccess = true
+            directRepoStatusMessage = "Added \(record.name) (\(record.modules.count) module(s))"
+            store.scheduleCloudSyncPush()
+        } catch {
+            directRepoStatusSuccess = false
+            directRepoStatusMessage = error.localizedDescription
         }
     }
 
