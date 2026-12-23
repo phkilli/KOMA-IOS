@@ -409,9 +409,11 @@ struct PosterImage: View {
                 } placeholder: {
                     placeholder
                 }
+                .allowsHitTesting(false)
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     private var placeholder: some View {

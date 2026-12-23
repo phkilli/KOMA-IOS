@@ -1,5 +1,150 @@
 import SwiftUI
 import UIKit
+import CoreImage
+
+// MARK: - Per-Title Dynamic Theme Palette (Cached, Contrast-Clamped for 120Hz)
+struct TitleThemePalette: Equatable, Sendable {
+    let r: Double
+    let g: Double
+    let b: Double
+
+    var accent: Color {
+        Color(red: r, green: g, blue: b)
+    }
+
+    var accentGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                accent,
+                Color(red: max(0.08, r * 0.76), green: max(0.08, g * 0.76), blue: min(1.0, b * 1.10))
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    func ambientTint(for scheme: ColorScheme) -> Color {
+        accent.opacity(scheme == .dark ? 0.28 : 0.14)
+    }
+
+    var posterGlow: Color {
+        accent.opacity(0.42)
+    }
+
+    var pillFill: Color {
+        accent.opacity(0.18)
+    }
+
+    static func fromHex(_ hex: String?, fallback: Color) -> TitleThemePalette {
+        guard let raw = hex?.trimmingCharacters(in: CharacterSet.alphanumerics.inverted),
+              raw.count == 6,
+              let value = UInt64(raw, radix: 16) else {
+            return fromUIColor(UIColor(fallback))
+        }
+        let r = CGFloat((value >> 16) & 0xFF) / 255.0
+        let g = CGFloat((value >> 8) & 0xFF) / 255.0
+        let b = CGFloat(value & 0xFF) / 255.0
+        return fromUIColor(UIColor(red: r, green: g, blue: b, alpha: 1.0))
+    }
+
+    static func fromUIColor(_ uiColor: UIColor) -> TitleThemePalette {
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+
+        if !uiColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+            var white: CGFloat = 0.5
+            uiColor.getWhite(&white, alpha: &a)
+            return TitleThemePalette(r: 0.90, g: 0.45, b: 0.65)
+        }
+
+        // If near-grayscale cover, preserve subtle warm/cool hue or gentle saturation
+        let clampedSat = s < 0.08 ? 0.45 : min(max(s, 0.48), 0.86)
+        let clampedBri = min(max(b, 0.60), 0.90)
+        let adjusted = UIColor(hue: h, saturation: clampedSat, brightness: clampedBri, alpha: 1.0)
+
+        var outR: CGFloat = 0.9
+        var outG: CGFloat = 0.45
+        var outB: CGFloat = 0.65
+        adjusted.getRed(&outR, green: &outG, blue: &outB, alpha: &a)
+        return TitleThemePalette(r: Double(outR), g: Double(outG), b: Double(outB))
+    }
+}
+
+actor TitleThemePaletteCache {
+    static let shared = TitleThemePaletteCache()
+    private var cache: [String: TitleThemePalette] = [:]
+    private let ciContext = CIContext(options: [.workingColorSpace: NSNull()])
+
+    func palette(for item: MediaItem, fallback: Color) async -> TitleThemePalette {
+        if let cached = cache[item.id] {
+            return cached
+        }
+
+        if let hex = item.accentHex?.trimmingCharacters(in: CharacterSet.alphanumerics.inverted),
+           hex.count == 6,
+           UInt64(hex, radix: 16) != nil {
+            let p = TitleThemePalette.fromHex(hex, fallback: fallback)
+            cache[item.id] = p
+            return p
+        }
+
+        if let url = item.coverURL, !url.isEmpty {
+            let image: UIImage?
+            if let mem = ImageCacheManager.shared.memoryImage(for: url) {
+                image = mem
+            } else {
+                image = await ImageCacheManager.shared.loadImage(from: url)
+            }
+            if let image, let avg = averageColor(of: image) {
+                let p = TitleThemePalette.fromUIColor(avg)
+                cache[item.id] = p
+                return p
+            }
+        }
+
+        return TitleThemePalette.fromUIColor(UIColor(fallback))
+    }
+
+    private func averageColor(of image: UIImage) -> UIColor? {
+        guard let ciImage = CIImage(image: image) else { return nil }
+        let extent = ciImage.extent
+        guard !extent.isEmpty else { return nil }
+        let extentVector = CIVector(
+            x: extent.origin.x,
+            y: extent.origin.y,
+            z: extent.size.width,
+            w: extent.size.height
+        )
+        guard let filter = CIFilter(
+            name: "CIAreaAverage",
+            parameters: [
+                kCIInputImageKey: ciImage,
+                kCIInputExtentKey: extentVector
+            ]
+        ),
+        let output = filter.outputImage else {
+            return nil
+        }
+
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        ciContext.render(
+            output,
+            toBitmap: &bitmap,
+            rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        return UIColor(
+            red: CGFloat(bitmap[0]) / 255.0,
+            green: CGFloat(bitmap[1]) / 255.0,
+            blue: CGFloat(bitmap[2]) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
 
 // MARK: - Koma Editorial Design Tokens
 enum KomaTokens {
@@ -256,6 +401,7 @@ struct KomaHeroBanner: View {
             PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: KomaTokens.Radius.hero)
                 .frame(height: 310)
                 .frame(maxWidth: .infinity)
+                .clipped()
 
             LinearGradient(
                 colors: [
@@ -357,6 +503,8 @@ struct KomaHeroBanner: View {
             .padding(18)
         }
         .frame(height: 310)
+        .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
@@ -382,6 +530,7 @@ struct KomaPosterCard: View {
             ZStack(alignment: .topLeading) {
                 PosterImage(urlString: item.coverURL, cornerRadius: KomaTokens.Radius.poster)
                     .frame(width: width, height: height)
+                    .clipped()
 
                 HStack {
                     Text(item.badgeText)
@@ -421,6 +570,8 @@ struct KomaPosterCard: View {
                 .lineLimit(2)
                 .frame(width: width, alignment: .leading)
         }
+        .frame(width: width, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous))
     }
 }
 
@@ -447,6 +598,7 @@ struct KomaContinueCard: View {
             ZStack(alignment: .bottomLeading) {
                 PosterImage(urlString: imageURL, cornerRadius: KomaTokens.Radius.landscape)
                     .frame(width: 284, height: 160)
+                    .clipped()
 
                 LinearGradient(
                     colors: [
@@ -544,6 +696,8 @@ struct KomaContinueCard: View {
                 .padding(12)
             }
             .frame(width: 284, height: 160)
+            .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)

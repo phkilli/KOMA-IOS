@@ -749,6 +749,23 @@ struct AnimePlayerView: View {
                         .foregroundStyle(.white)
                 }
 
+                // One-Tap Open in VLC Fallback
+                Button {
+                    openCurrentInExternal(.vlc)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("VLC")
+                            .font(.system(size: 11, weight: .heavy))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+
                 // External Player Menu
                 Menu {
                     Button {
@@ -1401,6 +1418,8 @@ struct AnimePlayerView: View {
             provider: selectedProvider
         )
 
+        configureAudioSession()
+
         var options: [String: Any] = [:]
         if let headers = source.headers, !headers.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = headers
@@ -1408,8 +1427,10 @@ struct AnimePlayerView: View {
 
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 12
 
         if isSeamlessSwitch, let existingPlayer = player {
+            existingPlayer.automaticallyWaitsToMinimizeStalling = true
             existingPlayer.replaceCurrentItem(with: playerItem)
             attachObservers(to: existingPlayer, item: playerItem)
             existingPlayer.play()
@@ -1417,6 +1438,7 @@ struct AnimePlayerView: View {
             isPlaying = true
         } else {
             let newPlayer = AVPlayer(playerItem: playerItem)
+            newPlayer.automaticallyWaitsToMinimizeStalling = true
             attachObservers(to: newPlayer, item: playerItem)
             player = newPlayer
             newPlayer.play()

@@ -906,43 +906,105 @@ final class KomaStore: ObservableObject {
         }
     }
 
-    // MARK: - Full Detail Update
-    func saveItemUpdate(_ item: MediaItem, status: TrackStatus, progress: Int, score: Int) async {
+    // MARK: - Local Ratings & Full Detail Update
+    private static let localRatingsKey = "koma_local_ratings"
+
+    func localRating(for itemId: String) -> Int? {
+        let map = UserDefaults.standard.dictionary(forKey: Self.localRatingsKey) as? [String: Int]
+        return map?[itemId]
+    }
+
+    private func saveLocalRating(_ score100: Int, for itemId: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.localRatingsKey) as? [String: Int]) ?? [:]
+        if score100 > 0 {
+            map[itemId] = min(max(score100, 0), 100)
+        } else {
+            map.removeValue(forKey: itemId)
+        }
+        UserDefaults.standard.set(map, forKey: Self.localRatingsKey)
+    }
+
+    func saveRating(for item: MediaItem, score100: Int, statusOverride: TrackStatus? = nil) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        StreakManager.shared.recordActivity()
+        let clamped = min(max(score100, 0), 100)
+        let targetStatus = statusOverride ?? item.status ?? .current
+        saveLocalRating(clamped, for: item.id)
+        upsertLocalItem(item, status: targetStatus, progress: item.progress, score: clamped)
+
+        let ratingLabel = clamped > 0 ? String(format: "Rated %.1f / 10", Double(clamped) / 10.0) : "Rating cleared"
 
         switch item.source {
         case .anilist:
             guard let token = auth.aniListToken, let mediaId = item.anilistId else {
-                showToast("Sign in to AniList in Settings first.")
+                showToast("\(ratingLabel) (saved locally)")
                 return
             }
-            upsertLocalItem(item, status: status, progress: progress, score: score)
             do {
-                try await aniList.updateEntry(token: token, mediaId: mediaId, status: status, progress: progress, score: score)
-                showToast("Saved to AniList")
+                try await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: targetStatus,
+                    progress: item.progress,
+                    score: clamped
+                )
+                showToast("\(ratingLabel) · AniList")
             } catch {
-                showToast("AniList save failed")
+                showToast("\(ratingLabel) locally (AniList offline)")
             }
 
         case .trakt:
             guard let token = auth.traktToken, !traktClientId.isEmpty else {
-                showToast("Sign in to Trakt in Settings first.")
+                showToast("\(ratingLabel) (saved locally)")
                 return
             }
-            upsertLocalItem(item, status: status, progress: progress, score: score)
+            do {
+                if clamped > 0 {
+                    try await traktTMDB.rateItem(traktClientId: traktClientId, traktToken: token, item: item, score100: clamped)
+                }
+                showToast("\(ratingLabel) · Trakt")
+            } catch {
+                showToast("\(ratingLabel) locally (Trakt offline)")
+            }
+        }
+    }
+
+    func saveItemUpdate(_ item: MediaItem, status: TrackStatus, progress: Int, score: Int) async {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        StreakManager.shared.recordActivity()
+        let clampedScore = min(max(score, 0), 100)
+        saveLocalRating(clampedScore, for: item.id)
+        upsertLocalItem(item, status: status, progress: progress, score: clampedScore)
+
+        switch item.source {
+        case .anilist:
+            guard let token = auth.aniListToken, let mediaId = item.anilistId else {
+                showToast("Saved locally")
+                return
+            }
+            do {
+                try await aniList.updateEntry(token: token, mediaId: mediaId, status: status, progress: progress, score: clampedScore)
+                showToast("Saved to AniList")
+            } catch {
+                showToast("Saved locally (AniList sync failed)")
+            }
+
+        case .trakt:
+            guard let token = auth.traktToken, !traktClientId.isEmpty else {
+                showToast("Saved locally")
+                return
+            }
             do {
                 if status == .planning {
                     try await traktTMDB.addToWatchlist(traktClientId: traktClientId, traktToken: token, item: item)
                 } else if item.category == .movie && status == .completed {
                     try await traktTMDB.markMovieWatched(traktClientId: traktClientId, traktToken: token, item: item)
                 }
-                if score > 0 {
-                    try await traktTMDB.rateItem(traktClientId: traktClientId, traktToken: token, item: item, score100: score)
+                if clampedScore > 0 {
+                    try await traktTMDB.rateItem(traktClientId: traktClientId, traktToken: token, item: item, score100: clampedScore)
                 }
                 showToast("Saved to Trakt")
             } catch {
-                showToast("Trakt save failed")
+                showToast("Saved locally (Trakt sync failed)")
             }
         }
     }

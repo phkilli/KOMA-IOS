@@ -12,6 +12,10 @@ struct MediaDetailView: View {
     @State private var score: Double // 0...100
     @State private var relatedToOpen: MediaItem?
     @State private var showAIAssistant = false
+    @State private var titlePalette: TitleThemePalette
+    @State private var showRatingSheet = false
+    @State private var showCompletionRatePrompt = false
+    @State private var dismissedRatePrompt = false
 
     // Direct Hero Resume Launchers
     @State private var heroPlayerContext: AnimePlayerLaunchContext?
@@ -25,6 +29,7 @@ struct MediaDetailView: View {
         _status = State(initialValue: item.status ?? .planning)
         _progress = State(initialValue: item.progress)
         _score = State(initialValue: Double(item.score))
+        _titlePalette = State(initialValue: TitleThemePalette.fromHex(item.accentHex, fallback: .pink))
     }
 
     private var liveItem: MediaItem {
@@ -55,12 +60,29 @@ struct MediaDetailView: View {
         ZStack {
             canvasColor.ignoresSafeArea()
 
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [titlePalette.ambientTint(for: scheme), canvasColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 460)
+                Spacer()
+            }
+            .ignoresSafeArea(edges: .top)
+
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 20) {
                     stretchingHeroHeader(canvasColor: canvasColor)
 
                     primaryActionBlock
                         .padding(.horizontal, 16)
+
+                    if showCompletionRatePrompt && score == 0 && !dismissedRatePrompt {
+                        completionRatePromptCard
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
 
                     if item.category == .anime {
                         SeanimeAnimeSection(item: liveItem)
@@ -122,6 +144,33 @@ struct MediaDetailView: View {
         .sheet(isPresented: $showAIAssistant) {
             KomaAIAssistantView(focusedItem: liveItem)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $showRatingSheet) {
+            TitleRatingSheet(
+                title: item.title,
+                currentScore100: Int(score),
+                accent: titlePalette.accent,
+                accentGradient: titlePalette.accentGradient
+            ) { newScore100 in
+                score = Double(newScore100)
+                showCompletionRatePrompt = false
+                Task {
+                    await store.saveRating(for: liveItem, score100: newScore100, statusOverride: status)
+                }
+            }
+            .presentationDetents([.medium])
+        }
+        .task(id: item.id) {
+            if score == 0, let local = store.localRating(for: item.id), local > 0 {
+                score = Double(local)
+            }
+            let resolved = await TitleThemePaletteCache.shared.palette(
+                for: item,
+                fallback: store.selectedTheme.accentColor
+            )
+            withAnimation(.easeInOut(duration: 0.35)) {
+                titlePalette = resolved
+            }
         }
         .fullScreenCover(item: $heroPlayerContext) { ctx in
             AnimePlayerView(context: ctx)
@@ -191,6 +240,15 @@ struct MediaDetailView: View {
                 status = newStatus
             }
         }
+        .onChange(of: status) { _, newStatus in
+            if newStatus == .completed && score == 0 && !dismissedRatePrompt {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                    showCompletionRatePrompt = true
+                }
+            } else if newStatus != .completed {
+                showCompletionRatePrompt = false
+            }
+        }
     }
 
     // MARK: - Full-Bleed Stretching Parallax Header (Zero Blur, Pure 120Hz GPU Transform)
@@ -207,9 +265,9 @@ struct MediaDetailView: View {
 
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(0.25),
-                        Color.black.opacity(0.35),
-                        Color.black.opacity(0.85),
+                        titlePalette.ambientTint(for: scheme).opacity(0.45),
+                        Color.black.opacity(0.32),
+                        Color.black.opacity(0.84),
                         canvasColor
                     ],
                     startPoint: .top,
@@ -220,9 +278,10 @@ struct MediaDetailView: View {
                 HStack(alignment: .bottom, spacing: 14) {
                     PosterImage(urlString: item.coverURL, cornerRadius: KomaTokens.Radius.poster)
                         .frame(width: 96, height: 142)
+                        .shadow(color: titlePalette.posterGlow, radius: 18, x: 0, y: 6)
                         .overlay(
                             RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
                         )
 
                     VStack(alignment: .leading, spacing: 7) {
@@ -231,7 +290,7 @@ struct MediaDetailView: View {
                                 .font(.system(size: 9.5, weight: .heavy))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
-                                .background(store.selectedTheme.accentColor, in: Capsule())
+                                .background(titlePalette.accent, in: Capsule())
                                 .foregroundStyle(.white)
 
                             if let year = item.year {
@@ -265,7 +324,7 @@ struct MediaDetailView: View {
 
                         HStack(spacing: 8) {
                             Text(status.displayName(for: item.category))
-                                .foregroundStyle(store.selectedTheme.accentColor)
+                                .foregroundStyle(titlePalette.accent)
                             Text("•")
                                 .foregroundStyle(.white.opacity(0.45))
                             Text(liveItem.progressText)
@@ -302,12 +361,12 @@ struct MediaDetailView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
-                .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(titlePalette.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .foregroundStyle(.white)
             }
             .buttonStyle(KomaPressStyle())
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if item.category != .movie {
                     Button {
                         Task { await store.quickIncrement(liveItem) }
@@ -323,6 +382,26 @@ struct MediaDetailView: View {
                 }
 
                 Button {
+                    showRatingSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: score > 0 ? "star.fill" : "star")
+                            .foregroundStyle(score > 0 ? .yellow : titlePalette.accent)
+                        Text(score > 0 ? String(format: "%.1f", score / 10.0) : "Rate")
+                    }
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(titlePalette.pillFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(titlePalette.accent.opacity(0.32), lineWidth: 0.6)
+                    )
+                    .foregroundStyle(.primary)
+                }
+                .buttonStyle(KomaPressStyle())
+
+                Button {
                     showAIAssistant = true
                 } label: {
                     Label("Ask AI", systemImage: "sparkles")
@@ -330,7 +409,7 @@ struct MediaDetailView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
                         .komaEditorialCard(cornerRadius: 12)
-                        .foregroundStyle(store.selectedTheme.accentColor)
+                        .foregroundStyle(titlePalette.accent)
                 }
                 .buttonStyle(KomaPressStyle())
 
@@ -363,6 +442,65 @@ struct MediaDetailView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Inline Completion Rating Prompt
+    private var completionRatePromptCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Finished! Rate this title?", systemImage: "star.bubble.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(titlePalette.accent)
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        dismissedRatePrompt = true
+                        showCompletionRatePrompt = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                ForEach([7, 8, 9, 10], id: \.self) { val in
+                    Button {
+                        let newScore100 = val * 10
+                        score = Double(newScore100)
+                        showCompletionRatePrompt = false
+                        Task {
+                            await store.saveRating(for: liveItem, score100: newScore100, statusOverride: .completed)
+                        }
+                    } label: {
+                        Text("\(val)")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(titlePalette.pillFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(KomaPressStyle())
+                }
+
+                Button {
+                    showRatingSheet = true
+                } label: {
+                    Text("More")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(titlePalette.accentGradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(KomaPressStyle())
+            }
+        }
+        .padding(14)
+        .komaEditorialCard(cornerRadius: 16)
     }
 
     // MARK: - Tracking Controls Card
@@ -407,7 +545,7 @@ struct MediaDetailView: View {
                             Image(systemName: "plus")
                                 .font(.subheadline.weight(.bold))
                                 .frame(width: 38, height: 38)
-                                .background(store.selectedTheme.accentColor, in: Circle())
+                                .background(titlePalette.accent, in: Circle())
                                 .foregroundStyle(.white)
                         }
                     }
@@ -415,17 +553,45 @@ struct MediaDetailView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Your Rating")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let avg = item.averageScore, avg > 0 {
+                        Text("· Community \(avg)%")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text(score > 0 ? String(format: "%.1f / 10", score / 10.0) : "Not rated")
                         .font(.subheadline.weight(.bold).monospacedDigit())
                 }
-                Slider(value: $score, in: 0...100, step: 5)
-                    .tint(store.selectedTheme.accentColor)
+                HStack(spacing: 10) {
+                    Button {
+                        score = max(0, score - 5)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Slider(value: $score, in: 0...100, step: 5)
+                        .tint(titlePalette.accent)
+
+                    Button {
+                        score = min(100, score + 5)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                            .background(titlePalette.pillFill, in: Circle())
+                            .foregroundStyle(titlePalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             Button {
@@ -626,6 +792,129 @@ struct MediaDetailView: View {
             heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: 0)
         } else {
             store.showToast("Configure Suwayomi in Settings or match chapters below.")
+        }
+    }
+}
+
+// MARK: - Interactive 0.5-Step Title Rating Sheet
+private struct TitleRatingSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let title: String
+    let accent: Color
+    let accentGradient: LinearGradient
+    let onSave: (Int) -> Void
+
+    @State private var score100: Double
+
+    init(
+        title: String,
+        currentScore100: Int,
+        accent: Color,
+        accentGradient: LinearGradient,
+        onSave: @escaping (Int) -> Void
+    ) {
+        self.title = title
+        self.accent = accent
+        self.accentGradient = accentGradient
+        self.onSave = onSave
+        let rounded = (Double(min(max(currentScore100, 0), 100)) / 5.0).rounded() * 5.0
+        _score100 = State(initialValue: rounded > 0 ? rounded : 80)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                VStack(spacing: 6) {
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                    Text(score100 > 0 ? String(format: "%.1f / 10", score100 / 10.0) : "Not Rated")
+                        .font(.system(size: 38, weight: .heavy, design: .rounded).monospacedDigit())
+                        .foregroundStyle(accent)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        score100 = max(10, score100 - 5)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.headline.weight(.bold))
+                            .frame(width: 40, height: 40)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Slider(value: $score100, in: 10...100, step: 5)
+                        .tint(accent)
+
+                    Button {
+                        score100 = min(100, score100 + 5)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.headline.weight(.bold))
+                            .frame(width: 40, height: 40)
+                            .background(accent.opacity(0.18), in: Circle())
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
+                    ForEach(1...10, id: \.self) { num in
+                        let val100 = Double(num * 10)
+                        let selected = Int(score100) == Int(val100)
+                        Button {
+                            score100 = val100
+                        } label: {
+                            Text("\(num)")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    selected
+                                        ? AnyShapeStyle(accentGradient)
+                                        : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button("Clear") {
+                        onSave(0)
+                        dismiss()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .foregroundStyle(.secondary)
+
+                    Button("Save Rating") {
+                        onSave(Int(score100))
+                        dismiss()
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(20)
+            .navigationTitle("Rate Title")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
         }
     }
 }

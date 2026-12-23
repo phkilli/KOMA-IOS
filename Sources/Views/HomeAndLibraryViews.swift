@@ -69,6 +69,7 @@ struct HomeView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
                         .contextMenu { itemContextMenu(item) }
                     }
                 }
@@ -173,6 +174,7 @@ struct HomeView: View {
                         CompactPosterCard(item: item)
                     }
                     .buttonStyle(.plain)
+                    .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous))
                     .contextMenu { itemContextMenu(item) }
                 }
             }
@@ -454,6 +456,7 @@ struct HeroMediaCard: View {
         ZStack(alignment: .bottomLeading) {
             PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: KomaTokens.Radius.landscape)
                 .frame(width: 288, height: 174)
+                .clipped()
 
             LinearGradient(
                 colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.90)],
@@ -518,6 +521,8 @@ struct HeroMediaCard: View {
             .padding(13)
         }
         .frame(width: 288, height: 174)
+        .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: KomaTokens.Radius.landscape, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)

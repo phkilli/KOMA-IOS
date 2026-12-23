@@ -11,7 +11,7 @@
 - **Central State:** `Sources/KomaStore.swift` (`@MainActor final class KomaStore: ObservableObject`, including `MergedContinueWatchingItem` merging on-device watch memory with AniList `CURRENT` anime, and `ServerProfileKind` switching `Home Wi-Fi` vs `Remote / Tailscale` URLs for Seanime & Suwayomi).
 - **Models:** `Sources/Models.swift` (`MediaItem`, `RecommendedMediaItem`, `ScheduleItem`, `MangaDropItem`, `MediaCategory`, `MangaSubFilter`, `TrackStatus`, `SortOption`).
 - **Design System, Theming & Image Caching:**
-  - `Sources/Theme/KomaDesignSystem.swift` (`KomaTokens`, `KomaSurface`, `.komaEditorialCard`, `KomaPressStyle`, `KomaHeroBanner`, `KomaPosterCard`, `KomaContinueCard`, `KomaLibraryCell`, `KomaSectionHeader`, `KomaStatusDot`, `KomaShimmerBlock` / skeleton rails).
+  - `Sources/Theme/KomaDesignSystem.swift` (`KomaTokens`, `KomaSurface`, `.komaEditorialCard`, `KomaPressStyle`, `TitleThemePalette` + `TitleThemePaletteCache` for contrast-clamped per-title detail theming, `KomaHeroBanner`, `KomaPosterCard`, `KomaContinueCard`, `KomaLibraryCell`, `KomaSectionHeader`, `KomaStatusDot`, `KomaShimmerBlock` / skeleton rails).
   - `Sources/GlassTheme.swift` (`ImageCacheManager` memory + disk cache in `Caches/KomaImageCache` with off-main-thread `CGImageSource` downsampling + `preparingForDisplay()` for 120Hz ProMotion, `CachedAsyncImage`, 120Hz-safe `AmbientGlassBackground`, `LiquidGlassCard`, swipe-down `QuickTrackPill`).
 - **Themes & Extras:** `Sources/KomaExtras.swift` (8 themes including icon-matching `Prism Glass` and `Prism Frost`, `OfflineLibraryCache`, `StreakManager`, `UndoSnapshot` + `komaUndoBanner`, `WatchReadLauncher`, `KomaStudioSheet`, `StatsDashboardSheet`, `PickForMeSheet`, `DiscoverService`).
 - **APIs & Services:**
