@@ -384,6 +384,33 @@ struct KomaSkeletonEpisodeList: View {
     }
 }
 
+// MARK: - Responsive iPad / iPhone Layout Helper
+enum KomaLayout {
+    static var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    static func adaptivePosterColumns(for availableWidth: CGFloat) -> [GridItem] {
+        guard isPad else {
+            return [
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14)
+            ]
+        }
+        let count: Int
+        if availableWidth >= 1200 {
+            count = 6
+        } else if availableWidth >= 960 {
+            count = 5
+        } else if availableWidth >= 700 {
+            count = 4
+        } else {
+            count = 3
+        }
+        return Array(repeating: GridItem(.flexible(), spacing: 14), count: count)
+    }
+}
+
 // MARK: - Editorial Hero Showcase Banner
 struct KomaHeroBanner: View {
     let item: MediaItem
@@ -397,9 +424,10 @@ struct KomaHeroBanner: View {
     @EnvironmentObject var store: KomaStore
 
     var body: some View {
+        let isPad = KomaLayout.isPad
         ZStack(alignment: .bottomLeading) {
             PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: KomaTokens.Radius.hero)
-                .frame(height: 310)
+                .frame(height: isPad ? 360 : 310)
                 .frame(maxWidth: .infinity)
                 .clipped()
 
@@ -413,6 +441,19 @@ struct KomaHeroBanner: View {
                 endPoint: .bottom
             )
             .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
+
+            if isPad {
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.75),
+                        Color.black.opacity(0.28),
+                        Color.clear
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
+            }
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
@@ -447,9 +488,10 @@ struct KomaHeroBanner: View {
                 }
 
                 Text(item.title)
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .font(.system(size: isPad ? 30 : 24, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .lineLimit(2)
+                    .frame(maxWidth: isPad ? 540 : .infinity, alignment: .leading)
 
                 if let subtitleInfo, !subtitleInfo.isEmpty {
                     Text(subtitleInfo)

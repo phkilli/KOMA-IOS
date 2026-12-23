@@ -24,9 +24,10 @@ struct AnimeHubView: View {
     @State private var askPlayProvider: String = ""
     @State private var askPlayDub: Bool = false
     @State private var showAskPlayerDialog = false
+    @State private var containerWidth: CGFloat = 390
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+        KomaLayout.adaptivePosterColumns(for: containerWidth)
     }
 
     private var continueWatching: [MergedContinueWatchingItem] {
@@ -145,6 +146,13 @@ struct AnimeHubView: View {
                         await store.loadDiscoverIfNeeded(force: true)
                     }.value
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                    }
+                )
 
                 if isLaunchingPlayer {
                     Color.black.opacity(0.38).ignoresSafeArea()
@@ -641,9 +649,10 @@ struct MangaHubView: View {
     @State private var readerContext: ReaderLaunchContext?
     @State private var detailToOpen: MediaItem?
     @State private var isLaunchingReader = false
+    @State private var containerWidth: CGFloat = 390
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+        KomaLayout.adaptivePosterColumns(for: containerWidth)
     }
 
     private var continueReading: [MediaItem] {
@@ -734,6 +743,13 @@ struct MangaHubView: View {
                         await store.loadDiscoverIfNeeded(force: true)
                     }.value
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                    }
+                )
 
                 if isLaunchingReader {
                     Color.black.opacity(0.38).ignoresSafeArea()

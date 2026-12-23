@@ -20,17 +20,63 @@ enum KomaTab: String, CaseIterable, Identifiable {
     }
 }
 
+private enum IPadDestination: String, CaseIterable, Identifiable {
+    case home = "Home"
+    case library = "Library"
+    case anime = "Anime"
+    case manga = "Manga"
+    case schedule = "Schedule"
+    case search = "Search"
+    case settings = "Settings"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .home: return "house.fill"
+        case .library: return "books.vertical.fill"
+        case .anime: return "play.tv.fill"
+        case .manga: return "book.closed.fill"
+        case .schedule: return "calendar"
+        case .search: return "magnifyingglass"
+        case .settings: return "gearshape.fill"
+        }
+    }
+}
+
 struct RootTabView: View {
     @EnvironmentObject var store: KomaStore
     @State private var selectedTab: KomaTab = .home
+    @State private var iPadDestination: IPadDestination = .home
+    @State private var isSidebarCollapsed = false
+    @State private var showPortraitDrawer = false
     @State private var presentedQuickItem: MediaItem?
     @State private var showSettings = false
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
+        Group {
+            if KomaLayout.isPad {
+                iPadShell
+            } else {
+                iPhoneShell
+            }
+        }
+        .sheet(item: $presentedQuickItem) { item in
+            NavigationStack {
+                MediaDetailView(item: item)
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                SettingsView()
+            }
+        }
+    }
+
+    // MARK: - iPhone Shell (Unchanged)
+    private var iPhoneShell: some View {
         ZStack(alignment: .bottom) {
-            // Active Tab Content
             Group {
                 switch selectedTab {
                 case .home:
@@ -57,84 +103,409 @@ struct RootTabView: View {
             .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.unreachableServers)
             .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.offlineBannerDismissed)
 
-            // Floating Liquid Glass Dock (Quick-Track Pill + Tab Bar)
             VStack(spacing: 10) {
-                if let pending = store.pendingExternalMark {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Mark Ep. \(pending.episodeNumber) watched?")
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                            Text(pending.item.title)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        Button("Mark Watched") {
-                            let target = pending
-                            store.pendingExternalMark = nil
-                            Task {
-                                await store.completeAnimeEpisode(item: target.item, episodeNumber: target.episodeNumber)
-                            }
-                        }
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(store.selectedTheme.accentGradient, in: Capsule())
-                        .foregroundStyle(.white)
-                        .buttonStyle(.plain)
-
-                        Button {
-                            store.pendingExternalMark = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .padding(6)
-                                .background(Color.primary.opacity(0.1), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 20)
-                    .padding(.horizontal, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let quickItem = store.quickTrackItem {
-                    QuickTrackPill(
-                        item: quickItem,
-                        onTapCard: { presentedQuickItem = quickItem },
-                        onIncrement: {
-                            Task { await store.quickIncrement(quickItem) }
-                        }
-                    )
-                }
-
+                floatingStatusPills(showQuickTrack: true)
                 floatingGlassTabBar
             }
             .padding(.bottom, 6)
         }
-        .sheet(item: $presentedQuickItem) { item in
-            NavigationStack {
-                MediaDetailView(item: item)
+    }
+
+    // MARK: - Native iPadOS Adaptive Shell (Landscape Sidebar / Portrait Top Pill + Drawer)
+    private var iPadShell: some View {
+        GeometryReader { geo in
+            let isLandscapeSidebar = geo.size.width >= 900 && geo.size.width > geo.size.height
+
+            ZStack(alignment: .leading) {
+                HStack(spacing: 0) {
+                    if isLandscapeSidebar && !isSidebarCollapsed {
+                        iPadSidebar
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
+
+                    ZStack(alignment: .bottom) {
+                        iPadContentView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        VStack(spacing: 10) {
+                            floatingStatusPills(showQuickTrack: iPadDestination != .settings)
+                        }
+                        .padding(.bottom, 14)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        VStack(spacing: 8) {
+                            if !isLandscapeSidebar {
+                                iPadPortraitTopBar
+                                    .padding(.top, 6)
+                                    .padding(.horizontal, 16)
+                            } else if isSidebarCollapsed {
+                                HStack {
+                                    Button {
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+                                            isSidebarCollapsed = false
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "sidebar.left")
+                                            Text("KOMA")
+                                                .font(.caption.weight(.black))
+                                                .tracking(2)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .liquidGlass(cornerRadius: 20)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Spacer()
+                                }
+                                .padding(.top, 8)
+                                .padding(.horizontal, 16)
+                            }
+
+                            if !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
+                                tailscaleOfflineBanner
+                                    .padding(.horizontal, 16)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+                        }
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: isLandscapeSidebar)
+                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: isSidebarCollapsed)
+                .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.unreachableServers)
+                .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.offlineBannerDismissed)
+
+                if !isLandscapeSidebar && showPortraitDrawer {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                showPortraitDrawer = false
+                            }
+                        }
+
+                    iPadSidebar
+                        .shadow(color: .black.opacity(0.32), radius: 24, x: 8, y: 0)
+                        .transition(.move(edge: .leading))
+                        .zIndex(20)
+                }
+            }
+            .onChange(of: showSettings) { _, newValue in
+                if newValue {
+                    showSettings = false
+                    iPadDestination = .settings
+                }
             }
         }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                SettingsView()
+    }
+
+    @ViewBuilder
+    private var iPadContentView: some View {
+        let topPad: CGFloat = 56
+        Group {
+            switch iPadDestination {
+            case .home:
+                HomeView(showSettings: $showSettings)
+            case .library:
+                LibraryView(showSettings: $showSettings)
+            case .anime:
+                AnimeHubView(showSettings: $showSettings)
+            case .manga:
+                MangaHubView(showSettings: $showSettings)
+            case .schedule:
+                ScheduleView(showSettings: $showSettings)
+            case .search:
+                SearchView(showSettings: $showSettings)
+            case .settings:
+                NavigationStack {
+                    SettingsView()
+                }
             }
+        }
+        .safeAreaInset(edge: .top) {
+            Color.clear.frame(height: showPortraitDrawer ? 0 : topPad)
+        }
+    }
+
+    private var iPadSidebar: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("コマ")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .tracking(4)
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                    Text("KOMA")
+                        .font(.system(size: 22, weight: .black, design: .rounded))
+                        .tracking(4)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        if showPortraitDrawer {
+                            showPortraitDrawer = false
+                        } else {
+                            isSidebarCollapsed = true
+                        }
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 6) {
+                    ForEach(IPadDestination.allCases) { dest in
+                        let selected = iPadDestination == dest
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                iPadDestination = dest
+                                showPortraitDrawer = false
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: dest.icon)
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 22)
+                                Text(dest.rawValue)
+                                    .font(.subheadline.weight(selected ? .bold : .semibold))
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(
+                                Group {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(store.selectedTheme.accentGradient)
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(Color.clear)
+                                    }
+                                }
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(serverHealthColor)
+                        .frame(width: 8, height: 8)
+                    Text(serverHealthLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    store.showNSFWContent.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: store.showNSFWContent ? "18.circle.fill" : "eye.slash")
+                            .font(.caption.weight(.bold))
+                        Text(store.showNSFWContent ? "NSFW: Shown" : "NSFW: Hidden")
+                            .font(.caption.weight(.bold))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        store.showNSFWContent
+                            ? Color.red.opacity(0.20)
+                            : Color.primary.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .foregroundStyle(store.showNSFWContent ? .red : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(14)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 16)
+        }
+        .frame(width: 248)
+        .frame(maxHeight: .infinity)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(KomaSurface.hairline(for: scheme))
+                .frame(width: 0.5)
+        }
+    }
+
+    private var iPadPortraitTopBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    showPortraitDrawer.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach([IPadDestination.home, .library, .anime, .manga, .schedule, .search], id: \.self) { dest in
+                        let selected = iPadDestination == dest
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                iPadDestination = dest
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: dest.icon)
+                                    .font(.caption.weight(.semibold))
+                                Text(dest.rawValue)
+                                    .font(.caption.weight(.bold))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                selected
+                                    ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                    : AnyShapeStyle(Color.clear),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Button {
+                store.showNSFWContent.toggle()
+            } label: {
+                Image(systemName: store.showNSFWContent ? "18.circle.fill" : "eye.slash")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 32, height: 32)
+                    .background(store.showNSFWContent ? Color.red.opacity(0.18) : Color.primary.opacity(0.08), in: Circle())
+                    .foregroundStyle(store.showNSFWContent ? .red : .secondary)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                iPadDestination = .settings
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 32, height: 32)
+                    .background(iPadDestination == .settings ? store.selectedTheme.accentColor.opacity(0.22) : Color.primary.opacity(0.08), in: Circle())
+                    .foregroundStyle(iPadDestination == .settings ? store.selectedTheme.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .liquidGlass(cornerRadius: 24)
+        .frame(maxWidth: 740)
+    }
+
+    private var serverHealthColor: Color {
+        if !store.unreachableServers.isEmpty { return .orange }
+        if store.suwayomiConfig.isConfigured || store.seanimeConfig.isConfigured { return .green }
+        return .gray.opacity(0.55)
+    }
+
+    private var serverHealthLabel: String {
+        if !store.unreachableServers.isEmpty {
+            return "Offline: \(store.unreachableServers.sorted().joined(separator: ", "))"
+        }
+        if store.suwayomiConfig.isConfigured || store.seanimeConfig.isConfigured {
+            return "Servers Connected"
+        }
+        return "No Local Servers"
+    }
+
+    // MARK: - Shared Floating Pills
+    @ViewBuilder
+    private func floatingStatusPills(showQuickTrack: Bool) -> some View {
+        if let pending = store.pendingExternalMark {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mark Ep. \(pending.episodeNumber) watched?")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                    Text(pending.item.title)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("Mark Watched") {
+                    let target = pending
+                    store.pendingExternalMark = nil
+                    Task {
+                        await store.completeAnimeEpisode(item: target.item, episodeNumber: target.episodeNumber)
+                    }
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(store.selectedTheme.accentGradient, in: Capsule())
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+
+                Button {
+                    store.pendingExternalMark = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .padding(6)
+                        .background(Color.primary.opacity(0.1), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlass(cornerRadius: 20)
+            .frame(maxWidth: KomaLayout.isPad ? 480 : .infinity)
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+
+        if let toast = store.toastMessage {
+            Text(toast)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+
+        if showQuickTrack, let quickItem = store.quickTrackItem {
+            QuickTrackPill(
+                item: quickItem,
+                onTapCard: { presentedQuickItem = quickItem },
+                onIncrement: {
+                    Task { await store.quickIncrement(quickItem) }
+                }
+            )
+            .frame(maxWidth: KomaLayout.isPad ? 480 : .infinity)
         }
     }
 
@@ -172,7 +543,6 @@ struct RootTabView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .liquidGlass(cornerRadius: 32)
-        .frame(maxWidth: horizontalSizeClass == .regular ? 520 : .infinity)
         .padding(.horizontal, 18)
     }
 
@@ -224,6 +594,6 @@ struct RootTabView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .liquidGlass(cornerRadius: 18)
-        .frame(maxWidth: horizontalSizeClass == .regular ? 560 : .infinity)
+        .frame(maxWidth: KomaLayout.isPad ? 560 : .infinity)
     }
 }

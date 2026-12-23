@@ -54,6 +54,8 @@ struct MangaReaderView: View {
     @State private var prefetchedChapterPages: [Int: [DirectPage]] = [:]
     @State private var prefetchingChapterIds: Set<Int> = []
     @State private var didApplyInitialPage = false
+    @State private var dualPageSpreadEnabled = true
+    @State private var isLandscapePad = false
 
     init(context: ReaderLaunchContext) {
         self.context = context
@@ -90,61 +92,88 @@ struct MangaReaderView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let landscapePad = KomaLayout.isPad && geo.size.width > geo.size.height
 
-            if isLoadingChapter {
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.2)
-                    Text("Loading Chapter \(activeChapter?.formattedChapterNumber ?? "")...")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            } else if let errorMessage {
-                VStack(spacing: 16) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                    HStack(spacing: 12) {
-                        Button("Retry") {
-                            Task { await loadActiveChapter() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(store.selectedTheme.accentColor)
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-                        Button("Close") {
-                            dismiss()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
+                if isLoadingChapter {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.2)
+                        Text("Loading Chapter \(activeChapter?.formattedChapterNumber ?? "")...")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.8))
                     }
-                }
-            } else if pageCount == 0 {
-                VStack(spacing: 12) {
-                    Text("No pages found for this chapter.")
-                        .foregroundStyle(.white.opacity(0.8))
-                    Button("Close") { dismiss() }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                }
-            } else {
-                readerCanvas
-            }
+                } else if let errorMessage {
+                    VStack(spacing: 16) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        HStack(spacing: 12) {
+                            Button("Retry") {
+                                Task { await loadActiveChapter() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(store.selectedTheme.accentColor)
 
-            if showHUD {
-                hudOverlay
-                    .transition(.opacity)
+                            Button("Close") {
+                                dismiss()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                        }
+                    }
+                } else if pageCount == 0 {
+                    VStack(spacing: 12) {
+                        Text("No pages found for this chapter.")
+                            .foregroundStyle(.white.opacity(0.8))
+                        Button("Close") { dismiss() }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                    }
+                } else {
+                    readerCanvas(isLandscapePad: landscapePad)
+                }
+
+                if showHUD {
+                    hudOverlay
+                        .transition(.opacity)
+                }
+            }
+            .onAppear {
+                isLandscapePad = landscapePad
+            }
+            .onChange(of: geo.size) { _, newSize in
+                isLandscapePad = KomaLayout.isPad && newSize.width > newSize.height
             }
         }
         .statusBarHidden(!showHUD)
         .komaUndoBanner()
+        .focusable()
+        .onKeyPress(.rightArrow) {
+            turnPage(isLeftEdge: false)
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            turnPage(isLeftEdge: true)
+            return .handled
+        }
+        .onKeyPress(.space) {
+            turnPage(isLeftEdge: readerMode == .pagedRTL)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -177,8 +206,28 @@ struct MangaReaderView: View {
     }
 
     // MARK: - Reader Canvas
+    private func isWideSpreadPage(_ index: Int) -> Bool {
+        guard let img = pageImages[index], img.size.height > 0 else { return false }
+        return img.size.width > img.size.height * 1.15
+    }
+
+    private func buildPageSpreads() -> [[Int]] {
+        var spreads: [[Int]] = []
+        var i = 0
+        while i < pageCount {
+            if isWideSpreadPage(i) || i + 1 >= pageCount || isWideSpreadPage(i + 1) {
+                spreads.append([i])
+                i += 1
+            } else {
+                spreads.append([i, i + 1])
+                i += 2
+            }
+        }
+        return spreads
+    }
+
     @ViewBuilder
-    private var readerCanvas: some View {
+    private func readerCanvas(isLandscapePad: Bool) -> some View {
         if readerMode == .webtoon {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) {
@@ -203,6 +252,57 @@ struct MangaReaderView: View {
                     showHUD.toggle()
                 }
             }
+        } else if isLandscapePad && dualPageSpreadEnabled {
+            let spreads = buildPageSpreads()
+            let spreadSelection = Binding<Int>(
+                get: {
+                    spreads.firstIndex(where: { $0.contains(currentPage) }) ?? 0
+                },
+                set: { newSpreadIdx in
+                    guard spreads.indices.contains(newSpreadIdx),
+                          let firstPage = spreads[newSpreadIdx].first else { return }
+                    currentPage = firstPage
+                }
+            )
+            TabView(selection: spreadSelection) {
+                ForEach(spreads.indices, id: \.self) { spreadIdx in
+                    let pages = spreads[spreadIdx]
+                    ReaderDualSpreadPage(
+                        pageIndices: pages,
+                        pageImages: pageImages,
+                        failedPages: failedPages,
+                        isRTL: readerMode == .pagedRTL,
+                        onRetry: { idx in
+                            failedPages.remove(idx)
+                            ensurePageLoaded(index: idx)
+                        },
+                        onTapCenter: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showHUD.toggle()
+                            }
+                        },
+                        onTapLeftEdge: {
+                            turnPage(isLeftEdge: true)
+                        },
+                        onTapRightEdge: {
+                            turnPage(isLeftEdge: false)
+                        }
+                    )
+                    .tag(spreadIdx)
+                    .onAppear {
+                        for p in pages {
+                            ensurePageLoaded(index: p)
+                            prefetchAround(index: p)
+                        }
+                        if pages.contains(where: { $0 >= pageCount - 1 }) {
+                            markCurrentChapterComplete()
+                        }
+                    }
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .environment(\.layoutDirection, readerMode == .pagedRTL ? .rightToLeft : .leftToRight)
+            .ignoresSafeArea()
         } else {
             TabView(selection: $currentPage) {
                 ForEach(0..<pageCount, id: \.self) { index in
@@ -405,6 +505,17 @@ struct MangaReaderView: View {
                             Label(
                                 mode.rawValue,
                                 systemImage: readerMode == mode ? "checkmark" : mode.icon
+                            )
+                        }
+                    }
+                    if KomaLayout.isPad && readerMode != .webtoon {
+                        Divider()
+                        Button {
+                            dualPageSpreadEnabled.toggle()
+                        } label: {
+                            Label(
+                                "Dual-Page Spread",
+                                systemImage: dualPageSpreadEnabled ? "checkmark" : "rectangle.split.2x1"
                             )
                         }
                     }
@@ -716,16 +827,41 @@ struct MangaReaderView: View {
             goForward = !isLeftEdge
         }
 
+        let step: Int
+        if isLandscapePad && dualPageSpreadEnabled && readerMode != .webtoon {
+            let spreads = buildPageSpreads()
+            if let currentSpreadIdx = spreads.firstIndex(where: { $0.contains(currentPage) }) {
+                let targetSpreadIdx = goForward ? currentSpreadIdx + 1 : currentSpreadIdx - 1
+                if spreads.indices.contains(targetSpreadIdx), let targetPage = spreads[targetSpreadIdx].first {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        currentPage = targetPage
+                    }
+                }
+                return
+            }
+            step = 2
+        } else {
+            step = 1
+        }
+
         if goForward {
-            if currentPage + 1 < pageCount {
+            if currentPage + step < pageCount {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    currentPage += 1
+                    currentPage += step
+                }
+            } else if currentPage + 1 < pageCount {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    currentPage = pageCount - 1
                 }
             }
         } else {
-            if currentPage > 0 {
+            if currentPage - step >= 0 {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    currentPage -= 1
+                    currentPage -= step
+                }
+            } else if currentPage > 0 {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    currentPage = 0
                 }
             }
         }
@@ -794,6 +930,80 @@ private struct ReaderZoomablePage: View {
             .onTapGesture(count: 2) {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                     scale = scale > 1.05 ? 1.0 : 2.2
+                }
+            }
+            .onTapGesture { location in
+                let width = max(geo.size.width, 1)
+                let relX = location.x / width
+                if relX < 0.25 {
+                    onTapLeftEdge()
+                } else if relX > 0.75 {
+                    onTapRightEdge()
+                } else {
+                    onTapCenter()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - iPad Landscape Dual-Page Spread Cell
+private struct ReaderDualSpreadPage: View {
+    let pageIndices: [Int]
+    let pageImages: [Int: UIImage]
+    let failedPages: Set<Int>
+    let isRTL: Bool
+    let onRetry: (Int) -> Void
+    let onTapCenter: () -> Void
+    let onTapLeftEdge: () -> Void
+    let onTapRightEdge: () -> Void
+
+    @State private var scale: CGFloat = 1.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let orderedIndices: [Int] = {
+                guard pageIndices.count == 2 else { return pageIndices }
+                return isRTL ? [pageIndices[1], pageIndices[0]] : pageIndices
+            }()
+
+            ZStack {
+                Color.black
+
+                HStack(spacing: 2) {
+                    ForEach(orderedIndices, id: \.self) { idx in
+                        if let img = pageImages[idx] {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: geo.size.height)
+                        } else if failedPages.contains(idx) {
+                            VStack(spacing: 10) {
+                                Text("Failed page \(idx + 1)")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.8))
+                                Button("Retry") { onRetry(idx) }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: geo.size.height)
+                        } else {
+                            VStack(spacing: 8) {
+                                ProgressView().tint(.white)
+                                Text("Page \(idx + 1)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.6))
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: geo.size.height)
+                        }
+                    }
+                }
+                .scaleEffect(scale)
+                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: scale)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    scale = scale > 1.05 ? 1.0 : 2.0
                 }
             }
             .onTapGesture { location in

@@ -177,8 +177,16 @@ struct ScheduleView: View {
                         .padding(.horizontal, 16)
 
                     VStack(spacing: 10) {
-                        ForEach(drops) { drop in
-                            mangaDropRow(drop)
+                        if KomaLayout.isPad {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 10) {
+                                ForEach(drops) { drop in
+                                    mangaDropRow(drop)
+                                }
+                            }
+                        } else {
+                            ForEach(drops) { drop in
+                                mangaDropRow(drop)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -334,8 +342,16 @@ struct ScheduleView: View {
                 .padding(.horizontal, 16)
 
             VStack(spacing: 10) {
-                ForEach(entries) { entry in
-                    scheduleRow(entry)
+                if KomaLayout.isPad {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 10) {
+                        ForEach(entries) { entry in
+                            scheduleRow(entry)
+                        }
+                    }
+                } else {
+                    ForEach(entries) { entry in
+                        scheduleRow(entry)
+                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -608,6 +624,8 @@ struct SearchView: View {
         }
         .padding(13)
         .komaEditorialCard(cornerRadius: 16)
+        .frame(maxWidth: KomaLayout.isPad ? 720 : .infinity)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
     }
 
@@ -758,7 +776,10 @@ struct SearchView: View {
         } else {
             VStack(alignment: .leading, spacing: 16) {
                 if !store.displayedAnnotatedSearchResults.isEmpty {
-                    LazyVStack(spacing: 12) {
+                    let cols = KomaLayout.isPad
+                        ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+                        : [GridItem(.flexible(), spacing: 12)]
+                    LazyVGrid(columns: cols, spacing: 12) {
                         ForEach(store.displayedAnnotatedSearchResults) { entry in
                             searchResultRow(entry.item, badge: entry.badge)
                         }
@@ -789,7 +810,10 @@ struct SearchView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 16)
                         } else {
-                            LazyVStack(spacing: 10) {
+                            let cols = KomaLayout.isPad
+                                ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+                                : [GridItem(.flexible(), spacing: 12)]
+                            LazyVGrid(columns: cols, spacing: 10) {
                                 ForEach(store.directSearchResults, id: \.uniqueKey) { result in
                                     directSearchRow(result)
                                 }
@@ -822,7 +846,10 @@ struct SearchView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 16)
                         } else {
-                            LazyVStack(spacing: 10) {
+                            let cols = KomaLayout.isPad
+                                ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+                                : [GridItem(.flexible(), spacing: 12)]
+                            LazyVGrid(columns: cols, spacing: 10) {
                                 ForEach(store.suwayomiSearchResults) { manga in
                                     suwayomiSearchRow(manga)
                                 }

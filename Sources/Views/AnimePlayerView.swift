@@ -699,7 +699,8 @@ struct AnimePlayerView: View {
 
     // MARK: - Frosted Cinema HUD
     private var cinemaHUD: some View {
-        VStack(spacing: 0) {
+        let isPad = KomaLayout.isPad
+        return VStack(spacing: 0) {
             // Top Bar
             HStack(spacing: 10) {
                 Button {
@@ -876,8 +877,8 @@ struct AnimePlayerView: View {
                         .foregroundStyle(.white)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.horizontal, isPad ? 28 : 16)
+            .padding(.top, isPad ? 16 : 12)
             .padding(.bottom, 18)
             .background(
                 LinearGradient(

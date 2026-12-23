@@ -15,62 +15,67 @@ struct KomaLaunchOverlayView: View {
     var body: some View {
         let accent = store.selectedTheme.accentColor
         let secondary = store.selectedTheme.secondaryColor
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
 
         ZStack {
             Self.baseColor.ignoresSafeArea()
 
             // Animated Aurora Backdrop (Locked 120Hz ProMotion)
-            TimelineView(.animation(paused: reduceMotion || coordinator.isExiting)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                ZStack {
-                    RadialGradient(
-                        colors: [accent.opacity(0.32), Color.clear],
-                        center: UnitPoint(
-                            x: 0.25 + 0.12 * sin(t * 0.7),
-                            y: 0.28 + 0.10 * cos(t * 0.6)
-                        ),
-                        startRadius: 20,
-                        endRadius: 380
-                    )
+            GeometryReader { geo in
+                let maxDim = max(geo.size.width, geo.size.height)
+                TimelineView(.animation(paused: reduceMotion || coordinator.isExiting)) { timeline in
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    ZStack {
+                        RadialGradient(
+                            colors: [accent.opacity(0.32), Color.clear],
+                            center: UnitPoint(
+                                x: 0.25 + 0.12 * sin(t * 0.7),
+                                y: 0.28 + 0.10 * cos(t * 0.6)
+                            ),
+                            startRadius: 20,
+                            endRadius: max(380, maxDim * 0.58)
+                        )
 
-                    RadialGradient(
-                        colors: [secondary.opacity(0.24), Color.clear],
-                        center: UnitPoint(
-                            x: 0.78 + 0.10 * cos(t * 0.55),
-                            y: 0.68 + 0.12 * sin(t * 0.65)
-                        ),
-                        startRadius: 20,
-                        endRadius: 340
-                    )
+                        RadialGradient(
+                            colors: [secondary.opacity(0.24), Color.clear],
+                            center: UnitPoint(
+                                x: 0.78 + 0.10 * cos(t * 0.55),
+                                y: 0.68 + 0.12 * sin(t * 0.65)
+                            ),
+                            startRadius: 20,
+                            endRadius: max(340, maxDim * 0.54)
+                        )
 
-                    if !reduceMotion {
-                        Canvas { context, size in
-                            for p in particles {
-                                let cycle = (t * p.speed + p.phase).truncatingRemainder(dividingBy: 1.0)
-                                let y = size.height * (1.08 - cycle * 1.18)
-                                let x = size.width * p.xRatio + sin(t * p.driftFreq + p.phase * 6.28) * 18
-                                let alpha = sin(cycle * .pi) * p.maxOpacity
-                                let rect = CGRect(x: x, y: y, width: p.size, height: p.size)
-                                context.opacity = max(0, alpha)
-                                context.fill(
-                                    Circle().path(in: rect),
-                                    with: .color(p.useSecondary ? secondary : accent)
-                                )
+                        if !reduceMotion {
+                            Canvas { context, size in
+                                for p in particles {
+                                    let cycle = (t * p.speed + p.phase).truncatingRemainder(dividingBy: 1.0)
+                                    let y = size.height * (1.08 - cycle * 1.18)
+                                    let x = size.width * p.xRatio + sin(t * p.driftFreq + p.phase * 6.28) * 18
+                                    let alpha = sin(cycle * .pi) * p.maxOpacity
+                                    let rect = CGRect(x: x, y: y, width: p.size, height: p.size)
+                                    context.opacity = max(0, alpha)
+                                    context.fill(
+                                        Circle().path(in: rect),
+                                        with: .color(p.useSecondary ? secondary : accent)
+                                    )
+                                }
                             }
                         }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
-                .ignoresSafeArea()
             }
+            .ignoresSafeArea()
 
             // Centerpiece Wordmark & Diagonal Sheen
-            VStack(spacing: 8) {
+            VStack(spacing: isPad ? 10 : 8) {
                 Text("コマ")
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .tracking(10)
+                    .font(.system(size: isPad ? 19 : 16, weight: .bold, design: .rounded))
+                    .tracking(isPad ? 12 : 10)
                     .foregroundStyle(accent.opacity(0.75))
 
-                wordmarkWithSheen(accent: accent)
+                wordmarkWithSheen(accent: accent, isPad: isPad)
                     .shadow(color: accent.opacity(0.45), radius: 22, x: 0, y: 0)
             }
             .scaleEffect(logoAppeared ? 1.0 : 0.92)
@@ -127,10 +132,10 @@ struct KomaLaunchOverlayView: View {
         }
     }
 
-    private func wordmarkWithSheen(accent: Color) -> some View {
+    private func wordmarkWithSheen(accent: Color, isPad: Bool) -> some View {
         let baseText = Text("KOMA")
-            .font(.system(size: 48, weight: .black, design: .rounded))
-            .tracking(12)
+            .font(.system(size: isPad ? 62 : 48, weight: .black, design: .rounded))
+            .tracking(isPad ? 15 : 12)
 
         return baseText
             .foregroundStyle(

@@ -60,64 +60,72 @@ struct MediaDetailView: View {
     var body: some View {
         let canvasColor = KomaSurface.canvas(for: scheme, theme: store.selectedTheme)
 
-        ZStack {
-            canvasColor.ignoresSafeArea()
+        GeometryReader { geo in
+            let isPadLandscape = KomaLayout.isPad && geo.size.width >= 900 && geo.size.width > geo.size.height
 
-            VStack(spacing: 0) {
-                LinearGradient(
-                    colors: [titlePalette.ambientTint(for: scheme), canvasColor],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 460)
-                Spacer()
-            }
-            .ignoresSafeArea(edges: .top)
+            ZStack {
+                canvasColor.ignoresSafeArea()
 
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 20) {
-                    stretchingHeroHeader(canvasColor: canvasColor)
-
-                    primaryActionBlock
-                        .padding(.horizontal, 16)
-
-                    if showCompletionRatePrompt && score == 0 && !dismissedRatePrompt {
-                        completionRatePromptCard
-                            .padding(.horizontal, 16)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-
-                    if item.category == .anime {
-                        SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
-                            .padding(.horizontal, 16)
-                    }
-
-                    if item.category == .manga {
-                        SuwayomiMangaSection(item: liveItem)
-                            .padding(.horizontal, 16)
-                    }
-
-                    trackingControlsCard
-                        .padding(.horizontal, 16)
-
-                    synopsisAndGenresCard
-                        .padding(.horizontal, 16)
-
-                    if !item.relations.isEmpty {
-                        relationsSection
-                    }
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [titlePalette.ambientTint(for: scheme), canvasColor],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 460)
+                    Spacer()
                 }
-                .frame(maxWidth: horizontalSizeClass == .regular ? 860 : .infinity)
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, 160)
-            }
-            .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea(edges: .top)
 
-            if isLaunchingHeroMedia {
-                Color.black.opacity(0.38).ignoresSafeArea()
-                ProgressView("Preparing playback...")
-                    .padding(18)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                if isPadLandscape {
+                    iPadLandscapeDetailLayout(totalWidth: geo.size.width, canvasColor: canvasColor)
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 20) {
+                            stretchingHeroHeader(canvasColor: canvasColor)
+
+                            primaryActionBlock
+                                .padding(.horizontal, 16)
+
+                            if showCompletionRatePrompt && score == 0 && !dismissedRatePrompt {
+                                completionRatePromptCard
+                                    .padding(.horizontal, 16)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+
+                            if item.category == .anime {
+                                SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
+                                    .padding(.horizontal, 16)
+                            }
+
+                            if item.category == .manga {
+                                SuwayomiMangaSection(item: liveItem)
+                                    .padding(.horizontal, 16)
+                            }
+
+                            trackingControlsCard
+                                .padding(.horizontal, 16)
+
+                            synopsisAndGenresCard
+                                .padding(.horizontal, 16)
+
+                            if !item.relations.isEmpty {
+                                relationsSection
+                            }
+                        }
+                        .frame(maxWidth: horizontalSizeClass == .regular ? 860 : .infinity)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 160)
+                    }
+                    .ignoresSafeArea(edges: .top)
+                }
+
+                if isLaunchingHeroMedia {
+                    Color.black.opacity(0.38).ignoresSafeArea()
+                    ProgressView("Preparing playback...")
+                        .padding(18)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -255,6 +263,98 @@ struct MediaDetailView: View {
                 showCompletionRatePrompt = false
             }
         }
+    }
+
+    // MARK: - iPad Landscape 2-Column Split Detail Layout
+    private func iPadLandscapeDetailLayout(totalWidth: CGFloat, canvasColor: Color) -> some View {
+        let leftWidth = max(300, totalWidth * 0.35)
+        let rightWidth = max(380, totalWidth - leftWidth - 48)
+
+        return HStack(alignment: .top, spacing: 20) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(alignment: .top, spacing: 14) {
+                        PosterImage(urlString: item.coverURL, cornerRadius: KomaTokens.Radius.poster)
+                            .frame(width: 112, height: 164)
+                            .shadow(color: titlePalette.posterGlow, radius: 16, x: 0, y: 6)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(item.badgeText)
+                                .font(.system(size: 9.5, weight: .heavy))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(titlePalette.accent, in: Capsule())
+                                .foregroundStyle(.white)
+
+                            Text(item.title)
+                                .font(.title3.weight(.bold))
+                                .lineLimit(4)
+
+                            if let year = item.year {
+                                Text(String(year))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let avg = item.averageScore, avg > 0 {
+                                Label("\(avg)%", systemImage: "star.fill")
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.yellow)
+                            }
+                            Text("\(status.displayName(for: item.category)) · \(liveItem.progressText)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(titlePalette.accent)
+                        }
+                    }
+
+                    primaryActionBlock
+
+                    if showCompletionRatePrompt && score == 0 && !dismissedRatePrompt {
+                        completionRatePromptCard
+                    }
+
+                    trackingControlsCard
+                }
+                .padding(.top, 12)
+                .padding(.bottom, 120)
+            }
+            .frame(width: leftWidth)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    ZStack(alignment: .bottomLeading) {
+                        PosterImage(urlString: item.bannerURL ?? item.coverURL, cornerRadius: KomaTokens.Radius.hero)
+                            .frame(height: 210)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+
+                        LinearGradient(
+                            colors: [.clear, Color.black.opacity(0.65), canvasColor.opacity(0.95)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
+                    }
+
+                    if item.category == .anime {
+                        SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
+                    }
+
+                    if item.category == .manga {
+                        SuwayomiMangaSection(item: liveItem)
+                    }
+
+                    synopsisAndGenresCard
+
+                    if !item.relations.isEmpty {
+                        relationsSection
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.bottom, 120)
+            }
+            .frame(width: rightWidth)
+        }
+        .padding(.horizontal, 16)
     }
 
     // MARK: - Full-Bleed Stretching Parallax Header (Zero Blur, Pure 120Hz GPU Transform)
@@ -1194,6 +1294,16 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        ZStack {
+            if KomaLayout.isPad {
+                Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+            }
+            settingsForm
+                .frame(maxWidth: KomaLayout.isPad ? 760 : .infinity)
+        }
+    }
+
+    private var settingsForm: some View {
         Form {
             Section {
                 Toggle("Show NSFW Content", isOn: $store.showNSFWContent)

@@ -16,19 +16,29 @@ enum AppConfig {
 @MainActor
 final class OrientationManager: ObservableObject {
     static let shared = OrientationManager()
-    nonisolated(unsafe) static var supportedMask: UIInterfaceOrientationMask = .portrait
+    nonisolated(unsafe) static var supportedMask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
 
     @Published var isLandscape = false
 
     private init() {}
 
     func lockPortrait() {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            Self.supportedMask = .all
+            notifyOrientationUpdate()
+            return
+        }
         Self.supportedMask = .portrait
         isLandscape = false
         applyGeometry(.portrait)
     }
 
     func unlockForVideo(preferLandscape: Bool = true) {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            Self.supportedMask = .all
+            notifyOrientationUpdate()
+            return
+        }
         Self.supportedMask = .allButUpsideDown
         isLandscape = preferLandscape
         if preferLandscape {
@@ -39,6 +49,12 @@ final class OrientationManager: ObservableObject {
     }
 
     func toggleLandscapePortrait() {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            Self.supportedMask = .all
+            isLandscape.toggle()
+            applyGeometry(isLandscape ? .landscapeRight : .portrait)
+            return
+        }
         if isLandscape {
             Self.supportedMask = .allButUpsideDown
             isLandscape = false

@@ -8,6 +8,7 @@ struct HomeView: View {
     @State private var showStats = false
     @State private var showAlerts = false
     @State private var showPickForMe = false
+    @State private var heroDetailItem: MediaItem?
 
     var body: some View {
         NavigationStack {
@@ -25,6 +26,21 @@ struct HomeView: View {
                         if store.auth.aniListToken == nil && store.auth.traktToken == nil && store.library.isEmpty {
                             onboardingCard
                         } else {
+                            if KomaLayout.isPad, let featured = store.filteredItems(status: .current).first {
+                                KomaHeroBanner(
+                                    item: featured,
+                                    eyebrow: "Up Next",
+                                    primaryLabel: featured.quickActionLabel,
+                                    primaryIcon: "plus.circle.fill",
+                                    subtitleInfo: featured.progressText,
+                                    onPrimaryAction: {
+                                        Task { await store.quickIncrement(featured) }
+                                    },
+                                    onOpenDetail: {
+                                        heroDetailItem = featured
+                                    }
+                                )
+                            }
                             activeSection
                             plannedSection
                             completedSection
@@ -37,9 +53,19 @@ struct HomeView: View {
                         await store.refreshAll()
                     }.value
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                    }
+                )
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $heroDetailItem) { item in
+                MediaDetailView(item: item)
+            }
             .sheet(isPresented: $showStudio) {
                 KomaStudioSheet().environmentObject(store)
             }
@@ -240,9 +266,10 @@ struct LibraryView: View {
     @State private var showStats = false
     @State private var showPickForMe = false
     @State private var showDownloads = false
+    @State private var containerWidth: CGFloat = 390
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+        KomaLayout.adaptivePosterColumns(for: containerWidth)
     }
 
     var body: some View {
@@ -268,9 +295,19 @@ struct LibraryView: View {
                         await store.refreshAll()
                     }.value
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                    }
+                )
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $heroDetailItem) { item in
+                MediaDetailView(item: item)
+            }
             .sheet(isPresented: $showStudio) {
                 KomaStudioSheet().environmentObject(store)
             }
