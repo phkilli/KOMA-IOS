@@ -45,6 +45,13 @@ struct SuwayomiManga: Codable, Identifiable, Hashable, Sendable {
     let inLibrary: Bool
     let sourceName: String?
     let chaptersCount: Int?
+    var sourceId: String? = nil
+    var isNsfwSource: Bool = false
+}
+
+enum SuwayomiSourceSearchEvent: Sendable {
+    case progress(completed: Int, total: Int, sourceName: String)
+    case sourceMatches(sourceId: String, sourceName: String, mangas: [SuwayomiManga])
 }
 
 struct SuwayomiChapter: Codable, Identifiable, Hashable, Sendable {
@@ -215,7 +222,7 @@ final class SuwayomiService: Sendable {
         return decoded.data.aboutServer
     }
 
-    func fetchLibraryManga(config: SuwayomiConfig) async throws -> [SuwayomiManga] {
+    func fetchLibraryManga(config: SuwayomiConfig, includeNsfw: Bool = false) async throws -> [SuwayomiManga] {
         let query = """
         query {
           mangas(condition: { inLibrary: true }) {
@@ -224,7 +231,7 @@ final class SuwayomiService: Sendable {
               title
               thumbnailUrl
               inLibrary
-              source { displayName }
+              source { id displayName isNsfw }
               chapters { totalCount }
             }
           }
@@ -232,14 +239,25 @@ final class SuwayomiService: Sendable {
         """
         let data = try await executeGraphQL(config: config, query: query)
         let decoded = try JSONDecoder().decode(SWMangasResponse.self, from: data)
-        return decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+        let mapped = decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+        return includeNsfw ? mapped : mapped.filter { !$0.isNsfwSource }
+    }
+
+    func fetchInstalledSourcesPublic(config: SuwayomiConfig, includeNsfw: Bool = false) async throws -> [SuwayomiSourceInfo] {
+        let nodes = try await fetchInstalledSources(config: config)
+        return nodes
+            .filter { includeNsfw || !$0.isNsfw }
+            .map { SuwayomiSourceInfo(id: $0.id, name: $0.name, displayName: $0.displayName, lang: $0.lang, isNsfw: $0.isNsfw) }
     }
 
     func searchManga(
         config: SuwayomiConfig,
         query searchTerm: String,
         alternativeQueries: [String] = [],
-        preferredLanguages: [String] = ["en", "all", "multi", "ar"]
+        preferredLanguages: [String] = ["en", "all", "multi", "ar"],
+        includeNsfw: Bool = false,
+        prioritySourceIds: [String] = [],
+        excludedSourceIds: Set<String> = []
     ) async throws -> [SuwayomiManga] {
         let rawCandidates = [searchTerm] + alternativeQueries
         var seenNorm = Set<String>()
@@ -253,10 +271,10 @@ final class SuwayomiService: Sendable {
         guard let primaryQuery = uniqueQueries.first else { return [] }
 
         // 1. Check Suwayomi's local DB first (fast and also verifies server connectivity).
-        var localResults = try await searchLocalManga(config: config, query: primaryQuery)
+        var localResults = try await searchLocalManga(config: config, query: primaryQuery, includeNsfw: includeNsfw)
         if uniqueQueries.count > 1 {
             for alt in uniqueQueries.dropFirst().prefix(2) {
-                if let extraLocal = try? await searchLocalManga(config: config, query: alt) {
+                if let extraLocal = try? await searchLocalManga(config: config, query: alt, includeNsfw: includeNsfw) {
                     localResults.append(contentsOf: extraLocal)
                 }
             }
@@ -266,7 +284,10 @@ final class SuwayomiService: Sendable {
         var remoteResults = await searchRemoteSources(
             config: config,
             query: primaryQuery,
-            preferredLanguages: preferredLanguages
+            preferredLanguages: preferredLanguages,
+            includeNsfw: includeNsfw,
+            prioritySourceIds: prioritySourceIds,
+            excludedSourceIds: excludedSourceIds
         )
 
         // If primary query (e.g. English) had no exact/prefix hit, try the Romaji/alternate title remotely.
@@ -275,7 +296,10 @@ final class SuwayomiService: Sendable {
             let altRemote = await searchRemoteSources(
                 config: config,
                 query: altQuery,
-                preferredLanguages: preferredLanguages
+                preferredLanguages: preferredLanguages,
+                includeNsfw: includeNsfw,
+                prioritySourceIds: prioritySourceIds,
+                excludedSourceIds: excludedSourceIds
             )
             remoteResults.append(contentsOf: altRemote)
         }
@@ -283,6 +307,7 @@ final class SuwayomiService: Sendable {
         // 3. Merge and deduplicate by manga ID, preserving library state and richer metadata.
         var mergedById: [Int: SuwayomiManga] = [:]
         for manga in localResults + remoteResults {
+            if !includeNsfw && manga.isNsfwSource { continue }
             if let existing = mergedById[manga.id] {
                 let bestChapters: Int?
                 if let a = existing.chaptersCount, let b = manga.chaptersCount {
@@ -296,7 +321,9 @@ final class SuwayomiService: Sendable {
                     thumbnailUrl: existing.thumbnailUrl ?? manga.thumbnailUrl,
                     inLibrary: existing.inLibrary || manga.inLibrary,
                     sourceName: existing.sourceName ?? manga.sourceName,
-                    chaptersCount: bestChapters
+                    chaptersCount: bestChapters,
+                    sourceId: existing.sourceId ?? manga.sourceId,
+                    isNsfwSource: existing.isNsfwSource || manga.isNsfwSource
                 )
             } else {
                 mergedById[manga.id] = manga
@@ -304,6 +331,108 @@ final class SuwayomiService: Sendable {
         }
 
         return rankSearchResults(Array(mergedById.values), for: uniqueQueries)
+    }
+
+    func searchSourcesStreaming(
+        config: SuwayomiConfig,
+        query searchTerm: String,
+        alternativeQueries: [String] = [],
+        preferredLanguages: [String] = ["en", "all", "multi", "ar"],
+        includeNsfw: Bool = false,
+        prioritySourceIds: [String] = [],
+        excludedSourceIds: Set<String> = []
+    ) -> AsyncStream<SuwayomiSourceSearchEvent> {
+        let rawCandidates = [searchTerm] + alternativeQueries
+        var seenNorm = Set<String>()
+        var uniqueQueries: [String] = []
+        for candidate in rawCandidates {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = normalizeTitle(trimmed)
+            guard !trimmed.isEmpty, !norm.isEmpty, seenNorm.insert(norm).inserted else { continue }
+            uniqueQueries.append(trimmed)
+        }
+
+        return AsyncStream { continuation in
+            let task = Task {
+                guard let primaryQuery = uniqueQueries.first, config.isConfigured else {
+                    continuation.finish()
+                    return
+                }
+
+                // Yield local DB matches immediately if any
+                if let local = try? await self.searchLocalManga(config: config, query: primaryQuery, includeNsfw: includeNsfw),
+                   !local.isEmpty {
+                    let grouped = Dictionary(grouping: local) { $0.sourceId ?? "local" }
+                    for (srcId, items) in grouped {
+                        let name = items.first?.sourceName ?? "Library"
+                        continuation.yield(.sourceMatches(sourceId: srcId, sourceName: name, mangas: items))
+                    }
+                }
+
+                guard let allSources = try? await self.fetchInstalledSources(config: config), !allSources.isEmpty else {
+                    continuation.finish()
+                    return
+                }
+
+                let targetSources = await self.selectTargetSources(
+                    from: allSources,
+                    preferredLanguages: preferredLanguages,
+                    includeNsfw: includeNsfw,
+                    prioritySourceIds: prioritySourceIds,
+                    excludedSourceIds: excludedSourceIds,
+                    limit: 28
+                )
+
+                guard !targetSources.isEmpty else {
+                    continuation.finish()
+                    return
+                }
+
+                let total = targetSources.count
+                let maxConcurrent = 3
+                let altQuery = uniqueQueries.dropFirst().first
+                var completed = 0
+
+                await withTaskGroup(of: (SWSourceItem, [SuwayomiManga]).self) { group in
+                    var iterator = targetSources.makeIterator()
+
+                    func enqueueNext() {
+                        guard !Task.isCancelled, let src = iterator.next() else { return }
+                        group.addTask {
+                            var hits = await self.searchSingleSource(config: config, source: src, query: primaryQuery, timeout: 7)
+                            if hits.isEmpty, let altQuery, !Task.isCancelled {
+                                hits = await self.searchSingleSource(config: config, source: src, query: altQuery, timeout: 7)
+                            }
+                            return (src, hits)
+                        }
+                    }
+
+                    for _ in 0..<min(maxConcurrent, total) {
+                        enqueueNext()
+                    }
+
+                    for await (src, hits) in group {
+                        if Task.isCancelled {
+                            group.cancelAll()
+                            break
+                        }
+                        completed += 1
+                        let srcName = src.displayName ?? src.name
+                        if !hits.isEmpty {
+                            continuation.yield(.sourceMatches(sourceId: src.id, sourceName: srcName, mangas: hits))
+                        }
+                        continuation.yield(.progress(completed: completed, total: total, sourceName: srcName))
+                        enqueueNext()
+                    }
+                }
+
+                continuation.finish()
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     // MARK: - Repo & Extension Management
@@ -538,7 +667,7 @@ final class SuwayomiService: Sendable {
 
     // MARK: - Private Search & Chapter Helpers
 
-    private func searchLocalManga(config: SuwayomiConfig, query searchTerm: String) async throws -> [SuwayomiManga] {
+    private func searchLocalManga(config: SuwayomiConfig, query searchTerm: String, includeNsfw: Bool = false) async throws -> [SuwayomiManga] {
         let gql = """
         query ($q: String!) {
           mangas(filter: { title: { includesInsensitive: $q } }) {
@@ -547,7 +676,7 @@ final class SuwayomiService: Sendable {
               title
               thumbnailUrl
               inLibrary
-              source { displayName }
+              source { id displayName isNsfw }
               chapters { totalCount }
             }
           }
@@ -555,7 +684,8 @@ final class SuwayomiService: Sendable {
         """
         let data = try await executeGraphQL(config: config, query: gql, variables: ["q": searchTerm])
         let decoded = try JSONDecoder().decode(SWMangasResponse.self, from: data)
-        return decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+        let mapped = decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
+        return includeNsfw ? mapped : mapped.filter { !$0.isNsfwSource }
     }
 
     private func fetchInstalledSources(config: SuwayomiConfig) async throws -> [SWSourceItem] {
@@ -577,22 +707,27 @@ final class SuwayomiService: Sendable {
         return decoded.data.sources.nodes.filter { $0.id != "0" }
     }
 
-    private func searchRemoteSources(
-        config: SuwayomiConfig,
-        query searchTerm: String,
-        preferredLanguages: [String]
-    ) async -> [SuwayomiManga] {
-        guard let allSources = try? await fetchInstalledSources(config: config), !allSources.isEmpty else {
-            return []
+    private func selectTargetSources(
+        from allSources: [SWSourceItem],
+        preferredLanguages: [String],
+        includeNsfw: Bool,
+        prioritySourceIds: [String],
+        excludedSourceIds: Set<String>,
+        limit: Int = 20
+    ) async -> [SWSourceItem] {
+        let safeFiltered = allSources.filter { src in
+            if !includeNsfw && src.isNsfw { return false }
+            if excludedSourceIds.contains(src.id) { return false }
+            return true
         }
 
         let langSet = Set(preferredLanguages.map { $0.lowercased() }.filter { !$0.isEmpty })
         let langFiltered: [SWSourceItem]
         if langSet.isEmpty {
-            langFiltered = allSources
+            langFiltered = safeFiltered
         } else {
-            let matching = allSources.filter { langSet.contains($0.lang.lowercased()) }
-            langFiltered = matching.isEmpty ? allSources : matching
+            let matching = safeFiltered.filter { langSet.contains($0.lang.lowercased()) }
+            langFiltered = matching.isEmpty ? safeFiltered : matching
         }
 
         // Skip sources that already failed during this app session so dead extensions never stall searches.
@@ -603,9 +738,39 @@ final class SuwayomiService: Sendable {
                 healthySources.append(src)
             }
         }
-        let targetSources = Array((healthySources.isEmpty ? langFiltered : healthySources).prefix(20))
+        let pool = healthySources.isEmpty ? langFiltered : healthySources
+        let priorityOrder = Dictionary(uniqueKeysWithValues: prioritySourceIds.enumerated().map { ($1, $0) })
+        let sorted = pool.sorted { lhs, rhs in
+            let lPri = priorityOrder[lhs.id] ?? Int.max
+            let rPri = priorityOrder[rhs.id] ?? Int.max
+            if lPri != rPri { return lPri < rPri }
+            return (lhs.displayName ?? lhs.name).localizedCaseInsensitiveCompare(rhs.displayName ?? rhs.name) == .orderedAscending
+        }
+        return Array(sorted.prefix(limit))
+    }
 
-        let maxConcurrent = 6
+    private func searchRemoteSources(
+        config: SuwayomiConfig,
+        query searchTerm: String,
+        preferredLanguages: [String],
+        includeNsfw: Bool = false,
+        prioritySourceIds: [String] = [],
+        excludedSourceIds: Set<String> = []
+    ) async -> [SuwayomiManga] {
+        guard let allSources = try? await fetchInstalledSources(config: config), !allSources.isEmpty else {
+            return []
+        }
+
+        let targetSources = await selectTargetSources(
+            from: allSources,
+            preferredLanguages: preferredLanguages,
+            includeNsfw: includeNsfw,
+            prioritySourceIds: prioritySourceIds,
+            excludedSourceIds: excludedSourceIds,
+            limit: 20
+        )
+
+        let maxConcurrent = 3
         var results: [SuwayomiManga] = []
 
         await withTaskGroup(of: [SuwayomiManga].self) { group in
@@ -614,7 +779,7 @@ final class SuwayomiService: Sendable {
             for _ in 0..<min(maxConcurrent, targetSources.count) {
                 if let source = iterator.next() {
                     group.addTask {
-                        await self.searchSingleSource(config: config, source: source, query: searchTerm)
+                        await self.searchSingleSource(config: config, source: source, query: searchTerm, timeout: 7)
                     }
                 }
             }
@@ -623,7 +788,7 @@ final class SuwayomiService: Sendable {
                 results.append(contentsOf: batch)
                 if let nextSource = iterator.next() {
                     group.addTask {
-                        await self.searchSingleSource(config: config, source: nextSource, query: searchTerm)
+                        await self.searchSingleSource(config: config, source: nextSource, query: searchTerm, timeout: 7)
                     }
                 }
             }
@@ -635,7 +800,8 @@ final class SuwayomiService: Sendable {
     private func searchSingleSource(
         config: SuwayomiConfig,
         source: SWSourceItem,
-        query searchTerm: String
+        query searchTerm: String,
+        timeout: TimeInterval = 7
     ) async -> [SuwayomiManga] {
         let mutation = """
         mutation ($source: LongString!, $query: String!) {
@@ -645,7 +811,7 @@ final class SuwayomiService: Sendable {
               title
               thumbnailUrl
               inLibrary
-              source { displayName }
+              source { id displayName isNsfw }
               chapters { totalCount }
             }
           }
@@ -661,7 +827,7 @@ final class SuwayomiService: Sendable {
                 config: config,
                 query: mutation,
                 variables: variables,
-                timeout: 15
+                timeout: timeout
             )
             await sourceHealth.markSucceeded(source.id)
             guard let decoded = try? JSONDecoder().decode(SWFetchSourceMangaResponse.self, from: data),
@@ -669,7 +835,15 @@ final class SuwayomiService: Sendable {
                 return []
             }
             let fallbackName = source.displayName ?? source.name
-            return mangas.map { $0.toModel(config: config, service: self, fallbackSourceName: fallbackName) }
+            return mangas.map {
+                $0.toModel(
+                    config: config,
+                    service: self,
+                    fallbackSourceId: source.id,
+                    fallbackSourceName: fallbackName,
+                    fallbackNsfw: source.isNsfw
+                )
+            }
         } catch {
             await sourceHealth.markFailed(source.id)
             return []
@@ -871,7 +1045,9 @@ private struct SWMangaNode: Decodable {
     func toModel(
         config: SuwayomiConfig,
         service: SuwayomiService,
-        fallbackSourceName: String? = nil
+        fallbackSourceId: String? = nil,
+        fallbackSourceName: String? = nil,
+        fallbackNsfw: Bool = false
     ) -> SuwayomiManga {
         let resolvedThumb = thumbnailUrl.flatMap { service.resolveURL(config: config, path: $0)?.absoluteString }
         return SuwayomiManga(
@@ -880,13 +1056,17 @@ private struct SWMangaNode: Decodable {
             thumbnailUrl: resolvedThumb,
             inLibrary: inLibrary ?? false,
             sourceName: source?.displayName ?? fallbackSourceName,
-            chaptersCount: chapters?.totalCount
+            chaptersCount: chapters?.totalCount,
+            sourceId: source?.id ?? fallbackSourceId,
+            isNsfwSource: source?.isNsfw ?? fallbackNsfw
         )
     }
 }
 
 private struct SWSourceRef: Decodable {
+    let id: String?
     let displayName: String?
+    let isNsfw: Bool?
 }
 
 private struct SWChapterCountRef: Decodable {

@@ -9,10 +9,11 @@ final class MangaDropsService {
 
     func fetchLibraryDrops(
         items: [MediaItem],
-        extraNotified: [NotifiedTitleRecord] = []
+        extraNotified: [NotifiedTitleRecord] = [],
+        includeAdult: Bool = false
     ) async -> [MangaDropItem] {
         var candidates: [MediaItem] = items
-            .filter { $0.category == .manga && ($0.status == .current || $0.status == .planning || $0.status == .paused) }
+            .filter { $0.category == .manga && ($0.status == .current || $0.status == .planning || $0.status == .paused) && (includeAdult || !$0.isNSFW) }
             .sorted { $0.updatedAt > $1.updatedAt }
 
         let existingIds = Set(candidates.map { $0.id })
@@ -74,12 +75,12 @@ final class MangaDropsService {
         UserDefaults.standard.set(idCache, forKey: cacheKey)
         guard !resolvedMap.isEmpty else { return [] }
 
-        return await fetchBatchChapters(for: resolvedMap)
+        return await fetchBatchChapters(for: resolvedMap, includeAdult: includeAdult)
     }
 
-    func fetchGlobalDrops(libraryByAniListId: [Int: MediaItem]) async -> [MangaDropItem] {
+    func fetchGlobalDrops(libraryByAniListId: [Int: MediaItem], includeAdult: Bool = false) async -> [MangaDropItem] {
         var components = URLComponents(string: "\(baseURL)/chapter")
-        components?.queryItems = [
+        var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "translatedLanguage[]", value: "en"),
             URLQueryItem(name: "order[publishAt]", value: "desc"),
             URLQueryItem(name: "limit", value: "35"),
@@ -87,6 +88,11 @@ final class MangaDropsService {
             URLQueryItem(name: "contentRating[]", value: "safe"),
             URLQueryItem(name: "contentRating[]", value: "suggestive")
         ]
+        if includeAdult {
+            queryItems.append(URLQueryItem(name: "contentRating[]", value: "erotica"))
+            queryItems.append(URLQueryItem(name: "contentRating[]", value: "pornographic"))
+        }
+        components?.queryItems = queryItems
         guard let url = components?.url else { return [] }
 
         do {
@@ -145,7 +151,8 @@ final class MangaDropsService {
                         accentHex: libMatch?.accentHex,
                         mangaSubType: subType,
                         badgeText: badge,
-                        userProgress: libMatch?.progress
+                        userProgress: libMatch?.progress,
+                        isAdult: libMatch?.isAdult
                     )
                 )
             }
@@ -188,7 +195,7 @@ final class MangaDropsService {
         }
     }
 
-    private func fetchBatchChapters(for map: [String: MediaItem]) async -> [MangaDropItem] {
+    private func fetchBatchChapters(for map: [String: MediaItem], includeAdult: Bool) async -> [MangaDropItem] {
         var components = URLComponents(string: "\(baseURL)/chapter")
         var queryItems: [URLQueryItem] = map.keys.map { URLQueryItem(name: "manga[]", value: $0) }
         queryItems.append(contentsOf: [
@@ -196,10 +203,14 @@ final class MangaDropsService {
             URLQueryItem(name: "order[publishAt]", value: "desc"),
             URLQueryItem(name: "limit", value: "60"),
             URLQueryItem(name: "contentRating[]", value: "safe"),
-            URLQueryItem(name: "contentRating[]", value: "suggestive"),
-            URLQueryItem(name: "contentRating[]", value: "erotica"),
-            URLQueryItem(name: "contentRating[]", value: "pornographic")
+            URLQueryItem(name: "contentRating[]", value: "suggestive")
         ])
+        if includeAdult {
+            queryItems.append(contentsOf: [
+                URLQueryItem(name: "contentRating[]", value: "erotica"),
+                URLQueryItem(name: "contentRating[]", value: "pornographic")
+            ])
+        }
         components?.queryItems = queryItems
         guard let url = components?.url else { return [] }
 
@@ -235,7 +246,8 @@ final class MangaDropsService {
                         accentHex: item.accentHex,
                         mangaSubType: item.mangaSubType,
                         badgeText: item.badgeText,
-                        userProgress: item.isInLibrary ? item.progress : nil
+                        userProgress: item.isInLibrary ? item.progress : nil,
+                        isAdult: item.isAdult
                     )
                 )
             }

@@ -69,6 +69,13 @@ final class AppLaunchCoordinator {
                     await store.loadDubCatalogIfNeeded()
                 }
                 group.addTask {
+                    await store.loadAniListTaxonomyIfNeeded()
+                }
+                group.addTask {
+                    await MainActor.run {
+                        self.statusMessage = "Loading Feeds…"
+                        self.progress = 0.42
+                    }
                     await store.refreshAll()
                 }
                 group.addTask {
@@ -78,12 +85,14 @@ final class AppLaunchCoordinator {
                     let reachable = await Self.probeSuwayomi(config: store.suwayomiConfig)
                     await MainActor.run {
                         self?.suwayomiReachable = reachable
+                        store.updateServerReachability(suwayomi: reachable, seanime: nil)
                     }
                 }
                 group.addTask { [weak self] in
                     let reachable = await Self.probeSeanime(config: store.seanimeConfig)
                     await MainActor.run {
                         self?.seanimeReachable = reachable
+                        store.updateServerReachability(suwayomi: nil, seanime: reachable)
                     }
                     if reachable {
                         await store.loadSeanimeProvidersIfNeeded()
@@ -138,7 +147,7 @@ final class AppLaunchCoordinator {
             for url in urls {
                 guard Date() < deadline else { break }
                 group.addTask {
-                    _ = await ImageCacheManager.shared.loadImage(from: url)
+                    _ = await ImageCacheManager.shared.loadImage(from: url, maxPixelSize: 1100)
                 }
             }
             group.addTask {

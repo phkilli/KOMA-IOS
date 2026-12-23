@@ -6,6 +6,7 @@ struct ReaderLaunchContext: Identifiable {
     let item: MediaItem
     let chapters: [SuwayomiChapter] // Sorted ascending by chapterNumber
     let initialIndex: Int
+    var initialPageIndex: Int = 0
     var directModule: DirectSourceModule? = nil
     var directChapters: [DirectChapter] = []
     var directMangaId: String? = nil
@@ -30,6 +31,8 @@ enum MangaReaderMode: String, CaseIterable, Identifiable {
 struct MangaReaderView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let context: ReaderLaunchContext
 
@@ -48,6 +51,9 @@ struct MangaReaderView: View {
     @State private var isLoadingChapter = true
     @State private var errorMessage: String?
     @State private var syncedChapterIds: Set<Int> = []
+    @State private var prefetchedChapterPages: [Int: [DirectPage]] = [:]
+    @State private var prefetchingChapterIds: Set<Int> = []
+    @State private var didApplyInitialPage = false
 
     init(context: ReaderLaunchContext) {
         self.context = context
@@ -138,12 +144,32 @@ struct MangaReaderView: View {
             }
         }
         .statusBarHidden(!showHUD)
+        .komaUndoBanner()
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            saveCurrentReadingProgress()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                UIApplication.shared.isIdleTimerDisabled = true
+            } else if newPhase == .background || newPhase == .inactive {
+                UIApplication.shared.isIdleTimerDisabled = false
+                saveCurrentReadingProgress()
+            }
+        }
         .task(id: currentChapterIndex) {
             await loadActiveChapter()
         }
         .onChange(of: currentPage) { _, newPage in
             guard !isLoadingChapter, pageCount > 0 else { return }
             prefetchAround(index: newPage)
+            saveCurrentReadingProgress()
+            if newPage >= max(0, pageCount - 3) {
+                prefetchNextChapterMetadataIfNeeded()
+            }
             if newPage >= pageCount - 1 {
                 markCurrentChapterComplete()
             }
@@ -219,6 +245,7 @@ struct MangaReaderView: View {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
+                .frame(maxWidth: horizontalSizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
         } else if failedPages.contains(index) {
             VStack(spacing: 10) {
@@ -494,6 +521,10 @@ struct MangaReaderView: View {
         if let localURLs = store.offlineChapters.localPageURLs(suwayomiChapterId: chapter.id) {
             isReadingOffline = true
             pageCount = localURLs.count
+            if !didApplyInitialPage && context.initialPageIndex > 0 {
+                didApplyInitialPage = true
+                currentPage = min(context.initialPageIndex, max(0, pageCount - 1))
+            }
             for (idx, fileURL) in localURLs.enumerated() {
                 if let img = UIImage(contentsOfFile: fileURL.path) {
                     pageImages[idx] = img
@@ -507,15 +538,34 @@ struct MangaReaderView: View {
 
         isReadingOffline = false
 
+        if let prefetched = prefetchedChapterPages[chapter.id], !prefetched.isEmpty {
+            remotePages = prefetched
+            pageCount = prefetched.count
+            let startPage = (!didApplyInitialPage && context.initialPageIndex > 0)
+                ? min(context.initialPageIndex, max(0, pageCount - 1))
+                : 0
+            didApplyInitialPage = true
+            currentPage = startPage
+            isLoadingChapter = false
+            ensurePageLoaded(index: startPage)
+            prefetchAround(index: startPage)
+            return
+        }
+
         if let directMod = context.directModule, let directCh = activeDirectChapter {
             do {
                 let pages = try await store.jsRuntime.getPages(module: directMod, chapterId: directCh.id)
                 remotePages = pages
                 pageCount = pages.count
+                let startPage = (!didApplyInitialPage && context.initialPageIndex > 0)
+                    ? min(context.initialPageIndex, max(0, pageCount - 1))
+                    : 0
+                didApplyInitialPage = true
+                currentPage = startPage
                 isLoadingChapter = false
 
-                ensurePageLoaded(index: 0)
-                prefetchAround(index: 0)
+                ensurePageLoaded(index: startPage)
+                prefetchAround(index: startPage)
             } catch {
                 isLoadingChapter = false
                 errorMessage = error.localizedDescription
@@ -536,13 +586,63 @@ struct MangaReaderView: View {
             )
             remotePages = pages.enumerated().map { DirectPage(index: $0.offset, url: $0.element, headers: [:]) }
             pageCount = pages.count
+            let startPage = (!didApplyInitialPage && context.initialPageIndex > 0)
+                ? min(context.initialPageIndex, max(0, pageCount - 1))
+                : 0
+            didApplyInitialPage = true
+            currentPage = startPage
             isLoadingChapter = false
 
-            ensurePageLoaded(index: 0)
-            prefetchAround(index: 0)
+            ensurePageLoaded(index: startPage)
+            prefetchAround(index: startPage)
         } catch {
             isLoadingChapter = false
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func saveCurrentReadingProgress() {
+        guard let ch = activeChapter else { return }
+        store.sourceMappings.updateMangaReadingProgress(
+            for: context.item,
+            chapterId: ch.id,
+            chapterNumber: ch.chapterNumber,
+            pageIndex: currentPage
+        )
+    }
+
+    private func prefetchNextChapterMetadataIfNeeded() {
+        let nextIdx = currentChapterIndex + 1
+        guard context.chapters.indices.contains(nextIdx) else { return }
+        let nextChapter = context.chapters[nextIdx]
+        guard prefetchedChapterPages[nextChapter.id] == nil,
+              !prefetchingChapterIds.contains(nextChapter.id),
+              store.offlineChapters.localPageURLs(suwayomiChapterId: nextChapter.id) == nil else {
+            return
+        }
+
+        prefetchingChapterIds.insert(nextChapter.id)
+        let directMod = context.directModule
+        let directCh = context.directChapters.indices.contains(nextIdx)
+            ? context.directChapters[nextIdx]
+            : context.directChapters.first(where: { $0.stableNegativeIntId == nextChapter.id })
+        let config = store.suwayomiConfig
+        let suwayomi = store.suwayomi
+        let runtime = store.jsRuntime
+
+        Task {
+            if let directMod, let directCh {
+                if let pages = try? await runtime.getPages(module: directMod, chapterId: directCh.id), !pages.isEmpty {
+                    prefetchedChapterPages[nextChapter.id] = pages
+                }
+            } else if config.isConfigured {
+                if let pages = try? await suwayomi.fetchChapterPages(config: config, chapterId: nextChapter.id), !pages.isEmpty {
+                    prefetchedChapterPages[nextChapter.id] = pages.enumerated().map {
+                        DirectPage(index: $0.offset, url: $0.element, headers: [:])
+                    }
+                }
+            }
+            prefetchingChapterIds.remove(nextChapter.id)
         }
     }
 

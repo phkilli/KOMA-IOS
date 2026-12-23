@@ -292,7 +292,7 @@ final class TraktTMDBService {
     }
 
     // MARK: - TMDB Search (Strict Zero-Anime Overlap)
-    func searchTMDB(query: String, category: MediaCategory, tmdbKey: String) async throws -> [MediaItem] {
+    func searchTMDB(query: String, category: MediaCategory, tmdbKey: String, includeAdult: Bool = false) async throws -> [MediaItem] {
         guard !tmdbKey.isEmpty else { return [] }
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let endpointPath: String
@@ -302,13 +302,17 @@ final class TraktTMDBService {
         default: endpointPath = "/search/multi"
         }
 
-        guard let url = URL(string: "\(tmdbBase)\(endpointPath)?api_key=\(tmdbKey)&query=\(encoded)&include_adult=false") else {
+        let adultFlag = includeAdult ? "true" : "false"
+        guard let url = URL(string: "\(tmdbBase)\(endpointPath)?api_key=\(tmdbKey)&query=\(encoded)&include_adult=\(adultFlag)") else {
             return []
         }
         let (data, _) = try await URLSession.shared.data(from: url)
         let decoded = try JSONDecoder().decode(TMDBSearchResponse.self, from: data)
 
         return decoded.results.compactMap { res in
+            if !includeAdult && res.adult == true {
+                return nil
+            }
             let type: MediaCategory
             if category == .tv || res.media_type == "tv" {
                 type = .tv
@@ -354,9 +358,97 @@ final class TraktTMDBService {
                 updatedAt: Date.distantPast,
                 nextAiringEpisode: nil,
                 nextAiringAt: nil,
-                relations: []
+                relations: [],
+                isAdult: res.adult
             )
         }
+    }
+
+    func searchTMDBByKeywords(
+        keywords: [String],
+        category: MediaCategory,
+        tmdbKey: String,
+        includeAdult: Bool = false
+    ) async -> [MediaItem] {
+        guard !tmdbKey.isEmpty else { return [] }
+        let topKeywords = Array(keywords.filter { $0.count >= 3 }.prefix(2))
+        guard !topKeywords.isEmpty else { return [] }
+
+        var keywordIds: [Int] = []
+        for kw in topKeywords {
+            let encoded = kw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? kw
+            guard let url = URL(string: "\(tmdbBase)/search/keyword?api_key=\(tmdbKey)&query=\(encoded)") else { continue }
+            if let (data, _) = try? await URLSession.shared.data(from: url),
+               let decoded = try? JSONDecoder().decode(TMDBKeywordSearchResponse.self, from: data) {
+                keywordIds.append(contentsOf: decoded.results.prefix(2).map(\.id))
+            }
+        }
+        let uniqueIds = Array(Set(keywordIds)).prefix(3)
+        guard !uniqueIds.isEmpty else { return [] }
+
+        let joinedIds = uniqueIds.map(String.init).joined(separator: "|")
+        let adultFlag = includeAdult ? "true" : "false"
+        var collected: [MediaItem] = []
+
+        let targets: [MediaCategory]
+        switch category {
+        case .tv: targets = [.tv]
+        case .movie: targets = [.movie]
+        default: targets = [.tv, .movie]
+        }
+
+        for target in targets {
+            let kind = target == .movie ? "movie" : "tv"
+            guard let url = URL(string: "\(tmdbBase)/discover/\(kind)?api_key=\(tmdbKey)&with_keywords=\(joinedIds)&include_adult=\(adultFlag)&sort_by=popularity.desc") else {
+                continue
+            }
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let decoded = try? JSONDecoder().decode(TMDBSearchResponse.self, from: data) else {
+                continue
+            }
+            for res in decoded.results.prefix(12) {
+                if !includeAdult && res.adult == true { continue }
+                if isAnimeInTMDB(genreIds: res.genre_ids, originCountries: res.origin_country, originalLanguage: res.original_language) {
+                    continue
+                }
+                let title = res.title ?? res.name ?? "Untitled"
+                let dateStr = res.release_date ?? res.first_air_date ?? ""
+                let year = Int(dateStr.prefix(4))
+                collected.append(
+                    MediaItem(
+                        id: "trakt-\(target == .movie ? "movie" : "tv")-\(res.id)",
+                        source: .trakt,
+                        category: target,
+                        anilistId: nil,
+                        traktId: nil,
+                        tmdbId: res.id,
+                        title: title,
+                        subtitle: target == .movie ? "Movie" : "TV Series",
+                        synopsis: res.overview?.isEmpty == false ? res.overview! : "No synopsis available.",
+                        coverURL: res.poster_path.map { tmdbPosterBase + $0 },
+                        bannerURL: (res.backdrop_path ?? res.poster_path).map { tmdbBackdropBase + $0 },
+                        accentHex: target == .movie ? "#D96B43" : "#3A7BD5",
+                        status: nil,
+                        progress: 0,
+                        totalCount: target == .movie ? 1 : nil,
+                        currentSeason: target == .tv ? 1 : nil,
+                        currentEpisodeInSeason: target == .tv ? 0 : nil,
+                        score: 0,
+                        averageScore: res.vote_average.map { Int($0 * 10) },
+                        year: year,
+                        format: target == .movie ? "MOVIE" : "TV",
+                        countryOfOrigin: res.origin_country?.first,
+                        genres: [],
+                        updatedAt: Date.distantPast,
+                        nextAiringEpisode: nil,
+                        nextAiringAt: nil,
+                        relations: [],
+                        isAdult: res.adult
+                    )
+                )
+            }
+        }
+        return collected
     }
 
     // MARK: - Helpers
@@ -512,6 +604,12 @@ private struct TMDBSearchResult: Decodable {
     let genre_ids: [Int]?
     let origin_country: [String]?
     let original_language: String?
+    let adult: Bool?
+}
+
+private struct TMDBKeywordSearchResponse: Decodable {
+    struct Keyword: Decodable { let id: Int; let name: String }
+    let results: [Keyword]
 }
 
 private struct TMDBDetailArt: Decodable {

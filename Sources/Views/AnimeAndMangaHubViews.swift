@@ -4,6 +4,7 @@ import UIKit
 // MARK: - Dedicated Anime Hub (Editorial Showcase + Local Watch Memory + 120Hz Rails)
 struct AnimeHubView: View {
     @EnvironmentObject var store: KomaStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Binding var showSettings: Bool
 
     @State private var selectedStatus: TrackStatus = .current
@@ -24,10 +25,9 @@ struct AnimeHubView: View {
     @State private var askPlayDub: Bool = false
     @State private var showAskPlayerDialog = false
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
-    ]
+    private var gridColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+    }
 
     private var continueWatching: [MergedContinueWatchingItem] {
         store.mergedContinueWatchingAnime
@@ -38,7 +38,7 @@ struct AnimeHubView: View {
     }
 
     private var fallbackHeroAnime: MediaItem? {
-        store.seasonalAnime.first ?? store.animeRecommendations.first?.item
+        store.displayedSeasonalAnime.first ?? store.displayedAnimeRecommendations.first?.item
     }
 
     private var upcomingAnimeAirings: [ScheduleItem] {
@@ -117,10 +117,10 @@ struct AnimeHubView: View {
                         }
 
                         // Personalized Recommendations Rail
-                        if !store.animeRecommendations.isEmpty {
+                        if !store.displayedAnimeRecommendations.isEmpty {
                             recommendationsSection(
                                 title: "Because You Watched",
-                                items: store.animeRecommendations
+                                items: store.displayedAnimeRecommendations
                             )
                         } else if store.isLoadingRecommendations {
                             VStack(alignment: .leading, spacing: 12) {
@@ -130,7 +130,7 @@ struct AnimeHubView: View {
                         }
 
                         // Airing & Seasonal Trending
-                        if !upcomingAnimeAirings.isEmpty || !store.seasonalAnime.isEmpty || store.isLoadingDiscover {
+                        if !upcomingAnimeAirings.isEmpty || !store.displayedSeasonalAnime.isEmpty || store.isLoadingDiscover {
                             airingAndTrendingSection
                         }
 
@@ -411,12 +411,12 @@ struct AnimeHubView: View {
                 }
             }
 
-            if store.isLoadingDiscover && store.seasonalAnime.isEmpty {
+            if store.isLoadingDiscover && store.displayedSeasonalAnime.isEmpty {
                 KomaSkeletonPosterRail()
-            } else if !store.seasonalAnime.isEmpty {
+            } else if !store.displayedSeasonalAnime.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
-                        ForEach(store.seasonalAnime.prefix(14)) { item in
+                        ForEach(store.displayedSeasonalAnime.prefix(14)) { item in
                             NavigationLink(destination: MediaDetailView(item: item)) {
                                 KomaPosterCard(item: item)
                             }
@@ -550,9 +550,10 @@ struct AnimeHubView: View {
         }
 
         let localRec = store.watchHistory.record(for: item.anilistId)
-        let targetEp = episodeOverride ?? localRec?.nextTargetEpisodeNumber ?? max(1, item.progress + 1)
-        let chosenDub = dubOverride ?? localRec?.prefersDub ?? store.seanimePreferDub
-        let chosenProv = providerOverride ?? localRec?.preferredProvider ?? store.seanimeDefaultProvider
+        let pinned = store.sourceMappings.animeMapping(for: item)
+        let targetEp = episodeOverride ?? localRec?.nextTargetEpisodeNumber ?? pinned?.lastEpisodeNumber ?? max(1, item.progress + 1)
+        let chosenDub = dubOverride ?? pinned?.preferDub ?? localRec?.prefersDub ?? store.seanimePreferDub
+        let chosenProv = providerOverride ?? pinned?.providerId ?? localRec?.preferredProvider ?? store.seanimeDefaultProvider
 
         switch store.defaultAnimePlayer {
         case .koma:
@@ -597,7 +598,10 @@ struct AnimeHubView: View {
             anilistId: mediaId,
             preferredProvider: preferredProvider.isEmpty ? store.seanimeDefaultProvider : preferredProvider,
             allProviders: store.seanimeProviders,
-            dub: dub
+            dub: dub,
+            includeNsfw: store.showNSFWContent,
+            priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+            excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
         )
 
         let resolvedProvider = fallbackResult?.providerId ?? (preferredProvider.isEmpty ? store.seanimeDefaultProvider : preferredProvider)
@@ -623,6 +627,7 @@ struct AnimeHubView: View {
 // MARK: - Dedicated Manga & Manhwa Hub (Editorial Showcase + 120Hz Rails)
 struct MangaHubView: View {
     @EnvironmentObject var store: KomaStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Binding var showSettings: Bool
 
     @State private var selectedStatus: TrackStatus = .current
@@ -637,17 +642,16 @@ struct MangaHubView: View {
     @State private var detailToOpen: MediaItem?
     @State private var isLaunchingReader = false
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
-    ]
+    private var gridColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+    }
 
     private var continueReading: [MediaItem] {
         store.filteredItems(status: .current, categoryOverride: .manga)
     }
 
     private var featuredManga: MediaItem? {
-        continueReading.first ?? store.displayedTrendingManga.first ?? store.mangaRecommendations.first?.item
+        continueReading.first ?? store.displayedTrendingManga.first ?? store.displayedMangaRecommendations.first?.item
     }
 
     private var libraryItems: [MediaItem] {
@@ -704,10 +708,10 @@ struct MangaHubView: View {
                             continueReadingSection
                         }
 
-                        if !store.mangaRecommendations.isEmpty {
+                        if !store.displayedMangaRecommendations.isEmpty {
                             recommendationsSection(
                                 title: "Because You Read",
-                                items: store.mangaRecommendations
+                                items: store.displayedMangaRecommendations
                             )
                         } else if store.isLoadingRecommendations {
                             VStack(alignment: .leading, spacing: 12) {
@@ -1079,10 +1083,14 @@ struct MangaHubView: View {
 
             do {
                 let mangaId: Int
-                if let saved = store.suwayomiMangaId(for: item.id) {
+                let pinned = store.sourceMappings.mangaMapping(for: item)
+                if let pinned {
+                    mangaId = pinned.suwayomiMangaId
+                } else if let saved = store.suwayomiMangaId(for: item.id) {
                     mangaId = saved
                 } else {
-                    let matches = try await store.searchSuwayomiManga(query: item.title)
+                    let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+                    let matches = try await store.searchSuwayomiManga(query: item.title, alternativeQueries: altTitles)
                     guard let best = matches.first else {
                         if !offline.isEmpty {
                             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
@@ -1094,6 +1102,13 @@ struct MangaHubView: View {
                     }
                     mangaId = best.id
                     store.saveSuwayomiMangaId(best.id, for: item.id)
+                    store.sourceMappings.pinMangaSource(
+                        for: item,
+                        sourceId: best.sourceId ?? "suwayomi",
+                        sourceName: best.sourceName ?? "Suwayomi",
+                        suwayomiMangaId: best.id,
+                        mangaTitle: best.title
+                    )
                 }
 
                 let chapters = try await store.suwayomi.fetchChapters(
@@ -1108,8 +1123,23 @@ struct MangaHubView: View {
                     return $0.id < $1.id
                 }
                 if !asc.isEmpty {
-                    let targetIdx = asc.firstIndex(where: { $0.chapterNumber > Double(item.progress) && !$0.isRead }) ?? 0
-                    readerContext = ReaderLaunchContext(item: item, chapters: asc, initialIndex: targetIdx)
+                    let targetIdx: Int
+                    let initialPage: Int
+                    if let pinned,
+                       let chId = pinned.lastChapterId,
+                       let pinnedIdx = asc.firstIndex(where: { $0.id == chId }) {
+                        targetIdx = pinnedIdx
+                        initialPage = pinned.lastPageIndex
+                    } else {
+                        targetIdx = asc.firstIndex(where: { $0.chapterNumber > Double(item.progress) && !$0.isRead }) ?? 0
+                        initialPage = 0
+                    }
+                    readerContext = ReaderLaunchContext(
+                        item: item,
+                        chapters: asc,
+                        initialIndex: targetIdx,
+                        initialPageIndex: initialPage
+                    )
                     return
                 }
             } catch {

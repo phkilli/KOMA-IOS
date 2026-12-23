@@ -113,15 +113,43 @@ actor AniListTaxonomyCache {
 
     private var cachedGenres: [String]?
     private var cachedTags: [AniListTagOption]?
+    private var loadedDisk = false
+
+    private struct DiskPayload: Codable {
+        let genres: [String]
+        let tags: [AniListTagOption]
+    }
+
+    private var diskURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("anilist_taxonomy_v1.json")
+    }
 
     func cached() -> (genres: [String], tags: [AniListTagOption])? {
-        guard let cachedGenres, let cachedTags else { return nil }
-        return (cachedGenres, cachedTags)
+        if let cachedGenres, let cachedTags {
+            return (cachedGenres, cachedTags)
+        }
+        if !loadedDisk {
+            loadedDisk = true
+            if let data = try? Data(contentsOf: diskURL),
+               let decoded = try? JSONDecoder().decode(DiskPayload.self, from: data),
+               !decoded.genres.isEmpty || !decoded.tags.isEmpty {
+                cachedGenres = decoded.genres
+                cachedTags = decoded.tags
+                return (decoded.genres, decoded.tags)
+            }
+        }
+        return nil
     }
 
     func store(genres: [String], tags: [AniListTagOption]) {
         if !genres.isEmpty { cachedGenres = genres }
         if !tags.isEmpty { cachedTags = tags }
+        let payload = DiskPayload(genres: cachedGenres ?? genres, tags: cachedTags ?? tags)
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: diskURL, options: .atomic)
+        }
     }
 }
 
@@ -142,6 +170,8 @@ final class AniListService {
     startDate { year }
     description(asHtml: false)
     genres
+    synonyms
+    tags { name }
     title { romaji english native }
     coverImage { extraLarge large color }
     bannerImage
@@ -301,7 +331,8 @@ final class AniListService {
     func search(
         query text: String,
         category: MediaCategory,
-        filter: AniListSearchFilter = AniListSearchFilter()
+        filter: AniListSearchFilter = AniListSearchFilter(),
+        includeAdult: Bool = false
     ) async throws -> [MediaItem] {
         let trimmedQuery = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let needsAudioFilter = (category == .anime || category == .all) && filter.audioMode != .all
@@ -325,7 +356,8 @@ final class AniListService {
             mediaArgs.append("type: MANGA")
         }
 
-        switch filter.adultFilter {
+        let effectiveAdultFilter: AdultContentFilter = includeAdult ? filter.adultFilter : .safeOnly
+        switch effectiveAdultFilter {
         case .safeOnly:
             mediaArgs.append("isAdult: false")
         case .includeAdult:
@@ -392,6 +424,7 @@ final class AniListService {
 
             for var item in mapped {
                 guard seenIds.insert(item.id).inserted else { continue }
+                if !includeAdult && item.isNSFW { continue }
                 if needsAudioFilter {
                     guard item.category == .anime else { continue }
                     let avail = await DubCatalogService.shared.availability(
@@ -425,7 +458,22 @@ final class AniListService {
         return collected
     }
 
-    func fetchSeasonalAnime() async throws -> [MediaItem] {
+    func searchByTagsOrGenres(
+        genres: [String],
+        tags: [String],
+        category: MediaCategory,
+        includeAdult: Bool = false
+    ) async throws -> [MediaItem] {
+        guard !genres.isEmpty || !tags.isEmpty else { return [] }
+        var filter = AniListSearchFilter()
+        filter.genres = Set(genres.prefix(3))
+        filter.tags = Set(tags.prefix(3))
+        filter.sort = .popularity
+        filter.adultFilter = includeAdult ? .includeAdult : .safeOnly
+        return try await search(query: "", category: category, filter: filter, includeAdult: includeAdult)
+    }
+
+    func fetchSeasonalAnime(includeAdult: Bool = false) async throws -> [MediaItem] {
         let now = Date()
         let cal = Calendar.current
         let month = cal.component(.month, from: now)
@@ -438,10 +486,11 @@ final class AniListService {
         default: season = "FALL"
         }
 
+        let adultArg = includeAdult ? "" : ", isAdult: false"
         let query = """
         query ($season: MediaSeason, $seasonYear: Int) {
           Page(page: 1, perPage: 16) {
-            media(type: ANIME, season: $season, seasonYear: $seasonYear, sort: POPULARITY_DESC, isAdult: false) {
+            media(type: ANIME, season: $season, seasonYear: $seasonYear, sort: POPULARITY_DESC\(adultArg)) {
               \(mediaFields)
             }
           }
@@ -453,14 +502,16 @@ final class AniListService {
             token: nil
         )
         let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
-        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .anime) }
+        let mapped = decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .anime) }
+        return includeAdult ? mapped : mapped.filter { !$0.isNSFW }
     }
 
-    func fetchTrendingManga() async throws -> [MediaItem] {
+    func fetchTrendingManga(includeAdult: Bool = false) async throws -> [MediaItem] {
+        let adultArg = includeAdult ? "" : ", isAdult: false"
         let query = """
         query {
           Page(page: 1, perPage: 16) {
-            media(type: MANGA, sort: TRENDING_DESC, isAdult: false) {
+            media(type: MANGA, sort: TRENDING_DESC\(adultArg)) {
               \(mediaFields)
             }
           }
@@ -468,10 +519,11 @@ final class AniListService {
         """
         let data = try await execute(query: query, variables: [:], token: nil)
         let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
-        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .manga) }
+        let mapped = decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: .manga) }
+        return includeAdult ? mapped : mapped.filter { !$0.isNSFW }
     }
 
-    func fetchAiringSchedule(daysAhead: Int = 7, mediaIds: [Int]? = nil) async throws -> [ScheduleItem] {
+    func fetchAiringSchedule(daysAhead: Int = 7, mediaIds: [Int]? = nil, includeAdult: Bool = false) async throws -> [ScheduleItem] {
         if let mediaIds = mediaIds, mediaIds.isEmpty {
             return []
         }
@@ -525,7 +577,7 @@ final class AniListService {
         let decoded = try JSONDecoder().decode(ALAiringResponse.self, from: data)
 
         return decoded.data.Page.airingSchedules.compactMap { item in
-            if mediaIds == nil && item.media.isAdult == true { return nil }
+            if !includeAdult && item.media.isAdult == true { return nil }
             let title = item.media.title.english ?? item.media.title.romaji ?? "Unknown"
             return ScheduleItem(
                 id: "al-air-\(item.id)",
@@ -537,7 +589,8 @@ final class AniListService {
                 airingAt: Date(timeIntervalSince1970: TimeInterval(item.airingAt)),
                 category: .anime,
                 coverURL: item.media.coverImage?.large,
-                accentHex: item.media.coverImage?.color
+                accentHex: item.media.coverImage?.color,
+                isAdult: item.media.isAdult
             )
         }
     }
@@ -545,7 +598,8 @@ final class AniListService {
     func fetchRecommendations(
         for seeds: [MediaItem],
         category: MediaCategory,
-        excludingIds: Set<Int>
+        excludingIds: Set<Int>,
+        includeAdult: Bool = false
     ) async -> [RecommendedMediaItem] {
         let validSeeds = Array(seeds.filter { $0.anilistId != nil }.prefix(4))
         guard !validSeeds.isEmpty else { return [] }
@@ -584,10 +638,11 @@ final class AniListService {
 
                     return nodes.compactMap { node in
                         guard let recMedia = node.mediaRecommendation else { return nil }
-                        if recMedia.isAdult == true { return nil }
+                        if !includeAdult && recMedia.isAdult == true { return nil }
                         if excludingIds.contains(recMedia.id) { return nil }
 
                         let mapped = self.mapMedia(recMedia, entry: nil, fallbackCategory: category)
+                        if !includeAdult && mapped.isNSFW { return nil }
                         guard mapped.category == category else { return nil }
 
                         return RecommendedMediaItem(
@@ -710,7 +765,12 @@ final class AniListService {
             nextAiringAt: nextAirDate,
             relations: relations,
             malId: media.idMal,
-            hasEnglishDubSignal: hasEnglishVA ? true : nil
+            hasEnglishDubSignal: hasEnglishVA ? true : nil,
+            isAdult: media.isAdult,
+            romajiTitle: media.title.romaji,
+            nativeTitle: media.title.native,
+            synonyms: media.synonyms,
+            tags: media.tags?.compactMap { $0.name }
         )
     }
 }
@@ -812,6 +872,8 @@ private struct ALMedia: Decodable {
     let startDate: ALDate?
     let description: String?
     let genres: [String]?
+    let synonyms: [String]?
+    let tags: [ALTagName]?
     let title: ALTitle
     let coverImage: ALCover?
     let bannerImage: String?
@@ -833,6 +895,7 @@ private struct ALVoiceActor: Decodable {
     let id: Int
 }
 
+private struct ALTagName: Decodable { let name: String? }
 private struct ALDate: Decodable { let year: Int? }
 private struct ALTitle: Decodable { let romaji: String?; let english: String?; let native: String? }
 private struct ALCover: Decodable { let extraLarge: String?; let large: String?; let color: String? }

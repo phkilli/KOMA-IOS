@@ -478,13 +478,16 @@ struct AnimePlayerView: View {
             }
         }
         .statusBarHidden(!showHUD || isScreenLocked)
+        .komaUndoBanner()
         .environment(\.colorScheme, .dark)
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             configureAudioSession()
             OrientationManager.shared.unlockForVideo(preferLandscape: true)
             resetHUDTimer()
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             persistCurrentWatchPosition(force: true)
             store.scheduleCloudSyncPush()
             streamLoadTask?.cancel()
@@ -496,7 +499,10 @@ struct AnimePlayerView: View {
             OrientationManager.shared.lockPortrait()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background || newPhase == .inactive {
+            if newPhase == .active {
+                UIApplication.shared.isIdleTimerDisabled = true
+            } else if newPhase == .background || newPhase == .inactive {
+                UIApplication.shared.isIdleTimerDisabled = false
                 persistCurrentWatchPosition(force: true)
             }
         }
@@ -1338,7 +1344,10 @@ struct AnimePlayerView: View {
                 episodeNumber: currentEpisodeNumber,
                 preferredProvider: selectedProvider,
                 allProviders: allProviders,
-                dub: isDub
+                dub: isDub,
+                includeNsfw: store.showNSFWContent,
+                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
             )
 
             episodes = resolved.episodes
@@ -1446,7 +1455,10 @@ struct AnimePlayerView: View {
                     episodeNumber: currentEpisodeNumber,
                     preferredProvider: selectedProvider,
                     allProviders: allProviders,
-                    dub: targetDub
+                    dub: targetDub,
+                    includeNsfw: store.showNSFWContent,
+                    priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                    excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
                 )
                 guard !Task.isCancelled else { return }
 
@@ -1594,7 +1606,10 @@ struct AnimePlayerView: View {
                     episodeNumber: currentEpisodeNumber,
                     preferredProvider: targetProviderId,
                     allProviders: allProviders,
-                    dub: activeAudioIsDub
+                    dub: activeAudioIsDub,
+                    includeNsfw: store.showNSFWContent,
+                    priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                    excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
                 )
                 guard !Task.isCancelled else { return }
 
@@ -1931,6 +1946,11 @@ struct AnimePlayerView: View {
             durationSeconds: duration,
             isDub: isDub,
             provider: selectedProvider
+        )
+        store.sourceMappings.updateAnimePlaybackProgress(
+            for: context.item,
+            episodeNumber: activeEp,
+            positionSeconds: currentTime
         )
     }
 

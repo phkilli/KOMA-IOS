@@ -70,6 +70,7 @@ final class KomaStore: ObservableObject {
     let seanime = SeanimeService()
     let offlineChapters = OfflineChapterStore()
     let watchHistory = LocalWatchHistoryStore()
+    let sourceMappings = SourceMappingStore()
     let aiService = KomaAIService()
     let cloudSync = CloudSyncService()
     let directRepos = DirectRepoService()
@@ -87,6 +88,8 @@ final class KomaStore: ObservableObject {
     @Published var mangaDrops: [MangaDropItem] = []
     @Published var globalMangaDrops: [MangaDropItem] = []
     @Published var searchResults: [MediaItem] = []
+    @Published var annotatedSearchResults: [AnnotatedSearchResult] = []
+    @Published var recentSearches: [String] = []
 
     // Discover Feed
     @Published var seasonalAnime: [MediaItem] = []
@@ -126,6 +129,9 @@ final class KomaStore: ObservableObject {
     @Published var directSearchResults: [DirectMediaResult] = []
     @Published var toastMessage: String?
     @Published var undoSnapshot: UndoSnapshot?
+    @Published var unreachableServers: Set<String> = []
+    @Published var offlineBannerDismissed = false
+    @Published var isRetryingServers = false
     private var isSwitchingProfile = false
     private var cloudPushTask: Task<Void, Never>?
     private var lastAutoPullAt: Date = .distantPast
@@ -163,6 +169,16 @@ final class KomaStore: ObservableObject {
     }
     @Published var animatedLaunchScreenEnabled: Bool {
         didSet { UserDefaults.standard.set(animatedLaunchScreenEnabled, forKey: "koma_animated_launch_screen") }
+    }
+    @Published var showNSFWContent: Bool {
+        didSet {
+            UserDefaults.standard.set(showNSFWContent, forKey: "koma_show_nsfw_content")
+            if !showNSFWContent {
+                aniListFilter.adultFilter = .safeOnly
+            }
+            syncNotifications()
+            Task { await self.loadDiscoverIfNeeded(force: true) }
+        }
     }
 
     // API Keys (Editable directly in Settings without rebuilding)
@@ -294,6 +310,8 @@ final class KomaStore: ObservableObject {
         } else {
             self.animatedLaunchScreenEnabled = UserDefaults.standard.bool(forKey: "koma_animated_launch_screen")
         }
+        self.showNSFWContent = UserDefaults.standard.bool(forKey: "koma_show_nsfw_content")
+        self.recentSearches = UserDefaults.standard.stringArray(forKey: "koma_recent_searches_v1") ?? []
 
         self.aniListClientId = KeychainHelper.read(for: "cfg_anilist_client_id") ?? AppConfig.defaultAniListClientId
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
@@ -385,6 +403,12 @@ final class KomaStore: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+
+        sourceMappings.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     func bootstrap() async {
@@ -439,9 +463,14 @@ final class KomaStore: ObservableObject {
     }
 
     // MARK: - Filtered & Sorted Views
+    func isAllowedByNSFW(_ item: MediaItem) -> Bool {
+        showNSFWContent || !item.isNSFW
+    }
+
     func filteredItems(status: TrackStatus? = nil, categoryOverride: MediaCategory? = nil) -> [MediaItem] {
         let activeCat = categoryOverride ?? selectedCategory
         let filtered = library.filter { item in
+            if !isAllowedByNSFW(item) { return false }
             if let status = status, item.status != status { return false }
             if activeCat != .all && item.category != activeCat { return false }
             if activeCat == .manga && selectedMangaSubFilter != .all {
@@ -452,8 +481,10 @@ final class KomaStore: ObservableObject {
         return sortItems(filtered)
     }
 
-    var displayedSearchResults: [MediaItem] {
-        searchResults.filter { item in
+    var displayedAnnotatedSearchResults: [AnnotatedSearchResult] {
+        annotatedSearchResults.filter { entry in
+            let item = entry.item
+            if !isAllowedByNSFW(item) { return false }
             if selectedCategory != .all && item.category != selectedCategory {
                 return false
             }
@@ -464,19 +495,37 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    var displayedSearchResults: [MediaItem] {
+        displayedAnnotatedSearchResults.map(\.item)
+    }
+
     var displayedTrendingManga: [MediaItem] {
+        let safe = trendingManga.filter { isAllowedByNSFW($0) }
         if selectedCategory == .manga && selectedMangaSubFilter != .all {
-            return trendingManga.filter { $0.mangaSubType == selectedMangaSubFilter }
+            return safe.filter { $0.mangaSubType == selectedMangaSubFilter }
         }
-        return trendingManga
+        return safe
+    }
+
+    var displayedSeasonalAnime: [MediaItem] {
+        seasonalAnime.filter { isAllowedByNSFW($0) }
     }
 
     var displayedTrendingTVMovies: [MediaItem] {
+        let safe = trendingTVMovies.filter { isAllowedByNSFW($0) }
         switch selectedCategory {
-        case .tv: return trendingTVMovies.filter { $0.category == .tv }
-        case .movie: return trendingTVMovies.filter { $0.category == .movie }
-        default: return trendingTVMovies
+        case .tv: return safe.filter { $0.category == .tv }
+        case .movie: return safe.filter { $0.category == .movie }
+        default: return safe
         }
+    }
+
+    var displayedAnimeRecommendations: [RecommendedMediaItem] {
+        animeRecommendations.filter { isAllowedByNSFW($0.item) }
+    }
+
+    var displayedMangaRecommendations: [RecommendedMediaItem] {
+        mangaRecommendations.filter { isAllowedByNSFW($0.item) }
     }
 
     var activeItems: [MediaItem] {
@@ -498,6 +547,7 @@ final class KomaStore: ObservableObject {
         // 1. Locally watched anime first (sorted by lastWatchedAt descending)
         for rec in watchHistory.sortedRecords {
             let libMatch = libraryAnimeById[rec.anilistId]
+            if let libMatch, !isAllowedByNSFW(libMatch) { continue }
             if rec.isFullyFinishedSeries && libMatch?.status == .completed {
                 continue
             }
@@ -528,7 +578,7 @@ final class KomaStore: ObservableObject {
     }
 
     var quickTrackItem: MediaItem? {
-        activeItems.first ?? library.filter { $0.status == .current }.sorted(by: { $0.updatedAt > $1.updatedAt }).first
+        activeItems.first ?? library.filter { $0.status == .current && isAllowedByNSFW($0) }.sorted(by: { $0.updatedAt > $1.updatedAt }).first
     }
 
     var filteredSchedule: [ScheduleItem] {
@@ -544,6 +594,7 @@ final class KomaStore: ObservableObject {
         }
 
         return base.filter { entry in
+            if !showNSFWContent && entry.isAdult == true { return false }
             switch selectedCategory {
             case .all:
                 return true
@@ -559,7 +610,8 @@ final class KomaStore: ObservableObject {
 
     var filteredMangaDrops: [MangaDropItem] {
         let hasPersonalManga = auth.aniListToken != nil || notifications.notifiedRecords.contains { $0.category == .manga }
-        let source = (scheduleOnlyMyLibrary && hasPersonalManga) ? mangaDrops : globalMangaDrops
+        let source = ((scheduleOnlyMyLibrary && hasPersonalManga) ? mangaDrops : globalMangaDrops)
+            .filter { showNSFWContent || $0.isAdult != true }
         if selectedMangaSubFilter == .all {
             return source
         }
@@ -617,9 +669,9 @@ final class KomaStore: ObservableObject {
         isLoadingDiscover = true
         defer { isLoadingDiscover = false }
 
-        async let fetchedSeasonal = try? aniList.fetchSeasonalAnime()
-        async let fetchedManga = try? aniList.fetchTrendingManga()
-        async let fetchedTMDB = discoverService.fetchTrendingTMDB(tmdbKey: tmdbApiKey)
+        async let fetchedSeasonal = try? aniList.fetchSeasonalAnime(includeAdult: showNSFWContent)
+        async let fetchedManga = try? aniList.fetchTrendingManga(includeAdult: showNSFWContent)
+        async let fetchedTMDB = discoverService.fetchTrendingTMDB(tmdbKey: tmdbApiKey, includeAdult: showNSFWContent)
 
         let (seasonal, manga, tmdb) = await (fetchedSeasonal, fetchedManga, fetchedTMDB)
 
@@ -702,17 +754,22 @@ final class KomaStore: ObservableObject {
     }
 
     func syncNotifications() {
-        let nextAnime = library
+        let safeLibrary = library.filter { isAllowedByNSFW($0) }
+        let safeSchedule = schedule.filter { showNSFWContent || $0.isAdult != true }
+        let safeGlobalSchedule = globalAnimeSchedule.filter { showNSFWContent || $0.isAdult != true }
+        let safeDrops = mangaDrops.filter { showNSFWContent || $0.isAdult != true }
+
+        let nextAnime = safeLibrary
             .filter { $0.category == .anime && $0.status == .current }
             .sorted { $0.updatedAt > $1.updatedAt }
             .first
         notifications.syncDailyAnimeReminder(nextAnime: nextAnime)
         notifications.syncAnimeEpisodeNotifications(
-            library: library,
-            schedule: schedule,
-            globalSchedule: globalAnimeSchedule
+            library: safeLibrary,
+            schedule: safeSchedule,
+            globalSchedule: safeGlobalSchedule
         )
-        notifications.notifyNewMangaDrops(mangaDrops)
+        notifications.notifyNewMangaDrops(safeDrops)
     }
 
     // MARK: - Syncing
@@ -746,7 +803,7 @@ final class KomaStore: ObservableObject {
                 var combinedAnimeAirings: [ScheduleItem] = []
 
                 if !trackedIds.isEmpty,
-                   let fetchedAirings = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: Array(trackedIds.prefix(150))) {
+                   let fetchedAirings = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: Array(trackedIds.prefix(150)), includeAdult: showNSFWContent) {
                     combinedAnimeAirings.append(contentsOf: fetchedAirings)
                 }
 
@@ -788,7 +845,7 @@ final class KomaStore: ObservableObject {
             newAniListItems = []
             let subIds = notifications.subscribedAnimeIds
             if !subIds.isEmpty,
-               let fetched = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: subIds) {
+               let fetched = try? await aniList.fetchAiringSchedule(daysAhead: 14, mediaIds: subIds, includeAdult: showNSFWContent) {
                 newLibraryAnimeSchedule = fetched
             } else {
                 newLibraryAnimeSchedule = []
@@ -825,7 +882,7 @@ final class KomaStore: ObservableObject {
             newTraktSchedule = []
         }
 
-        if let globalSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7, mediaIds: nil) {
+        if let globalSchedule = try? await aniList.fetchAiringSchedule(daysAhead: 7, mediaIds: nil, includeAdult: showNSFWContent) {
             globalAnimeSchedule = globalSchedule.sorted { $0.airingAt < $1.airingAt }
         }
 
@@ -858,9 +915,10 @@ final class KomaStore: ObservableObject {
 
         async let libDrops = mangaDropsService.fetchLibraryDrops(
             items: library,
-            extraNotified: notifications.notifiedRecords
+            extraNotified: notifications.notifiedRecords,
+            includeAdult: showNSFWContent
         )
-        async let globDrops = mangaDropsService.fetchGlobalDrops(libraryByAniListId: alMap)
+        async let globDrops = mangaDropsService.fetchGlobalDrops(libraryByAniListId: alMap, includeAdult: showNSFWContent)
 
         let (fetchedLib, fetchedGlobal) = await (libDrops, globDrops)
         if !fetchedLib.isEmpty || library.filter({ $0.category == .manga }).isEmpty {
@@ -1173,8 +1231,8 @@ final class KomaStore: ObservableObject {
         isLoadingFilteredBrowse = true
         defer { isLoadingFilteredBrowse = false }
 
-        if let alResults = try? await aniList.search(query: "", category: category, filter: filter) {
-            let merged = mergeWithLibrary(alResults)
+        if let alResults = try? await aniList.search(query: "", category: category, filter: filter, includeAdult: showNSFWContent) {
+            let merged = mergeWithLibrary(alResults).filter { isAllowedByNSFW($0) }
             if category == .anime {
                 filteredBrowseAnime = merged
             } else {
@@ -1183,32 +1241,136 @@ final class KomaStore: ObservableObject {
         }
     }
 
-    func search(query: String) async {
+    func addRecentSearch(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        recentSearches.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        recentSearches.insert(trimmed, at: 0)
+        if recentSearches.count > 10 {
+            recentSearches = Array(recentSearches.prefix(10))
+        }
+        UserDefaults.standard.set(recentSearches, forKey: "koma_recent_searches_v1")
+    }
+
+    func removeRecentSearch(_ term: String) {
+        recentSearches.removeAll { $0 == term }
+        UserDefaults.standard.set(recentSearches, forKey: "koma_recent_searches_v1")
+    }
+
+    func clearRecentSearches() {
+        recentSearches.removeAll()
+        UserDefaults.standard.removeObject(forKey: "koma_recent_searches_v1")
+    }
+
+    func instantLocalSearch(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if !aniListFilter.isActive {
+                searchResults = []
+                annotatedSearchResults = []
+            }
+            return
+        }
+        let localPool = (library + seasonalAnime + trendingManga + trendingTVMovies)
+            .filter { isAllowedByNSFW($0) }
+        let localHits = SmartSearchEngine.searchLocal(query: trimmed, items: localPool)
+        annotatedSearchResults = localHits
+        searchResults = localHits.map(\.item)
+    }
+
+    func search(query: String, recordHistory: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || aniListFilter.isActive else {
             searchResults = []
+            annotatedSearchResults = []
             return
+        }
+        if recordHistory && !trimmed.isEmpty {
+            addRecentSearch(trimmed)
         }
         isSearching = true
         defer { isSearching = false }
 
+        let keywords = SmartSearchEngine.extractKeywords(trimmed)
         var combined: [MediaItem] = []
 
+        // Seed with instant local library matches
+        let localPool = (library + seasonalAnime + trendingManga + trendingTVMovies)
+            .filter { isAllowedByNSFW($0) }
+        let localHits = SmartSearchEngine.searchLocal(query: trimmed, items: localPool)
+        combined.append(contentsOf: localHits.map(\.item))
+
+        // Stage 1: Direct Title + Synonym search
         if selectedCategory == .all || selectedCategory == .anime || selectedCategory == .manga {
-            if let alResults = try? await aniList.search(query: trimmed, category: selectedCategory, filter: aniListFilter) {
+            if let alResults = try? await aniList.search(
+                query: trimmed,
+                category: selectedCategory,
+                filter: aniListFilter,
+                includeAdult: showNSFWContent
+            ) {
                 combined.append(contentsOf: alResults)
             }
         }
 
         if !trimmed.isEmpty && (selectedCategory == .all || selectedCategory == .tv || selectedCategory == .movie) {
             if !tmdbApiKey.isEmpty {
-                if let tmdbResults = try? await traktTMDB.searchTMDB(query: trimmed, category: selectedCategory, tmdbKey: tmdbApiKey) {
+                if let tmdbResults = try? await traktTMDB.searchTMDB(
+                    query: trimmed,
+                    category: selectedCategory,
+                    tmdbKey: tmdbApiKey,
+                    includeAdult: showNSFWContent
+                ) {
                     combined.append(contentsOf: tmdbResults)
                 }
             }
         }
 
-        searchResults = mergeWithLibrary(combined)
+        let stage1Merged = mergeWithLibrary(combined).filter { isAllowedByNSFW($0) }
+        var ranked = SmartSearchEngine.rankCandidates(stage1Merged, rawQuery: trimmed, keywords: keywords)
+        let bestScore = ranked.first?.score ?? 0
+
+        // Stage 2: Description & Tag Fallback for multi-word plot queries or weak/empty title hits
+        if !trimmed.isEmpty && (keywords.count >= 2 || ranked.count < 3 || bestScore < 55) {
+            var fallbackItems: [MediaItem] = []
+
+            if selectedCategory == .all || selectedCategory == .anime || selectedCategory == .manga {
+                await loadAniListTaxonomyIfNeeded()
+                let taxMatch = SmartSearchEngine.matchTaxonomy(
+                    keywords: keywords,
+                    genres: availableGenres,
+                    tags: availableTags,
+                    includeAdult: showNSFWContent
+                )
+                if !taxMatch.genres.isEmpty || !taxMatch.tags.isEmpty {
+                    if let tagResults = try? await aniList.searchByTagsOrGenres(
+                        genres: taxMatch.genres,
+                        tags: taxMatch.tags,
+                        category: selectedCategory,
+                        includeAdult: showNSFWContent
+                    ) {
+                        fallbackItems.append(contentsOf: tagResults)
+                    }
+                }
+            }
+
+            if (selectedCategory == .all || selectedCategory == .tv || selectedCategory == .movie) && !tmdbApiKey.isEmpty {
+                let tmdbKeywordHits = await traktTMDB.searchTMDBByKeywords(
+                    keywords: keywords,
+                    category: selectedCategory,
+                    tmdbKey: tmdbApiKey,
+                    includeAdult: showNSFWContent
+                )
+                fallbackItems.append(contentsOf: tmdbKeywordHits)
+            }
+
+            if !fallbackItems.isEmpty {
+                let allMerged = mergeWithLibrary(stage1Merged + fallbackItems).filter { isAllowedByNSFW($0) }
+                ranked = SmartSearchEngine.rankCandidates(allMerged, rawQuery: trimmed, keywords: keywords)
+            }
+        }
+
+        annotatedSearchResults = ranked
+        searchResults = ranked.map(\.item)
     }
 
     func fetchAniListItem(id: Int) async -> MediaItem? {
@@ -1355,19 +1517,45 @@ final class KomaStore: ObservableObject {
     }
 
     func searchSuwayomiManga(query: String, alternativeQueries: [String] = []) async throws -> [SuwayomiManga] {
-        let direct = try await suwayomi.searchManga(
+        do {
+            let direct = try await suwayomi.searchManga(
+                config: suwayomiConfig,
+                query: query,
+                alternativeQueries: alternativeQueries,
+                preferredLanguages: suwayomiPreferredLanguages,
+                includeNsfw: showNSFWContent,
+                prioritySourceIds: sourceMappings.prioritySuwayomiSourceIds,
+                excludedSourceIds: sourceMappings.excludedSuwayomiSourceIds
+            )
+            unreachableServers.remove("Suwayomi")
+            if !direct.isEmpty {
+                return direct
+            }
+            let libraryList = try await suwayomi.fetchLibraryManga(config: suwayomiConfig, includeNsfw: showNSFWContent)
+            let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lowered.isEmpty else { return libraryList }
+            return libraryList.filter { $0.title.lowercased().contains(lowered) }
+        } catch {
+            if !isCancelledError(error) {
+                reportServerError(name: "Suwayomi")
+            }
+            throw error
+        }
+    }
+
+    func searchSuwayomiSourcesStreaming(
+        query: String,
+        alternativeQueries: [String] = []
+    ) -> AsyncStream<SuwayomiSourceSearchEvent> {
+        suwayomi.searchSourcesStreaming(
             config: suwayomiConfig,
             query: query,
             alternativeQueries: alternativeQueries,
-            preferredLanguages: suwayomiPreferredLanguages
+            preferredLanguages: suwayomiPreferredLanguages,
+            includeNsfw: showNSFWContent,
+            prioritySourceIds: sourceMappings.prioritySuwayomiSourceIds,
+            excludedSourceIds: sourceMappings.excludedSuwayomiSourceIds
         )
-        if !direct.isEmpty {
-            return direct
-        }
-        let libraryList = try await suwayomi.fetchLibraryManga(config: suwayomiConfig)
-        let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lowered.isEmpty else { return libraryList }
-        return libraryList.filter { $0.title.lowercased().contains(lowered) }
     }
 
     func searchAllSuwayomiSources(query: String) async {
@@ -1450,10 +1638,23 @@ final class KomaStore: ObservableObject {
 
         var needsAniListSync = false
         var needsSuwayomiSync = false
+        var undoSnap: UndoSnapshot?
 
         if shouldAdvance {
             let isDone = existingItem.totalCount != nil && completedChapterNum >= existingItem.totalCount!
             let nextStatus: TrackStatus = isDone ? .completed : (existingItem.status == .planning || existingItem.status == nil ? .current : (existingItem.status ?? .current))
+            undoSnap = UndoSnapshot(
+                itemId: existingItem.id,
+                source: .anilist,
+                anilistId: existingItem.anilistId,
+                title: existingItem.title,
+                previousStatus: existingItem.status,
+                previousProgress: existingItem.progress,
+                previousScore: existingItem.score,
+                previousSeason: nil,
+                previousEpisodeInSeason: nil,
+                summaryText: "\(existingItem.title) → Ch \(chapter.formattedChapterNumber)"
+            )
             upsertLocalItem(existingItem, status: nextStatus, progress: completedChapterNum, score: existingItem.score)
 
             if existingItem.source == .anilist,
@@ -1498,7 +1699,15 @@ final class KomaStore: ObservableObject {
                 needsAniListSync: needsAniListSync,
                 needsSuwayomiSync: needsSuwayomiSync
             )
-            showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+            if let undoSnap {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                presentUndoBanner(undoSnap)
+            } else {
+                showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+            }
+        } else if let undoSnap {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            presentUndoBanner(undoSnap)
         } else {
             showToast("Completed Ch \(chapter.formattedChapterNumber)")
         }
@@ -1570,16 +1779,17 @@ final class KomaStore: ObservableObject {
         query: String,
         alternativeQueries: [String] = []
     ) async -> [(module: DirectSourceModule, result: DirectMediaResult)] {
+        let safeModules = showNSFWContent ? modules : modules.filter { !$0.isNsfw }
         let candidates = ([query] + alternativeQueries)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard let primary = candidates.first, !modules.isEmpty else { return [] }
+        guard let primary = candidates.first, !safeModules.isEmpty else { return [] }
 
         let runtime = self.jsRuntime
         var collected: [(module: DirectSourceModule, result: DirectMediaResult)] = []
 
         await withTaskGroup(of: [(DirectSourceModule, DirectMediaResult)].self) { group in
-            for mod in modules {
+            for mod in safeModules {
                 group.addTask {
                     if let hits = try? await runtime.search(module: mod, query: primary), !hits.isEmpty {
                         return hits.map { (mod, $0) }
@@ -1700,9 +1910,22 @@ final class KomaStore: ObservableObject {
         let shouldAdvance = completedChapterNum > existingItem.progress
 
         var needsAniListSync = false
+        var undoSnap: UndoSnapshot?
         if shouldAdvance {
             let isDone = existingItem.totalCount != nil && completedChapterNum >= existingItem.totalCount!
             let nextStatus: TrackStatus = isDone ? .completed : (existingItem.status == .planning || existingItem.status == nil ? .current : (existingItem.status ?? .current))
+            undoSnap = UndoSnapshot(
+                itemId: existingItem.id,
+                source: .anilist,
+                anilistId: existingItem.anilistId,
+                title: existingItem.title,
+                previousStatus: existingItem.status,
+                previousProgress: existingItem.progress,
+                previousScore: existingItem.score,
+                previousSeason: nil,
+                previousEpisodeInSeason: nil,
+                summaryText: "\(existingItem.title) → Ch \(chapter.formattedChapterNumber)"
+            )
             upsertLocalItem(existingItem, status: nextStatus, progress: completedChapterNum, score: existingItem.score)
 
             if existingItem.source == .anilist,
@@ -1732,7 +1955,15 @@ final class KomaStore: ObservableObject {
                 needsAniListSync: true,
                 needsSuwayomiSync: false
             )
-            showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+            if let undoSnap {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                presentUndoBanner(undoSnap)
+            } else {
+                showToast("Saved Ch \(chapter.formattedChapterNumber) offline — will sync later")
+            }
+        } else if let undoSnap {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            presentUndoBanner(undoSnap)
         } else {
             showToast("Completed Ch \(chapter.formattedChapterNumber)")
         }
@@ -1838,6 +2069,18 @@ final class KomaStore: ObservableObject {
 
         let isDone = existingItem.totalCount != nil && episodeNumber >= existingItem.totalCount!
         let nextStatus: TrackStatus = isDone ? .completed : .current
+        let undoSnap = UndoSnapshot(
+            itemId: existingItem.id,
+            source: existingItem.source,
+            anilistId: existingItem.anilistId,
+            title: existingItem.title,
+            previousStatus: existingItem.status,
+            previousProgress: existingItem.progress,
+            previousScore: existingItem.score,
+            previousSeason: existingItem.currentSeason,
+            previousEpisodeInSeason: existingItem.currentEpisodeInSeason,
+            summaryText: "\(existingItem.title) → Ep. \(episodeNumber)"
+        )
         upsertLocalItem(existingItem, status: nextStatus, progress: episodeNumber, score: existingItem.score)
 
         if existingItem.source == .anilist,
@@ -1851,13 +2094,13 @@ final class KomaStore: ObservableObject {
                     progress: episodeNumber,
                     score: existingItem.score
                 )
-                showToast("Synced Ep. \(episodeNumber) to AniList")
             } catch {
                 showToast("Saved Ep. \(episodeNumber) locally (AniList sync failed)")
+                return
             }
-        } else {
-            showToast("Watched Ep. \(episodeNumber)")
         }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        presentUndoBanner(undoSnap)
     }
 
     func loadRecommendationsIfNeeded(force: Bool = false) async {
@@ -1878,8 +2121,8 @@ final class KomaStore: ObservableObject {
         isLoadingRecommendations = true
         defer { isLoadingRecommendations = false }
 
-        async let fetchedAnime = aniList.fetchRecommendations(for: animeSeeds, category: .anime, excludingIds: excludingIds)
-        async let fetchedManga = aniList.fetchRecommendations(for: mangaSeeds, category: .manga, excludingIds: excludingIds)
+        async let fetchedAnime = aniList.fetchRecommendations(for: animeSeeds, category: .anime, excludingIds: excludingIds, includeAdult: showNSFWContent)
+        async let fetchedManga = aniList.fetchRecommendations(for: mangaSeeds, category: .manga, excludingIds: excludingIds, includeAdult: showNSFWContent)
 
         let (animeRecs, mangaRecs) = await (fetchedAnime, fetchedManga)
         if !animeRecs.isEmpty {
@@ -1916,7 +2159,10 @@ final class KomaStore: ObservableObject {
                 episodeNumber: episodeNumber,
                 preferredProvider: providerToUse,
                 allProviders: seanimeProviders,
-                dub: dub
+                dub: dub,
+                includeNsfw: showNSFWContent,
+                priorityProviderIds: sourceMappings.prioritySeanimeProviderIds,
+                excludedProviderIds: sourceMappings.excludedSeanimeProviderIds
             )
             guard let chosen = seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: dub),
                   let proxied = seanime.proxiedStreamURL(config: seanimeConfig, source: chosen) else {
@@ -1988,7 +2234,10 @@ final class KomaStore: ObservableObject {
                 episodeNumber: episodeNumber,
                 preferredProvider: providerToUse,
                 allProviders: seanimeProviders,
-                dub: dub
+                dub: dub,
+                includeNsfw: showNSFWContent,
+                priorityProviderIds: sourceMappings.prioritySeanimeProviderIds,
+                excludedProviderIds: sourceMappings.excludedSeanimeProviderIds
             )
             guard let chosen = seanime.preferredVideoSource(from: resolved.sources.videoSources, dub: dub),
                   let proxied = seanime.proxiedStreamURL(config: seanimeConfig, source: chosen) else {
@@ -2013,7 +2262,7 @@ final class KomaStore: ObservableObject {
         if let local = library.first(where: { $0.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
             return local
         }
-        if let results = try? await aniList.search(query: trimmed, category: .all) {
+        if let results = try? await aniList.search(query: trimmed, category: .all, includeAdult: showNSFWContent) {
             let merged = mergeWithLibrary(results)
             return merged.first
         }
@@ -2035,7 +2284,8 @@ final class KomaStore: ObservableObject {
             remoteSuwayomiURL: remote.suwayomi.isEmpty ? nil : remote.suwayomi,
             suwayomiPreferredLanguages: suwayomiPreferredLanguages,
             directRepoURLs: directRepos.savedRepoURLs(),
-            enabledDirectModuleIds: Array(directRepos.enabledModuleIds).sorted()
+            enabledDirectModuleIds: Array(directRepos.enabledModuleIds).sorted(),
+            sourceMappings: sourceMappings.snapshot()
         )
     }
 
@@ -2102,6 +2352,50 @@ final class KomaStore: ObservableObject {
             Task {
                 await directRepos.mergeFromCloudSync(repoURLs: repoURLs, enabledIds: enabledIds)
             }
+        }
+        if let remoteMappings = remote.sourceMappings {
+            _ = sourceMappings.mergeRemote(remoteMappings)
+        }
+    }
+
+    // MARK: - Tailscale / Server Reachability Banner
+    func updateServerReachability(suwayomi: Bool?, seanime: Bool?) {
+        var next = unreachableServers
+        if suwayomiConfig.isConfigured, let suwayomi {
+            if suwayomi { next.remove("Suwayomi") } else { next.insert("Suwayomi") }
+        } else {
+            next.remove("Suwayomi")
+        }
+        if seanimeConfig.isConfigured, let seanime {
+            if seanime { next.remove("Seanime") } else { next.insert("Seanime") }
+        } else {
+            next.remove("Seanime")
+        }
+        unreachableServers = next
+        if next.isEmpty {
+            offlineBannerDismissed = false
+        }
+    }
+
+    func reportServerError(name: String) {
+        if unreachableServers.insert(name).inserted {
+            offlineBannerDismissed = false
+        }
+    }
+
+    func retryUnreachableServers() async {
+        guard !isRetryingServers else { return }
+        isRetryingServers = true
+        defer { isRetryingServers = false }
+
+        async let suwOk: Bool? = suwayomiConfig.isConfigured ? ((try? await suwayomi.testConnection(config: suwayomiConfig)) != nil) : nil
+        async let seaOk: Bool? = seanimeConfig.isConfigured ? ((try? await seanime.testConnection(config: seanimeConfig)) != nil) : nil
+        let (s, a) = await (suwOk, seaOk)
+        updateServerReachability(suwayomi: s, seanime: a)
+        if unreachableServers.isEmpty {
+            showToast("Server connection restored")
+        } else {
+            showToast("Still unreachable — check Tailscale")
         }
     }
 

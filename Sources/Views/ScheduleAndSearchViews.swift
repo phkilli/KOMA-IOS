@@ -441,9 +441,10 @@ struct SearchView: View {
     @State private var showFilterSheet = false
     @State private var showNotifications = false
     @State private var showStudio = false
+    @State private var searchDebounceTask: Task<Void, Never>?
 
     private var backdropItem: MediaItem? {
-        store.displayedSearchResults.first ?? store.seasonalAnime.first ?? store.trendingManga.first
+        store.displayedSearchResults.first ?? store.displayedSeasonalAnime.first ?? store.displayedTrendingManga.first
     }
 
     var body: some View {
@@ -481,13 +482,18 @@ struct SearchView: View {
                             suwayomiSourceToggleBar
                         }
 
-                        if store.isSearching && (!searchSuwayomiSources || store.displayedSearchResults.isEmpty) {
-                            ProgressView("Searching trackers...")
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 40)
-                        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.aniListFilter.isActive {
-                            searchResultsContent
+                        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.aniListFilter.isActive {
+                            if store.isSearching && store.displayedSearchResults.isEmpty {
+                                ProgressView("Searching trackers...")
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 40)
+                            } else {
+                                searchResultsContent
+                            }
                         } else {
+                            if !store.recentSearches.isEmpty {
+                                recentSearchesStrip
+                            }
                             discoverFeedContent
                         }
                     }
@@ -567,13 +573,31 @@ struct SearchView: View {
             TextField("Anime, Manga, Manhwa, TV, Movies...", text: $query)
                 .textFieldStyle(.plain)
                 .submitLabel(.search)
+                .onChange(of: query) { _, newValue in
+                    searchDebounceTask?.cancel()
+                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    store.instantLocalSearch(query: trimmed)
+                    guard !trimmed.isEmpty || store.aniListFilter.isActive else {
+                        store.suwayomiSearchResults = []
+                        store.directSearchResults = []
+                        return
+                    }
+                    searchDebounceTask = Task {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard !Task.isCancelled else { return }
+                        await runActiveSearch(recordHistory: false)
+                    }
+                }
                 .onSubmit {
-                    Task { await runActiveSearch() }
+                    searchDebounceTask?.cancel()
+                    Task { await runActiveSearch(recordHistory: true) }
                 }
             if !query.isEmpty {
                 Button {
+                    searchDebounceTask?.cancel()
                     query = ""
                     store.searchResults = []
+                    store.annotatedSearchResults = []
                     store.suwayomiSearchResults = []
                     store.directSearchResults = []
                 } label: {
@@ -641,20 +665,74 @@ struct SearchView: View {
         .padding(.horizontal, 16)
     }
 
-    private func runActiveSearch() async {
+    private var recentSearchesStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Recent Searches")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear") {
+                    store.clearRecentSearches()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.recentSearches, id: \.self) { term in
+                        HStack(spacing: 6) {
+                            Button {
+                                query = term
+                                searchDebounceTask?.cancel()
+                                Task { await runActiveSearch(recordHistory: true) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption2)
+                                    Text(term)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                store.removeRecentSearch(term)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .komaEditorialCard(cornerRadius: 999)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func runActiveSearch(recordHistory: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || store.aniListFilter.isActive else {
             store.searchResults = []
+            store.annotatedSearchResults = []
             return
         }
         let canSearchSources = !trimmed.isEmpty && searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
         if canSearchSources {
-            async let trackerTask: Void = store.search(query: trimmed)
+            async let trackerTask: Void = store.search(query: trimmed, recordHistory: recordHistory)
             async let suwayomiTask: Void = store.suwayomiConfig.isConfigured ? store.searchAllSuwayomiSources(query: trimmed) : ()
             async let directTask: Void = !store.directRepos.enabledMangaModules.isEmpty ? store.searchAllDirectMangaSources(query: trimmed) : ()
             _ = await (trackerTask, suwayomiTask, directTask)
         } else {
-            await store.search(query: trimmed)
+            await store.search(query: trimmed, recordHistory: recordHistory)
         }
     }
 
@@ -679,10 +757,10 @@ struct SearchView: View {
             .padding(.top, 50)
         } else {
             VStack(alignment: .leading, spacing: 16) {
-                if !store.displayedSearchResults.isEmpty {
+                if !store.displayedAnnotatedSearchResults.isEmpty {
                     LazyVStack(spacing: 12) {
-                        ForEach(store.displayedSearchResults) { item in
-                            searchResultRow(item)
+                        ForEach(store.displayedAnnotatedSearchResults) { entry in
+                            searchResultRow(entry.item, badge: entry.badge)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -843,13 +921,13 @@ struct SearchView: View {
 
     @ViewBuilder
     private var discoverFeedContent: some View {
-        if store.isLoadingDiscover && store.seasonalAnime.isEmpty && store.trendingManga.isEmpty {
+        if store.isLoadingDiscover && store.displayedSeasonalAnime.isEmpty && store.displayedTrendingManga.isEmpty {
             ProgressView("Loading trending picks...")
                 .frame(maxWidth: .infinity)
                 .padding(.top, 50)
         } else {
-            if (store.selectedCategory == .all || store.selectedCategory == .anime) && !store.seasonalAnime.isEmpty {
-                discoverCarousel(title: "Airing This Season", items: store.seasonalAnime)
+            if (store.selectedCategory == .all || store.selectedCategory == .anime) && !store.displayedSeasonalAnime.isEmpty {
+                discoverCarousel(title: "Airing This Season", items: store.displayedSeasonalAnime)
             }
 
             if (store.selectedCategory == .all || store.selectedCategory == .manga) && !store.displayedTrendingManga.isEmpty {
@@ -915,7 +993,7 @@ struct SearchView: View {
         }
     }
 
-    private func searchResultRow(_ item: MediaItem) -> some View {
+    private func searchResultRow(_ item: MediaItem, badge: SearchMatchBadge? = nil) -> some View {
         HStack(spacing: 10) {
             NavigationLink(destination: MediaDetailView(
                 item: item,
@@ -965,6 +1043,20 @@ struct SearchView: View {
                             Text(status.displayName(for: item.category))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(store.selectedTheme.accentColor)
+                        }
+
+                        if let badge {
+                            HStack(spacing: 4) {
+                                Image(systemName: badge.icon)
+                                    .font(.system(size: 9, weight: .bold))
+                                Text(badge.displayText)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(store.selectedTheme.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(store.selectedTheme.accentColor)
                         }
                     }
                     Spacer(minLength: 4)
@@ -1079,33 +1171,35 @@ struct MediaFilterBar: View {
                     .buttonStyle(.plain)
                 }
 
-                // Quick 18+ / NSFW cycle chip
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    switch filter.adultFilter {
-                    case .safeOnly: filter.adultFilter = .includeAdult
-                    case .includeAdult: filter.adultFilter = .adultOnly
-                    case .adultOnly: filter.adultFilter = .safeOnly
+                // Quick 18+ / NSFW cycle chip (only when global NSFW toggle is ON)
+                if store.showNSFWContent {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        switch filter.adultFilter {
+                        case .safeOnly: filter.adultFilter = .includeAdult
+                        case .includeAdult: filter.adultFilter = .adultOnly
+                        case .adultOnly: filter.adultFilter = .safeOnly
+                        }
+                        onFilterChanged()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: filter.adultFilter == .safeOnly ? "eye.slash" : "18.circle.fill")
+                                .font(.caption2.weight(.bold))
+                            Text(filter.adultFilter.rawValue)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            filter.adultFilter != .safeOnly
+                                ? AnyShapeStyle(Color.red.opacity(0.85))
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(filter.adultFilter != .safeOnly ? .white : .primary)
                     }
-                    onFilterChanged()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: filter.adultFilter == .safeOnly ? "eye.slash" : "18.circle.fill")
-                            .font(.caption2.weight(.bold))
-                        Text(filter.adultFilter.rawValue)
-                            .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(
-                        filter.adultFilter != .safeOnly
-                            ? AnyShapeStyle(Color.red.opacity(0.85))
-                            : AnyShapeStyle(Color.primary.opacity(0.08)),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(filter.adultFilter != .safeOnly ? .white : .primary)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 // Quick Isekai tag toggle
                 let isIsekai = filter.tags.contains("Isekai")
@@ -1213,14 +1307,17 @@ struct MediaFilterSheet: View {
 
     private var matchingGenres: [String] {
         let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return store.availableGenres }
-        return store.availableGenres.filter { $0.localizedCaseInsensitiveContains(q) }
+        let base = store.showNSFWContent
+            ? store.availableGenres
+            : store.availableGenres.filter { $0.caseInsensitiveCompare("Hentai") != .orderedSame }
+        guard !q.isEmpty else { return base }
+        return base.filter { $0.localizedCaseInsensitiveContains(q) }
     }
 
     private var matchingTags: [AniListTagOption] {
         let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let pool = store.availableTags.filter { tag in
-            if draft.adultFilter == .safeOnly && tag.isAdult {
+            if (!store.showNSFWContent || draft.adultFilter == .safeOnly) && tag.isAdult {
                 return false
             }
             return true
@@ -1287,14 +1384,16 @@ struct MediaFilterSheet: View {
                     audioFilterSection
                 }
 
-                // Content Rating (3-state isAdult)
-                Section("Content Rating") {
-                    Picker("Content Rating", selection: $draft.adultFilter) {
-                        ForEach(AdultContentFilter.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                // Content Rating (3-state isAdult — only shown when global NSFW toggle is ON)
+                if store.showNSFWContent {
+                    Section("Content Rating") {
+                        Picker("Content Rating", selection: $draft.adultFilter) {
+                            ForEach(AdultContentFilter.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
                 }
 
                 if (category == .anime || category == .all) && !isAudioSearchMatch {

@@ -44,7 +44,7 @@ final class ImageCacheManager: @unchecked Sendable {
         memoryCache.object(forKey: urlString as NSString)
     }
 
-    func loadImage(from urlString: String) async -> UIImage? {
+    func loadImage(from urlString: String, maxPixelSize: CGFloat = 720) async -> UIImage? {
         if let mem = memoryImage(for: urlString) {
             return mem
         }
@@ -52,7 +52,7 @@ final class ImageCacheManager: @unchecked Sendable {
         let fileURL = diskURL(for: urlString)
         return await deduplicator.load(urlString: urlString) { [weak self] in
             if let data = try? Data(contentsOf: fileURL),
-               let diskImage = await self?.decodeImageOffMain(from: data) {
+               let diskImage = await self?.decodeImageOffMain(from: data, maxPixelSize: maxPixelSize) {
                 self?.storeInMemory(diskImage, for: urlString)
                 return diskImage
             }
@@ -67,7 +67,7 @@ final class ImageCacheManager: @unchecked Sendable {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                guard let image = await self?.decodeImageOffMain(from: data) else { return nil }
+                guard let image = await self?.decodeImageOffMain(from: data, maxPixelSize: maxPixelSize) else { return nil }
                 try? data.write(to: fileURL, options: .atomic)
                 self?.storeInMemory(image, for: urlString)
                 return image

@@ -5,6 +5,7 @@ import UIKit
 struct MediaDetailView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let item: MediaItem
     let preferDubOverride: Bool?
 
@@ -106,6 +107,8 @@ struct MediaDetailView: View {
                         relationsSection
                     }
                 }
+                .frame(maxWidth: horizontalSizeClass == .regular ? 860 : .infinity)
+                .frame(maxWidth: .infinity)
                 .padding(.bottom, 160)
             }
             .ignoresSafeArea(edges: .top)
@@ -118,6 +121,7 @@ struct MediaDetailView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .sensoryFeedback(.selection, trigger: status)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 8) {
@@ -699,14 +703,17 @@ struct MediaDetailView: View {
                 store.showToast("Configure Seanime or add a Direct JS repo in Settings.")
                 return
             }
+            let pinnedAnime = store.sourceMappings.animeMapping(for: liveItem)
             let targetEp: Int
             if let rec = localWatchRecord {
                 targetEp = rec.hasResumableLastEpisode ? rec.lastEpisodeNumber : rec.nextTargetEpisodeNumber
+            } else if let pinnedEp = pinnedAnime?.lastEpisodeNumber {
+                targetEp = max(1, pinnedEp)
             } else {
                 targetEp = max(1, progress + 1)
             }
-            let dub = localWatchRecord?.prefersDub ?? preferDubOverride ?? store.seanimePreferDub
-            let prov = localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
+            let dub = pinnedAnime?.preferDub ?? localWatchRecord?.prefersDub ?? preferDubOverride ?? store.seanimePreferDub
+            let prov = pinnedAnime?.providerId ?? localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
 
             switch store.defaultAnimePlayer {
             case .koma:
@@ -805,7 +812,10 @@ struct MediaDetailView: View {
             anilistId: mediaId,
             preferredProvider: provider.isEmpty ? store.seanimeDefaultProvider : provider,
             allProviders: store.seanimeProviders,
-            dub: dub
+            dub: dub,
+            includeNsfw: store.showNSFWContent,
+            priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+            excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
         )
         let resolvedProvider = fallback?.providerId ?? (provider.isEmpty ? store.seanimeDefaultProvider : provider)
         let eps = (fallback?.episodes.isEmpty == false)
@@ -858,23 +868,47 @@ struct MediaDetailView: View {
             isLaunchingHeroMedia = true
             defer { isLaunchingHeroMedia = false }
 
-            if let mangaId = store.suwayomiMangaId(for: item.id),
+            let pinned = store.sourceMappings.mangaMapping(for: liveItem)
+            if let mangaId = pinned?.suwayomiMangaId ?? store.suwayomiMangaId(for: item.id),
                let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: mangaId, refreshOnline: false),
                !fetched.isEmpty {
                 let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
-                let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
-                heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
+                let idx: Int
+                let initialPage: Int
+                if let pinned,
+                   let chId = pinned.lastChapterId,
+                   let pinnedIdx = asc.firstIndex(where: { $0.id == chId }) {
+                    idx = pinnedIdx
+                    initialPage = pinned.lastPageIndex
+                } else {
+                    idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
+                    initialPage = 0
+                }
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: asc,
+                    initialIndex: idx,
+                    initialPageIndex: initialPage
+                )
                 return
             }
 
+            let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
             if let matches = try? await store.searchSuwayomiManga(
                 query: item.title,
-                alternativeQueries: [item.subtitle].compactMap { $0 }
+                alternativeQueries: altTitles
             ),
                let best = matches.first,
                let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: best.id, refreshOnline: false),
                !fetched.isEmpty {
                 store.saveSuwayomiMangaId(best.id, for: item.id)
+                store.sourceMappings.pinMangaSource(
+                    for: liveItem,
+                    sourceId: best.sourceId ?? "suwayomi",
+                    sourceName: best.sourceName ?? "Suwayomi",
+                    suwayomiMangaId: best.id,
+                    mangaTitle: best.title
+                )
                 let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
                 let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
                 heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
@@ -1124,6 +1158,9 @@ struct SettingsView: View {
     @State private var directRepoStatusMessage: String?
     @State private var directRepoStatusSuccess = false
     @State private var testingDirectModule: DirectSourceModule?
+    @State private var imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
+    @State private var isTestingAllServers = false
+    @State private var serverHealthReport: String?
 
     private var aniListHealth: KomaHealthState {
         store.auth.aniListToken != nil ? .connected : .inactive
@@ -1158,7 +1195,10 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Appearance") {
+            Section {
+                Toggle("Show NSFW Content", isOn: $store.showNSFWContent)
+                    .sensoryFeedback(.selection, trigger: store.showNSFWContent)
+
                 Picker("Theme Mode", selection: $store.themeMode) {
                     ForEach(AppThemeMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -1167,6 +1207,11 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
 
                 Toggle("Animated Launch Screen", isOn: $store.animatedLaunchScreenEnabled)
+                    .sensoryFeedback(.selection, trigger: store.animatedLaunchScreenEnabled)
+            } header: {
+                Text("Appearance & Content")
+            } footer: {
+                Text("When Show NSFW Content is off, adult titles and 18+ extensions are filtered across AniList, TMDB, Suwayomi, Seanime, and notifications.")
             }
 
             // AniList Connection
@@ -1329,7 +1374,12 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
-                Toggle("Prefer Dubbed Audio", isOn: $store.seanimePreferDub)
+                Picker("Default Anime Audio", selection: $store.seanimePreferDub) {
+                    Text("Sub").tag(false)
+                    Text("Dub").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .sensoryFeedback(.selection, trigger: store.seanimePreferDub)
 
                 Picker("Default Anime Player", selection: $store.defaultAnimePlayer) {
                     ForEach(AnimePlayerPreference.allCases) { pref in
@@ -1339,11 +1389,18 @@ struct SettingsView: View {
 
                 if !store.seanimeProviders.isEmpty {
                     Picker("Default Provider", selection: $store.seanimeDefaultProvider) {
-                        ForEach(store.seanimeProviders) { prov in
+                        ForEach(store.seanimeProviders.filter { store.showNSFWContent || !SeanimeService.isAdultProvider($0) }) { prov in
                             Text(prov.supportsDubAudio ? "\(prov.name) · DUB" : prov.name)
                                 .tag(prov.id)
                         }
                     }
+                }
+
+                NavigationLink {
+                    SourcePrioritySettingsView()
+                        .environmentObject(store)
+                } label: {
+                    Label("Priority & Excluded Sources", systemImage: "star.leadinghalf.filled")
                 }
 
                 Button {
@@ -1464,6 +1521,13 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!store.suwayomiConfig.isConfigured)
+
+                NavigationLink {
+                    SourcePrioritySettingsView()
+                        .environmentObject(store)
+                } label: {
+                    Label("Priority & Excluded Sources", systemImage: "star.leadinghalf.filled")
+                }
             } header: {
                 sectionHeaderWithDot("Suwayomi Server (Reader & Downloads)", state: suwayomiHealth)
             }
@@ -1487,6 +1551,9 @@ struct SettingsView: View {
 
             // Cross-Device Sync (Private GitHub Gist)
             crossDeviceSyncSection
+
+            // Storage & Sync Health
+            storageAndHealthSection
 
             // Trakt + TMDB Connection
             Section {
@@ -1809,6 +1876,115 @@ struct SettingsView: View {
         }
     }
 
+    private var storageAndHealthSection: some View {
+        Section {
+            HStack {
+                Label("Image Cache", systemImage: "photo.stack")
+                Spacer()
+                Text(imageCacheSizeText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                ImageCacheManager.shared.clearCache()
+                imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
+                store.showToast("Cleared image cache")
+            } label: {
+                Label("Clear Cache", systemImage: "trash")
+            }
+
+            HStack {
+                Label("Last Gist Sync", systemImage: "icloud.and.arrow.up")
+                Spacer()
+                if let lastSync = store.lastCloudSyncAt {
+                    Text(lastSync, style: .relative)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Never")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                Task { await store.syncWithGitHubGist(manual: true) }
+            } label: {
+                HStack {
+                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    Spacer()
+                    if store.isSyncingCloud {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(store.githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
+
+            Button {
+                Task { await runAllServerHealthCheck() }
+            } label: {
+                HStack {
+                    Label("Test Server Connection", systemImage: "antenna.radiowaves.left.and.right")
+                    Spacer()
+                    if isTestingAllServers {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(isTestingAllServers || (!store.suwayomiConfig.isConfigured && !store.seanimeConfig.isConfigured))
+
+            if let serverHealthReport {
+                Text(serverHealthReport)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Storage & Sync")
+        }
+        .onAppear {
+            imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
+        }
+    }
+
+    private func runAllServerHealthCheck() async {
+        isTestingAllServers = true
+        defer { isTestingAllServers = false }
+        var lines: [String] = []
+        var suwOk: Bool? = nil
+        var seaOk: Bool? = nil
+
+        if store.suwayomiConfig.isConfigured {
+            let start = Date()
+            do {
+                let info = try await store.testSuwayomiConnection()
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                suwOk = true
+                lines.append("Suwayomi: Online (\(ms)ms · v\(info.version))")
+            } catch {
+                suwOk = false
+                lines.append("Suwayomi: Offline (\(error.localizedDescription))")
+            }
+        }
+
+        if store.seanimeConfig.isConfigured {
+            let start = Date()
+            do {
+                let res = try await store.testSeanimeConnection()
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                seaOk = true
+                lines.append("Seanime: Online (\(ms)ms · v\(res.status.version))")
+            } catch {
+                seaOk = false
+                lines.append("Seanime: Offline (\(error.localizedDescription))")
+            }
+        }
+
+        store.updateServerReachability(suwayomi: suwOk, seanime: seaOk)
+        serverHealthReport = lines.joined(separator: "\n")
+    }
+
     private func sectionHeaderWithDot(_ title: String, state: KomaHealthState) -> some View {
         HStack(spacing: 6) {
             KomaStatusDot(state: state)
@@ -1836,6 +2012,7 @@ private struct SeanimeAnimeSection: View {
     @State private var playerContext: AnimePlayerLaunchContext?
     @State private var askEpisodeNumber: Int?
     @State private var showPlayerPicker = false
+    @State private var showProviderSearch = false
     @State private var hasInitializedPreferences = false
     @State private var episodeLoadTask: Task<Void, Never>?
 
@@ -1931,26 +2108,23 @@ private struct SeanimeAnimeSection: View {
                     .buttonStyle(.plain)
 
                     if !store.seanimeProviders.isEmpty {
-                        Menu {
-                            ForEach(store.seanimeProviders) { prov in
-                                Button {
-                                    selectedProvider = prov.id
-                                    store.watchHistory.setPreferredAudio(item: item, isDub: isDub, provider: prov.id)
-                                    episodes = []
-                                    triggerEpisodeLoad()
-                                } label: {
-                                    Label(
-                                        prov.supportsDubAudio ? "\(prov.name) (DUB)" : prov.name,
-                                        systemImage: selectedProvider == prov.id ? "checkmark" : "play.rectangle"
-                                    )
-                                }
-                            }
+                        Button {
+                            showProviderSearch = true
                         } label: {
-                            Image(systemName: "server.rack")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 28, height: 28)
-                                .background(Color.primary.opacity(0.08), in: Circle())
+                            HStack(spacing: 4) {
+                                Text("Source: \(activeProviderName.isEmpty ? "Auto" : activeProviderName)")
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.left.arrow.right")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                            .foregroundStyle(.primary)
                         }
+                        .buttonStyle(.plain)
                     }
 
                     Button {
@@ -2061,7 +2235,10 @@ private struct SeanimeAnimeSection: View {
         .task(id: item.id) {
             if !hasInitializedPreferences {
                 hasInitializedPreferences = true
-                if let saved = store.watchHistory.record(for: item.anilistId) {
+                if let pinned = store.sourceMappings.animeMapping(for: item) {
+                    isDub = pinned.preferDub
+                    selectedProvider = pinned.providerId
+                } else if let saved = store.watchHistory.record(for: item.anilistId) {
                     isDub = saved.prefersDub
                     if let savedProv = saved.preferredProvider, !savedProv.isEmpty {
                         selectedProvider = savedProv
@@ -2077,6 +2254,24 @@ private struct SeanimeAnimeSection: View {
             if store.seanimeConfig.isConfigured && !selectedProvider.isEmpty && episodes.isEmpty {
                 await loadEpisodes()
             }
+        }
+        .sheet(isPresented: $showProviderSearch) {
+            SeanimeProviderSearchSheet(item: item, initialDub: isDub) { match in
+                selectedProvider = match.providerId
+                isDub = match.isDub
+                episodes = match.episodes
+                errorMessage = nil
+                store.sourceMappings.pinAnimeSource(
+                    for: item,
+                    providerId: match.providerId,
+                    providerName: match.providerName,
+                    preferDub: match.isDub
+                )
+                store.watchHistory.setPreferredAudio(item: item, isDub: match.isDub, provider: match.providerId)
+                store.scheduleCloudSyncPush()
+                store.showToast("Pinned \(match.providerName)")
+            }
+            .environmentObject(store)
         }
         .onDisappear {
             episodeLoadTask?.cancel()
@@ -2379,7 +2574,10 @@ private struct SeanimeAnimeSection: View {
                 anilistId: mediaId,
                 preferredProvider: selectedProvider,
                 allProviders: store.seanimeProviders,
-                dub: isDub
+                dub: isDub,
+                includeNsfw: store.showNSFWContent,
+                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
             )
             guard !Task.isCancelled else { return }
             episodes = result.episodes
@@ -2412,7 +2610,10 @@ private struct SeanimeAnimeSection: View {
                     anilistId: mediaId,
                     preferredProvider: selectedProvider,
                     allProviders: store.seanimeProviders,
-                    dub: prevDub
+                    dub: prevDub,
+                    includeNsfw: store.showNSFWContent,
+                    priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                    excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
                 ) {
                     episodes = fallback.episodes
                     selectedProvider = fallback.providerId
@@ -2510,14 +2711,23 @@ private struct SuwayomiMangaSection: View {
                 Spacer()
 
                 if store.suwayomiConfig.isConfigured {
+                    let sourceChipLabel = store.sourceMappings.mangaMapping(for: item)?.sourceName
+                        ?? matchedManga?.sourceName
+                        ?? "Auto"
                     Button {
                         showMatchPicker = true
                     } label: {
-                        Label("Switch Source", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                        HStack(spacing: 4) {
+                            Text("Source: \(sourceChipLabel)")
+                                .lineLimit(1)
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
                     }
                     .buttonStyle(.plain)
 
@@ -2619,11 +2829,21 @@ private struct SuwayomiMangaSection: View {
             }
         }
         .sheet(isPresented: $showMatchPicker) {
+            let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
             SuwayomiMatchPickerSheet(
                 initialQuery: item.title,
-                alternativeTitle: item.subtitle,
+                alternativeTitles: altTitles,
                 onSelect: { selected in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     store.saveSuwayomiMangaId(selected.id, for: item.id)
+                    store.sourceMappings.pinMangaSource(
+                        for: item,
+                        sourceId: selected.sourceId ?? "suwayomi",
+                        sourceName: selected.sourceName ?? "Suwayomi",
+                        suwayomiMangaId: selected.id,
+                        mangaTitle: selected.title
+                    )
+                    store.scheduleCloudSyncPush()
                     matchedManga = selected
                     Task { await loadChapters(refreshOnline: true) }
                 }
@@ -2754,10 +2974,13 @@ private struct SuwayomiMangaSection: View {
     private func openChapter(_ chapter: SuwayomiChapter) {
         let asc = ascendingChapters
         let idx = asc.firstIndex(where: { $0.id == chapter.id }) ?? 0
+        let pinned = store.sourceMappings.mangaMapping(for: item)
+        let startPage = (pinned?.lastChapterId == chapter.id) ? (pinned?.lastPageIndex ?? 0) : 0
         readerContext = ReaderLaunchContext(
             item: item,
             chapters: asc,
-            initialIndex: idx
+            initialIndex: idx,
+            initialPageIndex: startPage
         )
     }
 
@@ -2769,12 +2992,15 @@ private struct SuwayomiMangaSection: View {
 
         do {
             let mangaId: Int
-            if let savedId = store.suwayomiMangaId(for: item.id) {
+            if let pinned = store.sourceMappings.mangaMapping(for: item) {
+                mangaId = pinned.suwayomiMangaId
+            } else if let savedId = store.suwayomiMangaId(for: item.id) {
                 mangaId = savedId
             } else {
+                let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
                 let matches = try await store.searchSuwayomiManga(
                     query: item.title,
-                    alternativeQueries: [item.subtitle].compactMap { $0 }
+                    alternativeQueries: altTitles
                 )
                 guard let best = matches.first else {
                     errorMessage = "No match found in Suwayomi for \"\(item.title)\"."
@@ -2783,6 +3009,13 @@ private struct SuwayomiMangaSection: View {
                 matchedManga = best
                 mangaId = best.id
                 store.saveSuwayomiMangaId(best.id, for: item.id)
+                store.sourceMappings.pinMangaSource(
+                    for: item,
+                    sourceId: best.sourceId ?? "suwayomi",
+                    sourceName: best.sourceName ?? "Suwayomi",
+                    suwayomiMangaId: best.id,
+                    mangaTitle: best.title
+                )
             }
 
             let fetched = try await store.suwayomi.fetchChapters(
@@ -2805,23 +3038,39 @@ private struct SuwayomiMatchPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String
-    @State private var results: [SuwayomiManga] = []
+    @State private var groupedResults: [(sourceName: String, mangas: [SuwayomiManga])] = []
+    @State private var completedSources = 0
+    @State private var totalSources = 0
+    @State private var currentSourceName = ""
     @State private var isSearching = false
     @State private var errorMessage: String?
+    @State private var searchTask: Task<Void, Never>?
 
     let initialTitle: String
-    let alternativeTitle: String?
+    let alternativeTitles: [String]
     let onSelect: (SuwayomiManga) -> Void
 
     init(
         initialQuery: String,
-        alternativeTitle: String? = nil,
+        alternativeTitles: [String] = [],
         onSelect: @escaping (SuwayomiManga) -> Void
     ) {
         _query = State(initialValue: initialQuery)
         self.initialTitle = initialQuery
-        self.alternativeTitle = alternativeTitle
+        self.alternativeTitles = alternativeTitles
         self.onSelect = onSelect
+    }
+
+    private var uniqueTitleChips: [String] {
+        var seen = Set<String>()
+        var chips: [String] = []
+        for raw in ([initialTitle] + alternativeTitles) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !trimmed.isEmpty, seen.insert(key).inserted else { continue }
+            chips.append(trimmed)
+        }
+        return Array(chips.prefix(4))
     }
 
     var body: some View {
@@ -2831,35 +3080,26 @@ private struct SuwayomiMatchPickerSheet: View {
                     HStack {
                         TextField("Search all Suwayomi sources...", text: $query)
                             .submitLabel(.search)
-                            .onSubmit { Task { await runSearch() } }
+                            .onSubmit { startStreamingSearch(useAlternatives: false) }
                         Button("Search") {
-                            Task { await runSearch() }
+                            startStreamingSearch(useAlternatives: false)
                         }
                         .fontWeight(.semibold)
                     }
 
-                    if let alt = alternativeTitle,
-                       !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       alt.caseInsensitiveCompare(initialTitle) != .orderedSame {
+                    if uniqueTitleChips.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                Button(initialTitle) {
-                                    query = initialTitle
-                                    Task { await runSearch() }
+                                ForEach(uniqueTitleChips, id: \.self) { chip in
+                                    Button(chip) {
+                                        query = chip
+                                        startStreamingSearch(useAlternatives: false)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
                                 }
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-
-                                Button(alt) {
-                                    query = alt
-                                    Task { await runSearch() }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
                             }
                         }
                         .buttonStyle(.plain)
@@ -2868,46 +3108,69 @@ private struct SuwayomiMatchPickerSheet: View {
 
                 if isSearching {
                     Section {
-                        HStack {
-                            ProgressView()
-                            Text("Searching Suwayomi...")
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .scaleEffect(0.85)
+                                Text(totalSources > 0 ? "Searching \(completedSources) / \(totalSources) sources…" : "Starting multi-source search…")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if !currentSourceName.isEmpty {
+                                    Text(currentSourceName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if totalSources > 0 {
+                                ProgressView(value: Double(completedSources), total: Double(totalSources))
+                                    .tint(store.selectedTheme.accentColor)
+                            }
                         }
+                        .padding(.vertical, 4)
                     }
-                } else if let errorMessage {
+                }
+
+                if let errorMessage {
                     Section {
                         Text(errorMessage)
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+                } else if groupedResults.isEmpty && !isSearching {
+                    Section {
+                        Text("No matches found across active sources.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
-                    Section("Matches (\(results.count))") {
-                        ForEach(results) { manga in
-                            Button {
-                                onSelect(manga)
-                                dismiss()
-                            } label: {
-                                HStack(spacing: 12) {
-                                    PosterImage(urlString: manga.thumbnailUrl, cornerRadius: 8)
-                                        .frame(width: 40, height: 56)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(manga.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        HStack(spacing: 6) {
-                                            if let src = manga.sourceName {
-                                                Text(src)
+                    ForEach(groupedResults, id: \.sourceName) { group in
+                        Section("\(group.sourceName) (\(group.mangas.count))") {
+                            ForEach(group.mangas) { manga in
+                                Button {
+                                    searchTask?.cancel()
+                                    onSelect(manga)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        PosterImage(urlString: manga.thumbnailUrl, cornerRadius: 8)
+                                            .frame(width: 40, height: 56)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(manga.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            HStack(spacing: 6) {
+                                                if let count = manga.chaptersCount {
+                                                    Text("\(count) ch")
+                                                }
+                                                if manga.inLibrary {
+                                                    Text("· In Library")
+                                                        .foregroundStyle(.green)
+                                                }
                                             }
-                                            if let count = manga.chaptersCount {
-                                                Text("· \(count) ch")
-                                            }
-                                            if manga.inLibrary {
-                                                Text("· In Library")
-                                                    .foregroundStyle(.green)
-                                            }
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                         }
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
                                     }
                                 }
                             }
@@ -2919,24 +3182,63 @@ private struct SuwayomiMatchPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        searchTask?.cancel()
+                        dismiss()
+                    }
                 }
             }
-            .task {
-                await runSearch(useAlternative: true)
+            .onAppear {
+                startStreamingSearch(useAlternatives: true)
+            }
+            .onDisappear {
+                searchTask?.cancel()
             }
         }
     }
 
-    private func runSearch(useAlternative: Bool = false) async {
-        isSearching = true
+    private func startStreamingSearch(useAlternatives: Bool) {
+        searchTask?.cancel()
+        groupedResults = []
+        completedSources = 0
+        totalSources = 0
+        currentSourceName = ""
         errorMessage = nil
-        defer { isSearching = false }
-        do {
-            let alts = useAlternative ? [alternativeTitle].compactMap { $0 } : []
-            results = try await store.searchSuwayomiManga(query: query, alternativeQueries: alts)
-        } catch {
-            errorMessage = error.localizedDescription
+        isSearching = true
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            isSearching = false
+            return
+        }
+        let alts = useAlternatives ? alternativeTitles : []
+
+        searchTask = Task {
+            let stream = store.searchSuwayomiSourcesStreaming(
+                query: trimmed,
+                alternativeQueries: alts
+            )
+            for await event in stream {
+                if Task.isCancelled { break }
+                switch event {
+                case .progress(let completed, let total, let srcName):
+                    completedSources = completed
+                    totalSources = total
+                    currentSourceName = srcName
+                case .sourceMatches(_, let srcName, let mangas):
+                    if let idx = groupedResults.firstIndex(where: { $0.sourceName == srcName }) {
+                        var existing = groupedResults[idx].mangas
+                        let existingIds = Set(existing.map(\.id))
+                        for m in mangas where !existingIds.contains(m.id) {
+                            existing.append(m)
+                        }
+                        groupedResults[idx] = (srcName, existing)
+                    } else {
+                        groupedResults.append((srcName, mangas))
+                    }
+                }
+            }
+            isSearching = false
         }
     }
 }
@@ -3017,7 +3319,7 @@ private struct SuwayomiReposAndExtensionsSheet: View {
     private var filteredExtensions: [SuwayomiExtension] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return extensions.filter { ext in
-            if !showNSFW && ext.isNsfw { return false }
+            if (!store.showNSFWContent || !showNSFW) && ext.isNsfw { return false }
             if installedOnly && !ext.isInstalled { return false }
             if selectedLang != "all_langs" && ext.lang.lowercased() != selectedLang { return false }
             if !q.isEmpty {
@@ -3103,7 +3405,9 @@ private struct SuwayomiReposAndExtensionsSheet: View {
                     }
 
                     Toggle("Installed Only", isOn: $installedOnly)
-                    Toggle("Show 18+ / NSFW", isOn: $showNSFW)
+                    if store.showNSFWContent {
+                        Toggle("Show 18+ / NSFW", isOn: $showNSFW)
+                    }
                 }
 
                 if let errorMessage {

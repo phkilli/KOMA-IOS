@@ -155,6 +155,16 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var relations: [RelatedMedia]
     var malId: Int? = nil
     var hasEnglishDubSignal: Bool? = nil
+    var isAdult: Bool? = nil
+    var romajiTitle: String? = nil
+    var nativeTitle: String? = nil
+    var synonyms: [String]? = nil
+    var tags: [String]? = nil
+
+    var isNSFW: Bool {
+        if isAdult == true { return true }
+        return genres.contains { $0.caseInsensitiveCompare("Hentai") == .orderedSame }
+    }
 
     var isInLibrary: Bool { status != nil }
 
@@ -253,6 +263,7 @@ struct ScheduleItem: Identifiable, Hashable {
     let category: MediaCategory
     let coverURL: String?
     let accentHex: String?
+    var isAdult: Bool? = nil
 }
 
 struct MangaDropItem: Identifiable, Hashable {
@@ -269,6 +280,7 @@ struct MangaDropItem: Identifiable, Hashable {
     let mangaSubType: MangaSubFilter
     let badgeText: String
     let userProgress: Int?
+    var isAdult: Bool? = nil
 
     var isNewForUser: Bool {
         guard let ch = chapterNumber, let prog = userProgress else { return false }

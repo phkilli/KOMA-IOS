@@ -233,6 +233,7 @@ struct HomeView: View {
 // MARK: - Library Screen
 struct LibraryView: View {
     @EnvironmentObject var store: KomaStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Binding var showSettings: Bool
     @State private var localFilterText = ""
     @State private var showStudio = false
@@ -240,10 +241,9 @@ struct LibraryView: View {
     @State private var showPickForMe = false
     @State private var showDownloads = false
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
-    ]
+    private var gridColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 175 : 152), spacing: 14)]
+    }
 
     var body: some View {
         NavigationStack {
@@ -395,7 +395,7 @@ struct LibraryView: View {
             }
         }
         .padding(12)
-        .liquidGlass(cornerRadius: 16)
+        .komaEditorialCard(cornerRadius: 16)
         .padding(.horizontal, 16)
     }
 

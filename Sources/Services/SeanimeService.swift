@@ -125,6 +125,21 @@ struct SeanimeResolvedPlayback: Sendable {
     let checkedProviders: [String]
 }
 
+struct SeanimeProviderMatch: Identifiable, Hashable, Sendable {
+    var id: String { providerId }
+    let providerId: String
+    let providerName: String
+    let episodeCount: Int
+    let episodes: [SeanimeEpisode]
+    let supportsDub: Bool
+    let isDub: Bool
+}
+
+enum SeanimeProviderSearchEvent: Sendable {
+    case progress(completed: Int, total: Int, providerName: String)
+    case match(SeanimeProviderMatch)
+}
+
 enum SeanimeError: LocalizedError {
     case notConfigured
     case invalidURL
@@ -356,19 +371,34 @@ final class SeanimeService: Sendable {
         return decoded.data
     }
 
+    static func isAdultProvider(_ prov: SeanimeProvider) -> Bool {
+        let lowerId = prov.id.lowercased()
+        let lowerName = prov.name.lowercased()
+        return lowerId.contains("18")
+            || lowerName.contains("18+")
+            || lowerId.contains("hentai")
+            || lowerName.contains("hentai")
+            || lowerId.contains("nsfw")
+            || lowerId.contains("hanime")
+            || lowerName.contains("hanime")
+    }
+
     // MARK: - Provider Ordering & Dub/Sub Fallback
     func orderedProviders(
         from providers: [SeanimeProvider],
         preferredId: String,
-        dub: Bool
+        dub: Bool,
+        includeNsfw: Bool = false,
+        priorityProviderIds: [String] = [],
+        excludedProviderIds: Set<String> = []
     ) -> [SeanimeProvider] {
         let eligible = providers.filter { prov in
-            let isAdult = prov.id.contains("18") || prov.name.contains("18+") || prov.id.contains("hentai")
-            if isAdult { return false }
+            if !includeNsfw && Self.isAdultProvider(prov) { return false }
+            if excludedProviderIds.contains(prov.id) { return false }
             return dub ? prov.supportsDubAudio : true
         }
 
-        let priorityOrder = [
+        let defaultPriorityOrder = [
             "aq-anizone",
             "aq-anikoto",
             "animeheaven",
@@ -380,15 +410,100 @@ final class SeanimeService: Sendable {
             "hianime",
             "animo"
         ]
+        let userPriority = Dictionary(uniqueKeysWithValues: priorityProviderIds.enumerated().map { ($1, $0) })
 
         return eligible.sorted { a, b in
             if a.id == preferredId && b.id != preferredId { return true }
             if b.id == preferredId && a.id != preferredId { return false }
 
-            let idxA = priorityOrder.firstIndex(of: a.id) ?? Int.max
-            let idxB = priorityOrder.firstIndex(of: b.id) ?? Int.max
+            let userA = userPriority[a.id] ?? Int.max
+            let userB = userPriority[b.id] ?? Int.max
+            if userA != userB { return userA < userB }
+
+            let idxA = defaultPriorityOrder.firstIndex(of: a.id) ?? Int.max
+            let idxB = defaultPriorityOrder.firstIndex(of: b.id) ?? Int.max
             if idxA != idxB { return idxA < idxB }
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    func searchProvidersStreaming(
+        config: SeanimeConfig,
+        anilistId: Int,
+        providers: [SeanimeProvider],
+        preferDub: Bool,
+        includeNsfw: Bool = false,
+        priorityProviderIds: [String] = [],
+        excludedProviderIds: Set<String> = []
+    ) -> AsyncStream<SeanimeProviderSearchEvent> {
+        let ordered = orderedProviders(
+            from: providers,
+            preferredId: "",
+            dub: preferDub,
+            includeNsfw: includeNsfw,
+            priorityProviderIds: priorityProviderIds,
+            excludedProviderIds: excludedProviderIds
+        )
+        return AsyncStream { continuation in
+            let task = Task {
+                guard config.isConfigured, !ordered.isEmpty else {
+                    continuation.finish()
+                    return
+                }
+                let total = ordered.count
+                let maxConcurrent = 3
+                var completed = 0
+
+                await withTaskGroup(of: (SeanimeProvider, [SeanimeEpisode]?).self) { group in
+                    var iterator = ordered.makeIterator()
+
+                    func enqueueNext() {
+                        guard !Task.isCancelled, let prov = iterator.next() else { return }
+                        group.addTask {
+                            let eps = try? await self.fetchEpisodes(
+                                config: config,
+                                anilistId: anilistId,
+                                provider: prov.id,
+                                dub: preferDub,
+                                timeout: 7
+                            )
+                            return (prov, eps)
+                        }
+                    }
+
+                    for _ in 0..<min(maxConcurrent, total) {
+                        enqueueNext()
+                    }
+
+                    for await (prov, eps) in group {
+                        if Task.isCancelled {
+                            group.cancelAll()
+                            break
+                        }
+                        completed += 1
+                        if let eps, !eps.isEmpty {
+                            continuation.yield(
+                                .match(
+                                    SeanimeProviderMatch(
+                                        providerId: prov.id,
+                                        providerName: prov.name,
+                                        episodeCount: eps.count,
+                                        episodes: eps,
+                                        supportsDub: prov.supportsDubAudio,
+                                        isDub: preferDub
+                                    )
+                                )
+                            )
+                        }
+                        continuation.yield(.progress(completed: completed, total: total, providerName: prov.name))
+                        enqueueNext()
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
     }
 
@@ -397,9 +512,19 @@ final class SeanimeService: Sendable {
         anilistId: Int,
         preferredProvider: String,
         allProviders: [SeanimeProvider],
-        dub: Bool
+        dub: Bool,
+        includeNsfw: Bool = false,
+        priorityProviderIds: [String] = [],
+        excludedProviderIds: Set<String> = []
     ) async throws -> (providerId: String, providerName: String, episodes: [SeanimeEpisode], checked: [String]) {
-        let candidates = orderedProviders(from: allProviders, preferredId: preferredProvider, dub: dub)
+        let candidates = orderedProviders(
+            from: allProviders,
+            preferredId: preferredProvider,
+            dub: dub,
+            includeNsfw: includeNsfw,
+            priorityProviderIds: priorityProviderIds,
+            excludedProviderIds: excludedProviderIds
+        )
         let fallbackList: [SeanimeProvider]
         if candidates.isEmpty {
             if dub {
@@ -441,9 +566,19 @@ final class SeanimeService: Sendable {
         episodeNumber: Int,
         preferredProvider: String,
         allProviders: [SeanimeProvider],
-        dub: Bool
+        dub: Bool,
+        includeNsfw: Bool = false,
+        priorityProviderIds: [String] = [],
+        excludedProviderIds: Set<String> = []
     ) async throws -> SeanimeResolvedPlayback {
-        let candidates = orderedProviders(from: allProviders, preferredId: preferredProvider, dub: dub)
+        let candidates = orderedProviders(
+            from: allProviders,
+            preferredId: preferredProvider,
+            dub: dub,
+            includeNsfw: includeNsfw,
+            priorityProviderIds: priorityProviderIds,
+            excludedProviderIds: excludedProviderIds
+        )
         let fallbackList: [SeanimeProvider]
         if candidates.isEmpty {
             if dub {

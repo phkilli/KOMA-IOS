@@ -18,6 +18,7 @@ struct KomaSyncPayload: Codable, Sendable {
     var suwayomiPreferredLanguages: [String]?
     var directRepoURLs: [String]? = nil
     var enabledDirectModuleIds: [String]? = nil
+    var sourceMappings: SourceMappingsSnapshot? = nil
 }
 
 enum CloudSyncError: LocalizedError {

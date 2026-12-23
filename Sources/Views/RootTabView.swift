@@ -26,6 +26,7 @@ struct RootTabView: View {
     @State private var presentedQuickItem: MediaItem?
     @State private var showSettings = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -45,6 +46,16 @@ struct RootTabView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                if !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
+                    tailscaleOfflineBanner
+                        .padding(.top, 6)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.unreachableServers)
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.offlineBannerDismissed)
 
             // Floating Liquid Glass Dock (Quick-Track Pill + Tab Bar)
             VStack(spacing: 10) {
@@ -161,6 +172,58 @@ struct RootTabView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .liquidGlass(cornerRadius: 32)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 520 : .infinity)
         .padding(.horizontal, 18)
+    }
+
+    private var tailscaleOfflineBanner: some View {
+        let serverNames = store.unreachableServers.sorted().joined(separator: " & ")
+        return HStack(spacing: 10) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.orange)
+
+            Text("\(serverNames) unreachable — check Tailscale")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await store.retryUnreachableServers() }
+            } label: {
+                if store.isRetryingServers {
+                    ProgressView()
+                        .scaleEffect(0.7)
+                } else {
+                    Text("Retry")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(store.selectedTheme.accentGradient, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isRetryingServers)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.offlineBannerDismissed = true
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(5)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .liquidGlass(cornerRadius: 18)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 560 : .infinity)
     }
 }

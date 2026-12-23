@@ -19,8 +19,8 @@ struct KomaLaunchOverlayView: View {
         ZStack {
             Self.baseColor.ignoresSafeArea()
 
-            // Animated Aurora Backdrop
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || coordinator.isExiting)) { timeline in
+            // Animated Aurora Backdrop (Locked 120Hz ProMotion)
+            TimelineView(.animation(paused: reduceMotion || coordinator.isExiting)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 ZStack {
                     RadialGradient(

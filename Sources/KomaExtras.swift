@@ -1022,12 +1022,12 @@ struct PickForMeSheet: View {
 
 // MARK: - TMDB Trending Discover Service (Zero Anime Overlap)
 final class DiscoverService {
-    func fetchTrendingTMDB(tmdbKey: String) async -> [MediaItem] {
+    func fetchTrendingTMDB(tmdbKey: String, includeAdult: Bool = false) async -> [MediaItem] {
         let key = tmdbKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
 
-        async let tvList = fetchEndpoint(path: "trending/tv/week", category: .tv, apiKey: key)
-        async let movieList = fetchEndpoint(path: "trending/movie/week", category: .movie, apiKey: key)
+        async let tvList = fetchEndpoint(path: "trending/tv/week", category: .tv, apiKey: key, includeAdult: includeAdult)
+        async let movieList = fetchEndpoint(path: "trending/movie/week", category: .movie, apiKey: key, includeAdult: includeAdult)
         let (tvs, movies) = await (tvList, movieList)
 
         var merged: [MediaItem] = []
@@ -1039,9 +1039,12 @@ final class DiscoverService {
         return merged
     }
 
-    private func fetchEndpoint(path: String, category: MediaCategory, apiKey: String) async -> [MediaItem] {
+    private func fetchEndpoint(path: String, category: MediaCategory, apiKey: String, includeAdult: Bool) async -> [MediaItem] {
         var comps = URLComponents(string: "https://api.themoviedb.org/3/\(path)")
-        comps?.queryItems = [URLQueryItem(name: "api_key", value: apiKey)]
+        comps?.queryItems = [
+            URLQueryItem(name: "api_key", value: apiKey),
+            URLQueryItem(name: "include_adult", value: includeAdult ? "true" : "false")
+        ]
         guard let url = comps?.url else { return [] }
 
         do {
@@ -1051,6 +1054,7 @@ final class DiscoverService {
             }
             let decoded = try JSONDecoder().decode(TMDBTrendingResponse.self, from: data)
             return decoded.results.compactMap { entry in
+                if !includeAdult && entry.adult == true { return nil }
                 let isAnime = (entry.genre_ids ?? []).contains(16) && (entry.origin_country ?? []).contains("JP")
                 if isAnime { return nil }
 
@@ -1088,7 +1092,8 @@ final class DiscoverService {
                     updatedAt: Date.distantPast,
                     nextAiringEpisode: nil,
                     nextAiringAt: nil,
-                    relations: []
+                    relations: [],
+                    isAdult: entry.adult
                 )
             }
         } catch {
@@ -1113,4 +1118,5 @@ private struct TMDBTrendingItem: Decodable {
     let first_air_date: String?
     let genre_ids: [Int]?
     let origin_country: [String]?
+    let adult: Bool?
 }
