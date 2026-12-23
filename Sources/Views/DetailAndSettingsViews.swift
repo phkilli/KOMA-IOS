@@ -6,6 +6,7 @@ struct MediaDetailView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.colorScheme) private var scheme
     let item: MediaItem
+    let preferDubOverride: Bool?
 
     @State private var status: TrackStatus
     @State private var progress: Int
@@ -24,8 +25,9 @@ struct MediaDetailView: View {
     @State private var showHeroAskPlayer = false
     @State private var heroAskEpisode = 1
 
-    init(item: MediaItem) {
+    init(item: MediaItem, preferDubOverride: Bool? = nil) {
         self.item = item
+        self.preferDubOverride = preferDubOverride
         _status = State(initialValue: item.status ?? .planning)
         _progress = State(initialValue: item.progress)
         _score = State(initialValue: Double(item.score))
@@ -85,7 +87,7 @@ struct MediaDetailView: View {
                     }
 
                     if item.category == .anime {
-                        SeanimeAnimeSection(item: liveItem)
+                        SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
                             .padding(.horizontal, 16)
                     }
 
@@ -181,7 +183,7 @@ struct MediaDetailView: View {
                 .environmentObject(store)
         }
         .confirmationDialog("Choose Player", isPresented: $showHeroAskPlayer, titleVisibility: .visible) {
-            let dub = localWatchRecord?.prefersDub ?? store.seanimePreferDub
+            let dub = localWatchRecord?.prefersDub ?? preferDubOverride ?? store.seanimePreferDub
             let prov = localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
             Button("Koma Player (Built-in)") {
                 Task { await launchHeroInternalAnime(episodeNumber: heroAskEpisode, dub: dub, provider: prov) }
@@ -292,6 +294,15 @@ struct MediaDetailView: View {
                                 .padding(.vertical, 3.5)
                                 .background(titlePalette.accent, in: Capsule())
                                 .foregroundStyle(.white)
+
+                            if liveItem.category == .anime && store.hasEnglishDub(liveItem) {
+                                Text("DUB")
+                                    .font(.system(size: 9.5, weight: .heavy))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(Color.white.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
 
                             if let year = item.year {
                                 Text(String(year))
@@ -693,7 +704,7 @@ struct MediaDetailView: View {
             } else {
                 targetEp = max(1, progress + 1)
             }
-            let dub = localWatchRecord?.prefersDub ?? store.seanimePreferDub
+            let dub = localWatchRecord?.prefersDub ?? preferDubOverride ?? store.seanimePreferDub
             let prov = localWatchRecord?.preferredProvider ?? store.seanimeDefaultProvider
 
             switch store.defaultAnimePlayer {
@@ -1517,6 +1528,7 @@ struct SettingsView: View {
 private struct SeanimeAnimeSection: View {
     @EnvironmentObject var store: KomaStore
     let item: MediaItem
+    var preferDubOverride: Bool? = nil
 
     @State private var selectedProvider: String = ""
     @State private var isDub: Bool = false
@@ -1762,7 +1774,7 @@ private struct SeanimeAnimeSection: View {
                         selectedProvider = savedProv
                     }
                 } else {
-                    isDub = store.seanimePreferDub
+                    isDub = preferDubOverride ?? store.seanimePreferDub
                 }
             }
             await store.loadSeanimeProvidersIfNeeded()

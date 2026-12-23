@@ -285,7 +285,10 @@ struct AnimeHubView: View {
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 14) {
                     ForEach(store.filteredBrowseAnime) { item in
-                        NavigationLink(destination: MediaDetailView(item: item)) {
+                        NavigationLink(destination: MediaDetailView(
+                            item: item,
+                            preferDubOverride: hubFilter.audioMode == .dub ? true : nil
+                        )) {
                             KomaPosterCard(item: item, width: 162)
                         }
                         .buttonStyle(.plain)

@@ -154,6 +154,7 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var nextAiringAt: Date?
     var relations: [RelatedMedia]
     var malId: Int? = nil
+    var hasEnglishDubSignal: Bool? = nil
 
     var isInLibrary: Bool { status != nil }
 

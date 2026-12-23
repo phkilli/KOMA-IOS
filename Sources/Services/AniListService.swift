@@ -8,6 +8,14 @@ enum AdultContentFilter: String, CaseIterable, Identifiable, Codable, Sendable {
     var id: String { rawValue }
 }
 
+enum AudioFilterMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case all = "All"
+    case dub = "Dub"
+    case sub = "Sub Only"
+
+    var id: String { rawValue }
+}
+
 enum AniListBrowseSort: String, CaseIterable, Identifiable, Codable, Sendable {
     case trending = "TRENDING_DESC"
     case popularity = "POPULARITY_DESC"
@@ -35,6 +43,7 @@ struct AniListTagOption: Hashable, Identifiable, Codable, Sendable {
 
 struct AniListSearchFilter: Equatable, Hashable, Sendable {
     var adultFilter: AdultContentFilter = .safeOnly
+    var audioMode: AudioFilterMode = .all
     var genres: Set<String> = []
     var tags: Set<String> = []
     var formats: Set<String> = []
@@ -44,6 +53,7 @@ struct AniListSearchFilter: Equatable, Hashable, Sendable {
     var activeCount: Int {
         var count = genres.count + tags.count + formats.count
         if adultFilter != .safeOnly { count += 1 }
+        if audioMode != .all { count += 1 }
         if countryOfOrigin != nil { count += 1 }
         if sort != .popularity { count += 1 }
         return count
@@ -51,6 +61,7 @@ struct AniListSearchFilter: Equatable, Hashable, Sendable {
 
     var isActive: Bool {
         adultFilter != .safeOnly
+            || audioMode != .all
             || !genres.isEmpty
             || !tags.isEmpty
             || !formats.isEmpty
@@ -60,6 +71,7 @@ struct AniListSearchFilter: Equatable, Hashable, Sendable {
 
     mutating func reset() {
         adultFilter = .safeOnly
+        audioMode = .all
         genres.removeAll()
         tags.removeAll()
         formats.removeAll()
@@ -134,6 +146,13 @@ final class AniListService {
     coverImage { extraLarge large color }
     bannerImage
     nextAiringEpisode { airingAt episode }
+    characters(role: MAIN, perPage: 2) {
+      edges {
+        voiceActors(language: ENGLISH) {
+          id
+        }
+      }
+    }
     relations {
       edges {
         relationType
@@ -285,17 +304,22 @@ final class AniListService {
         filter: AniListSearchFilter = AniListSearchFilter()
     ) async throws -> [MediaItem] {
         let trimmedQuery = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var varDecls: [String] = []
+        let needsAudioFilter = (category == .anime || category == .all) && filter.audioMode != .all
+        if needsAudioFilter {
+            await DubCatalogService.shared.ensureLoaded()
+        }
+
+        var varDecls: [String] = ["$page: Int"]
         var mediaArgs: [String] = ["sort: [\(filter.sort.rawValue)]"]
-        var variables: [String: Any] = [:]
+        var baseVariables: [String: Any] = [:]
 
         if !trimmedQuery.isEmpty {
             varDecls.append("$search: String")
             mediaArgs.append("search: $search")
-            variables["search"] = trimmedQuery
+            baseVariables["search"] = trimmedQuery
         }
 
-        if category == .anime {
+        if category == .anime || (category == .all && filter.audioMode != .all) {
             mediaArgs.append("type: ANIME")
         } else if category == .manga {
             mediaArgs.append("type: MANGA")
@@ -313,13 +337,13 @@ final class AniListService {
         if !filter.genres.isEmpty {
             varDecls.append("$genres: [String]")
             mediaArgs.append("genre_in: $genres")
-            variables["genres"] = Array(filter.genres).sorted()
+            baseVariables["genres"] = Array(filter.genres).sorted()
         }
 
         if !filter.tags.isEmpty {
             varDecls.append("$tags: [String]")
             mediaArgs.append("tag_in: $tags")
-            variables["tags"] = Array(filter.tags).sorted()
+            baseVariables["tags"] = Array(filter.tags).sorted()
         }
 
         let allowedFormats: Set<String> = [
@@ -336,23 +360,69 @@ final class AniListService {
         if let country = filter.countryOfOrigin?.uppercased(), !country.isEmpty {
             varDecls.append("$country: CountryCode")
             mediaArgs.append("countryOfOrigin: $country")
-            variables["country"] = country
+            baseVariables["country"] = country
         }
 
-        let headerVars = varDecls.isEmpty ? "" : "(\(varDecls.joined(separator: ", ")))"
+        let perPage = needsAudioFilter ? 50 : 30
+        let maxPages = needsAudioFilter ? 3 : 1
+        let headerVars = "(\(varDecls.joined(separator: ", ")))"
         let query = """
         query \(headerVars) {
-          Page(page: 1, perPage: 30) {
+          Page(page: $page, perPage: \(perPage)) {
+            pageInfo {
+              hasNextPage
+            }
             media(\(mediaArgs.joined(separator: ", "))) {
               \(mediaFields)
             }
           }
         }
         """
-        let data = try await execute(query: query, variables: variables, token: nil)
-        let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
+
         let fallback: MediaCategory = category == .manga ? .manga : .anime
-        return decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: fallback) }
+        var collected: [MediaItem] = []
+        var seenIds = Set<String>()
+
+        for page in 1...maxPages {
+            var pageVars = baseVariables
+            pageVars["page"] = page
+            let data = try await execute(query: query, variables: pageVars, token: nil)
+            let decoded = try JSONDecoder().decode(ALSearchResponse.self, from: data)
+            let mapped = decoded.data.Page.media.map { mapMedia($0, entry: nil, fallbackCategory: fallback) }
+
+            for var item in mapped {
+                guard seenIds.insert(item.id).inserted else { continue }
+                if needsAudioFilter {
+                    guard item.category == .anime else { continue }
+                    let avail = await DubCatalogService.shared.availability(
+                        for: item.malId,
+                        hasEnglishVA: item.hasEnglishDubSignal == true
+                    )
+                    switch filter.audioMode {
+                    case .all:
+                        collected.append(item)
+                    case .dub:
+                        if avail.hasEnglishDub {
+                            item.hasEnglishDubSignal = true
+                            collected.append(item)
+                        }
+                    case .sub:
+                        if !avail.hasEnglishDub {
+                            collected.append(item)
+                        }
+                    }
+                } else {
+                    collected.append(item)
+                }
+            }
+
+            let hasNext = decoded.data.Page.pageInfo?.hasNextPage ?? false
+            if !needsAudioFilter || collected.count >= 15 || !hasNext {
+                break
+            }
+        }
+
+        return collected
     }
 
     func fetchSeasonalAnime() async throws -> [MediaItem] {
@@ -609,6 +679,8 @@ final class AniListService {
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let hasEnglishVA = (media.characters?.edges ?? []).contains { !($0.voiceActors ?? []).isEmpty }
+
         return MediaItem(
             id: "anilist-\(media.id)",
             source: .anilist,
@@ -637,7 +709,8 @@ final class AniListService {
             nextAiringEpisode: media.nextAiringEpisode?.episode,
             nextAiringAt: nextAirDate,
             relations: relations,
-            malId: media.idMal
+            malId: media.idMal,
+            hasEnglishDubSignal: hasEnglishVA ? true : nil
         )
     }
 }
@@ -678,7 +751,13 @@ private struct ALSingleMediaResponse: Decodable {
 
 private struct ALSearchResponse: Decodable {
     struct Payload: Decodable { let Page: ALPage }
-    struct ALPage: Decodable { let media: [ALMedia] }
+    struct ALPage: Decodable {
+        let pageInfo: ALPageInfo?
+        let media: [ALMedia]
+    }
+    struct ALPageInfo: Decodable {
+        let hasNextPage: Bool?
+    }
     let data: Payload
 }
 
@@ -737,8 +816,21 @@ private struct ALMedia: Decodable {
     let coverImage: ALCover?
     let bannerImage: String?
     let nextAiringEpisode: ALNextAiring?
+    let characters: ALCharacterConnection?
     let relations: ALRelations?
     let mediaListEntry: ALEntrySummary?
+}
+
+private struct ALCharacterConnection: Decodable {
+    let edges: [ALCharacterEdge]?
+}
+
+private struct ALCharacterEdge: Decodable {
+    let voiceActors: [ALVoiceActor]?
+}
+
+private struct ALVoiceActor: Decodable {
+    let id: Int
 }
 
 private struct ALDate: Decodable { let year: Int? }

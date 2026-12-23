@@ -111,6 +111,8 @@ final class KomaStore: ObservableObject {
     @Published var filteredBrowseAnime: [MediaItem] = []
     @Published var filteredBrowseManga: [MediaItem] = []
     @Published var isLoadingFilteredBrowse = false
+    @Published var dubbedMalIDs: Set<Int> = []
+    @Published var incompleteDubMalIDs: Set<Int> = []
 
     // UI State
     @Published var isLoading = false
@@ -370,6 +372,32 @@ final class KomaStore: ObservableObject {
     func bootstrap() async {
         await refreshAll()
         await autoPullCloudSyncIfNeeded()
+        await loadDubCatalogIfNeeded()
+    }
+
+    func loadDubCatalogIfNeeded() async {
+        let snap = await DubCatalogService.shared.snapshot()
+        dubbedMalIDs = snap.dubbed
+        incompleteDubMalIDs = snap.incomplete
+    }
+
+    func dubAvailability(for item: MediaItem) -> DubAvailability {
+        guard item.category == .anime else { return .unknown }
+        if let malId = item.malId {
+            if dubbedMalIDs.contains(malId) { return .dubbed }
+            if incompleteDubMalIDs.contains(malId) { return .incompleteDub }
+        }
+        if item.hasEnglishDubSignal == true {
+            return .dubbed
+        }
+        if item.malId != nil && (!dubbedMalIDs.isEmpty || !incompleteDubMalIDs.isEmpty) {
+            return .subOnly
+        }
+        return .unknown
+    }
+
+    func hasEnglishDub(_ item: MediaItem) -> Bool {
+        dubAvailability(for: item).hasEnglishDub
     }
 
     // MARK: - Filtered & Sorted Views

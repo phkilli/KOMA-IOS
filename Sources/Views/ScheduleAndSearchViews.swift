@@ -821,7 +821,10 @@ struct SearchView: View {
 
     private func searchResultRow(_ item: MediaItem) -> some View {
         HStack(spacing: 10) {
-            NavigationLink(destination: MediaDetailView(item: item)) {
+            NavigationLink(destination: MediaDetailView(
+                item: item,
+                preferDubOverride: store.aniListFilter.audioMode == .dub ? true : nil
+            )) {
                 HStack(spacing: 12) {
                     PosterImage(urlString: item.coverURL, cornerRadius: 12)
                         .frame(width: 60, height: 86)
@@ -840,6 +843,15 @@ struct SearchView: View {
                                 .padding(.vertical, 3)
                                 .background(store.selectedTheme.accentColor.opacity(0.22), in: Capsule())
                                 .foregroundStyle(store.selectedTheme.accentColor)
+
+                            if item.category == .anime && store.hasEnglishDub(item) {
+                                Text("DUB")
+                                    .font(.system(size: 9, weight: .heavy))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(store.selectedTheme.accentColor, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
 
                             if let year = item.year {
                                 Text(String(year))
@@ -940,6 +952,36 @@ struct MediaFilterBar: View {
                     .foregroundStyle(filter.isActive ? .white : .primary)
                 }
                 .buttonStyle(.plain)
+
+                // Quick Dub / Sub pill for Anime / All
+                if category == .anime || category == .all {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        switch filter.audioMode {
+                        case .all: filter.audioMode = .dub
+                        case .dub: filter.audioMode = .sub
+                        case .sub: filter.audioMode = .all
+                        }
+                        onFilterChanged()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "waveform")
+                                .font(.caption2.weight(.bold))
+                            Text(filter.audioMode == .all ? "Dub / Sub" : filter.audioMode.rawValue)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            filter.audioMode != .all
+                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.08)),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(filter.audioMode != .all ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 // Quick 18+ / NSFW cycle chip
                 Button {
@@ -1067,6 +1109,12 @@ struct MediaFilterSheet: View {
         _draft = State(initialValue: filter.wrappedValue)
     }
 
+    private var isAudioSearchMatch: Bool {
+        let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return false }
+        return ["dub", "dubbed", "english", "sub", "audio"].contains { $0.contains(q) || q.contains($0) }
+    }
+
     private var matchingGenres: [String] {
         let q = filterSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return store.availableGenres }
@@ -1138,6 +1186,11 @@ struct MediaFilterSheet: View {
                     }
                 }
 
+                // Surface Audio filter right under the search bar when searching "dub" or "sub"
+                if (category == .anime || category == .all) && isAudioSearchMatch {
+                    audioFilterSection
+                }
+
                 // Content Rating (3-state isAdult)
                 Section("Content Rating") {
                     Picker("Content Rating", selection: $draft.adultFilter) {
@@ -1146,6 +1199,10 @@ struct MediaFilterSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
+
+                if (category == .anime || category == .all) && !isAudioSearchMatch {
+                    audioFilterSection
                 }
 
                 // Sort
@@ -1258,5 +1315,20 @@ struct MediaFilterSheet: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private var audioFilterSection: some View {
+        Section {
+            Picker("Audio", selection: $draft.audioMode) {
+                ForEach(AudioFilterMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Text("Audio (Anime)")
+        } footer: {
+            Text("Dub includes complete and ongoing English dubs (MAL-Dubs + AniList English VA fallback).")
+        }
     }
 }

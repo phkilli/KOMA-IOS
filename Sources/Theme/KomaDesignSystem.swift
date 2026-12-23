@@ -532,13 +532,22 @@ struct KomaPosterCard: View {
                     .frame(width: width, height: height)
                     .clipped()
 
-                HStack {
+                HStack(spacing: 4) {
                     Text(item.badgeText)
                         .font(.system(size: 8.5, weight: .heavy))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                         .background(Color.black.opacity(0.72), in: Capsule())
                         .foregroundStyle(.white)
+
+                    if item.category == .anime && store.hasEnglishDub(item) {
+                        Text("DUB")
+                            .font(.system(size: 8, weight: .heavy))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .background(store.selectedTheme.accentColor.opacity(0.90), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
 
                     Spacer()
 
