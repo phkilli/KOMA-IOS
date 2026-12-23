@@ -436,6 +436,7 @@ struct SearchView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
     @State private var query = ""
+    @State private var searchSuwayomiSources = false
     @State private var showNotifications = false
     @State private var showStudio = false
 
@@ -459,11 +460,15 @@ struct SearchView: View {
                         CategoryAndSortBar(showSort: false)
                             .onChange(of: store.selectedCategory) { _, _ in
                                 if !query.isEmpty {
-                                    Task { await store.search(query: query) }
+                                    Task { await runActiveSearch() }
                                 }
                             }
 
-                        if store.isSearching {
+                        if store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+                            suwayomiSourceToggleBar
+                        }
+
+                        if store.isSearching && (!searchSuwayomiSources || store.displayedSearchResults.isEmpty) {
                             ProgressView("Searching trackers...")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
@@ -541,12 +546,13 @@ struct SearchView: View {
                 .textFieldStyle(.plain)
                 .submitLabel(.search)
                 .onSubmit {
-                    Task { await store.search(query: query) }
+                    Task { await runActiveSearch() }
                 }
             if !query.isEmpty {
                 Button {
                     query = ""
                     store.searchResults = []
+                    store.suwayomiSearchResults = []
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -558,9 +564,60 @@ struct SearchView: View {
         .padding(.horizontal, 16)
     }
 
+    private var suwayomiSourceToggleBar: some View {
+        HStack {
+            Button {
+                searchSuwayomiSources.toggle()
+                if searchSuwayomiSources && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Task { await store.searchAllSuwayomiSources(query: query) }
+                } else if !searchSuwayomiSources {
+                    store.suwayomiSearchResults = []
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.caption.weight(.bold))
+                    Text("Search All Suwayomi Sources")
+                        .font(.caption.weight(.semibold))
+                    if store.isSearchingSuwayomi {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    searchSuwayomiSources
+                        ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                        : AnyShapeStyle(Color.primary.opacity(0.08)),
+                    in: Capsule()
+                )
+                .foregroundStyle(searchSuwayomiSources ? .white : .primary)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func runActiveSearch() async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if searchSuwayomiSources && store.suwayomiConfig.isConfigured && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+            async let trackerTask: Void = store.search(query: trimmed)
+            async let suwayomiTask: Void = store.searchAllSuwayomiSources(query: trimmed)
+            _ = await (trackerTask, suwayomiTask)
+        } else {
+            await store.search(query: trimmed)
+        }
+    }
+
     @ViewBuilder
     private var searchResultsContent: some View {
-        if store.displayedSearchResults.isEmpty {
+        let showSuwayomiSection = searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
+
+        if store.displayedSearchResults.isEmpty && (!showSuwayomiSection || (store.suwayomiSearchResults.isEmpty && !store.isSearchingSuwayomi)) {
             VStack(spacing: 8) {
                 Image(systemName: "sparkle.magnifyingglass")
                     .font(.largeTitle)
@@ -572,13 +629,95 @@ struct SearchView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 50)
         } else {
-            LazyVStack(spacing: 12) {
-                ForEach(store.displayedSearchResults) { item in
-                    searchResultRow(item)
+            VStack(alignment: .leading, spacing: 16) {
+                if !store.displayedSearchResults.isEmpty {
+                    LazyVStack(spacing: 12) {
+                        ForEach(store.displayedSearchResults) { item in
+                            searchResultRow(item)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if showSuwayomiSection {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Suwayomi Sources")
+                                .font(.headline.weight(.bold))
+                            Spacer()
+                            if store.isSearchingSuwayomi {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Text("\(store.suwayomiSearchResults.count) found")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+
+                        if store.suwayomiSearchResults.isEmpty && !store.isSearchingSuwayomi {
+                            Text("No matching manga returned by installed Suwayomi sources.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                        } else {
+                            LazyVStack(spacing: 10) {
+                                ForEach(store.suwayomiSearchResults) { manga in
+                                    suwayomiSearchRow(manga)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, 16)
         }
+    }
+
+    private func suwayomiSearchRow(_ manga: SuwayomiManga) -> some View {
+        NavigationLink(destination: MediaDetailView(item: store.mediaItem(from: manga))) {
+            HStack(spacing: 12) {
+                PosterImage(urlString: manga.thumbnailUrl, cornerRadius: 12)
+                    .frame(width: 56, height: 80)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(manga.title)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(.primary)
+
+                    HStack(spacing: 6) {
+                        if let src = manga.sourceName, !src.isEmpty {
+                            Text(src)
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(store.selectedTheme.accentColor.opacity(0.20), in: Capsule())
+                                .foregroundStyle(store.selectedTheme.accentColor)
+                        }
+                        if let count = manga.chaptersCount, count > 0 {
+                            Text("\(count) ch")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if manga.inLibrary {
+                            Text("In Library")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(10)
+            .komaEditorialCard(cornerRadius: 16)
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

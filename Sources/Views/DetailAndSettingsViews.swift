@@ -606,7 +606,10 @@ struct MediaDetailView: View {
                 return
             }
 
-            if let matches = try? await store.searchSuwayomiManga(query: item.title),
+            if let matches = try? await store.searchSuwayomiManga(
+                query: item.title,
+                alternativeQueries: [item.subtitle].compactMap { $0 }
+            ),
                let best = matches.first,
                let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: best.id, refreshOnline: false),
                !fetched.isEmpty {
@@ -642,6 +645,7 @@ struct SettingsView: View {
     @State private var suwayomiTestMessage: String?
     @State private var suwayomiTestSuccess = false
     @State private var showDownloads = false
+    @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
 
     private var aniListHealth: KomaHealthState {
@@ -813,6 +817,25 @@ struct SettingsView: View {
                 sectionHeaderWithDot("Koma AI Assistant", state: aiHealth)
             }
 
+            // Server Profiles (Home Wi-Fi vs. Remote / Tailscale)
+            Section {
+                Picker("Active Profile", selection: Binding(
+                    get: { store.activeServerProfile },
+                    set: { store.switchServerProfile(to: $0) }
+                )) {
+                    ForEach(ServerProfileKind.allCases) { profile in
+                        Text(profile.rawValue).tag(profile)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text("Each profile stores its own Seanime and Suwayomi URLs and switches both in one tap (e.g. LAN 192.168.x.x vs. Tailscale 100.x.y.z).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Server Profiles")
+            }
+
             // Seanime Server
             Section {
                 TextField("Server URL (e.g. http://100.x.y.z:43211)", text: $store.seanimeServerURL)
@@ -932,6 +955,33 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                NavigationLink {
+                    SuwayomiLanguagesPickerView()
+                        .environmentObject(store)
+                } label: {
+                    HStack {
+                        Label("Preferred Search Languages", systemImage: "globe")
+                        Spacer()
+                        Text(store.suwayomiPreferredLanguages.joined(separator: ", "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Button {
+                    showSuwayomiRepos = true
+                } label: {
+                    HStack {
+                        Label("Repos & Extensions", systemImage: "puzzlepiece.extension.fill")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .disabled(!store.suwayomiConfig.isConfigured)
             } header: {
                 sectionHeaderWithDot("Suwayomi Server (Reader & Downloads)", state: suwayomiHealth)
             }
@@ -1011,6 +1061,10 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showDownloads) {
             DownloadsSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showSuwayomiRepos) {
+            SuwayomiReposAndExtensionsSheet()
                 .environmentObject(store)
         }
         .confirmationDialog(
@@ -1726,13 +1780,16 @@ private struct SuwayomiMangaSection: View {
                 Spacer()
 
                 if store.suwayomiConfig.isConfigured {
-                    Button("Match") {
+                    Button {
                         showMatchPicker = true
+                    } label: {
+                        Label("Switch Source", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
                     }
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .buttonStyle(.plain)
 
                     Button {
                         Task { await loadChapters(refreshOnline: true) }
@@ -1834,10 +1891,11 @@ private struct SuwayomiMangaSection: View {
         .sheet(isPresented: $showMatchPicker) {
             SuwayomiMatchPickerSheet(
                 initialQuery: item.title,
+                alternativeTitle: item.subtitle,
                 onSelect: { selected in
                     store.saveSuwayomiMangaId(selected.id, for: item.id)
                     matchedManga = selected
-                    Task { await loadChapters(refreshOnline: false) }
+                    Task { await loadChapters(refreshOnline: true) }
                 }
             )
             .environmentObject(store)
@@ -1984,7 +2042,10 @@ private struct SuwayomiMangaSection: View {
             if let savedId = store.suwayomiMangaId(for: item.id) {
                 mangaId = savedId
             } else {
-                let matches = try await store.searchSuwayomiManga(query: item.title)
+                let matches = try await store.searchSuwayomiManga(
+                    query: item.title,
+                    alternativeQueries: [item.subtitle].compactMap { $0 }
+                )
                 guard let best = matches.first else {
                     errorMessage = "No match found in Suwayomi for \"\(item.title)\"."
                     return
@@ -2018,10 +2079,18 @@ private struct SuwayomiMatchPickerSheet: View {
     @State private var isSearching = false
     @State private var errorMessage: String?
 
+    let initialTitle: String
+    let alternativeTitle: String?
     let onSelect: (SuwayomiManga) -> Void
 
-    init(initialQuery: String, onSelect: @escaping (SuwayomiManga) -> Void) {
+    init(
+        initialQuery: String,
+        alternativeTitle: String? = nil,
+        onSelect: @escaping (SuwayomiManga) -> Void
+    ) {
         _query = State(initialValue: initialQuery)
+        self.initialTitle = initialQuery
+        self.alternativeTitle = alternativeTitle
         self.onSelect = onSelect
     }
 
@@ -2030,13 +2099,40 @@ private struct SuwayomiMatchPickerSheet: View {
             List {
                 Section {
                     HStack {
-                        TextField("Search Suwayomi...", text: $query)
+                        TextField("Search all Suwayomi sources...", text: $query)
                             .submitLabel(.search)
                             .onSubmit { Task { await runSearch() } }
                         Button("Search") {
                             Task { await runSearch() }
                         }
                         .fontWeight(.semibold)
+                    }
+
+                    if let alt = alternativeTitle,
+                       !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       alt.caseInsensitiveCompare(initialTitle) != .orderedSame {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button(initialTitle) {
+                                    query = initialTitle
+                                    Task { await runSearch() }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+
+                                Button(alt) {
+                                    query = alt
+                                    Task { await runSearch() }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -2089,7 +2185,7 @@ private struct SuwayomiMatchPickerSheet: View {
                     }
                 }
             }
-            .navigationTitle("Match Suwayomi Manga")
+            .navigationTitle("Switch Source")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2097,17 +2193,356 @@ private struct SuwayomiMatchPickerSheet: View {
                 }
             }
             .task {
-                await runSearch()
+                await runSearch(useAlternative: true)
             }
         }
     }
 
-    private func runSearch() async {
+    private func runSearch(useAlternative: Bool = false) async {
         isSearching = true
         errorMessage = nil
         defer { isSearching = false }
         do {
-            results = try await store.searchSuwayomiManga(query: query)
+            let alts = useAlternative ? [alternativeTitle].compactMap { $0 } : []
+            results = try await store.searchSuwayomiManga(query: query, alternativeQueries: alts)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Suwayomi Preferred Languages Picker
+private struct SuwayomiLanguagesPickerView: View {
+    @EnvironmentObject var store: KomaStore
+
+    private let languages: [(code: String, name: String)] = [
+        ("en", "English"),
+        ("all", "All / Multi-site"),
+        ("multi", "Multi-language"),
+        ("ar", "Arabic"),
+        ("ja", "Japanese"),
+        ("ko", "Korean"),
+        ("zh", "Chinese"),
+        ("es", "Spanish"),
+        ("fr", "French"),
+        ("pt", "Portuguese"),
+        ("de", "German"),
+        ("id", "Indonesian"),
+        ("ru", "Russian")
+    ]
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(languages, id: \.code) { lang in
+                    let active = store.suwayomiPreferredLanguages.contains(lang.code)
+                    Button {
+                        store.toggleSuwayomiLanguage(lang.code)
+                    } label: {
+                        HStack {
+                            Text("\(lang.name) (\(lang.code))")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if active {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                    .fontWeight(.bold)
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("Live manga search queries only installed Suwayomi sources matching these languages so searches stay fast.")
+            }
+        }
+        .navigationTitle("Search Languages")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Suwayomi Repos & Extensions Manager
+private struct SuwayomiReposAndExtensionsSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var repos: [String] = []
+    @State private var extensions: [SuwayomiExtension] = []
+    @State private var newRepoURL = ""
+    @State private var searchQuery = ""
+    @State private var selectedLang = "all_langs"
+    @State private var installedOnly = false
+    @State private var showNSFW = false
+
+    @State private var isLoading = false
+    @State private var isAddingRepo = false
+    @State private var isRefreshingExtensions = false
+    @State private var updatingPkgNames: Set<String> = []
+    @State private var errorMessage: String?
+
+    private var availableLanguages: [String] {
+        let langs = Set(extensions.map { $0.lang.lowercased() }.filter { !$0.isEmpty })
+        return langs.sorted()
+    }
+
+    private var filteredExtensions: [SuwayomiExtension] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return extensions.filter { ext in
+            if !showNSFW && ext.isNsfw { return false }
+            if installedOnly && !ext.isInstalled { return false }
+            if selectedLang != "all_langs" && ext.lang.lowercased() != selectedLang { return false }
+            if !q.isEmpty {
+                return ext.name.localizedCaseInsensitiveContains(q)
+                    || ext.pkgName.localizedCaseInsensitiveContains(q)
+            }
+            return true
+        }
+        .sorted { a, b in
+            if a.hasUpdate != b.hasUpdate { return a.hasUpdate && !b.hasUpdate }
+            if a.isInstalled != b.isInstalled { return a.isInstalled && !b.isInstalled }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Repos Section
+                Section {
+                    HStack(spacing: 8) {
+                        TextField("https://.../index.min.json", text: $newRepoURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            Task { await addRepo() }
+                        } label: {
+                            if isAddingRepo {
+                                ProgressView()
+                            } else {
+                                Text("Add")
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(newRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingRepo)
+                    }
+
+                    ForEach(repos, id: \.self) { repo in
+                        Text(repo)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.map { repos[$0] }
+                        Task {
+                            for url in targets {
+                                await removeRepo(url)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Extension Repos (\(repos.count))")
+                } footer: {
+                    Text("Swipe left on a repo to remove it. Adding a repo automatically refreshes your extension catalog.")
+                }
+
+                // Controls & Filters
+                Section("Extensions") {
+                    Button {
+                        Task { await refreshExtensions(remote: true) }
+                    } label: {
+                        HStack {
+                            Label("Refresh Extensions from Repos", systemImage: "arrow.clockwise")
+                            Spacer()
+                            if isRefreshingExtensions {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isRefreshingExtensions)
+
+                    TextField("Filter extensions...", text: $searchQuery)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Picker("Language", selection: $selectedLang) {
+                        Text("All Languages").tag("all_langs")
+                        ForEach(availableLanguages, id: \.self) { lang in
+                            Text(lang.uppercased()).tag(lang)
+                        }
+                    }
+
+                    Toggle("Installed Only", isOn: $installedOnly)
+                    Toggle("Show 18+ / NSFW", isOn: $showNSFW)
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if isLoading && extensions.isEmpty {
+                    Section {
+                        HStack {
+                            ProgressView()
+                            Text("Loading Suwayomi extensions...")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Section("Catalog (\(filteredExtensions.count))") {
+                        ForEach(Array(filteredExtensions.prefix(150))) { ext in
+                            extensionRow(ext)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Repos & Extensions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .task {
+                await loadInitial()
+            }
+        }
+    }
+
+    private func extensionRow(_ ext: SuwayomiExtension) -> some View {
+        HStack(spacing: 12) {
+            PosterImage(urlString: ext.iconUrl, cornerRadius: 8)
+                .frame(width: 36, height: 36)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(ext.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if ext.isNsfw {
+                        Text("18+")
+                            .font(.system(size: 9, weight: .heavy))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Text("\(ext.lang.uppercased()) · v\(ext.versionName)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if updatingPkgNames.contains(ext.pkgName) {
+                ProgressView()
+                    .scaleEffect(0.8)
+            } else if ext.hasUpdate {
+                Button("Update") {
+                    Task { await performExtensionAction(ext, install: false, update: true, uninstall: false) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else if ext.isInstalled {
+                Button("Uninstall", role: .destructive) {
+                    Task { await performExtensionAction(ext, install: false, update: false, uninstall: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("Install") {
+                    Task { await performExtensionAction(ext, install: true, update: false, uninstall: false) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func loadInitial() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            async let rTask = store.suwayomi.fetchExtensionRepos(config: store.suwayomiConfig)
+            async let eTask = store.suwayomi.fetchExtensions(config: store.suwayomiConfig, refreshRemote: false)
+            let (loadedRepos, loadedExts) = try await (rTask, eTask)
+            repos = loadedRepos
+            extensions = loadedExts
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func addRepo() async {
+        let candidate = newRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return }
+        isAddingRepo = true
+        errorMessage = nil
+        defer { isAddingRepo = false }
+        do {
+            repos = try await store.suwayomi.addExtensionRepo(config: store.suwayomiConfig, repoURL: candidate)
+            newRepoURL = ""
+            store.showToast("Repo added — refreshing extensions")
+            await refreshExtensions(remote: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func removeRepo(_ url: String) async {
+        errorMessage = nil
+        do {
+            repos = try await store.suwayomi.removeExtensionRepo(config: store.suwayomiConfig, repoURL: url)
+            store.showToast("Repo removed")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func refreshExtensions(remote: Bool) async {
+        isRefreshingExtensions = true
+        errorMessage = nil
+        defer { isRefreshingExtensions = false }
+        do {
+            extensions = try await store.suwayomi.fetchExtensions(config: store.suwayomiConfig, refreshRemote: remote)
+            if remote {
+                store.showToast("Extensions refreshed (\(extensions.count))")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func performExtensionAction(
+        _ ext: SuwayomiExtension,
+        install: Bool,
+        update: Bool,
+        uninstall: Bool
+    ) async {
+        updatingPkgNames.insert(ext.pkgName)
+        errorMessage = nil
+        defer { updatingPkgNames.remove(ext.pkgName) }
+        do {
+            if let updated = try await store.suwayomi.updateExtension(
+                config: store.suwayomiConfig,
+                pkgName: ext.pkgName,
+                install: install,
+                update: update,
+                uninstall: uninstall
+            ),
+            let idx = extensions.firstIndex(where: { $0.pkgName == ext.pkgName }) {
+                extensions[idx] = updated
+            } else {
+                extensions = try await store.suwayomi.fetchExtensions(config: store.suwayomiConfig, refreshRemote: false)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

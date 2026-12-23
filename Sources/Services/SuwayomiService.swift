@@ -73,6 +73,28 @@ struct SuwayomiChapter: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct SuwayomiSourceInfo: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let displayName: String?
+    let lang: String
+    let isNsfw: Bool
+}
+
+struct SuwayomiExtension: Codable, Identifiable, Hashable, Sendable {
+    var id: String { pkgName }
+    let pkgName: String
+    let name: String
+    let lang: String
+    let versionName: String
+    let isInstalled: Bool
+    let hasUpdate: Bool
+    let isObsolete: Bool
+    let isNsfw: Bool
+    let iconUrl: String?
+    let repo: String?
+}
+
 enum SuwayomiError: LocalizedError {
     case notConfigured
     case invalidURL
@@ -96,7 +118,24 @@ enum SuwayomiError: LocalizedError {
     }
 }
 
+private actor SuwayomiSourceHealthCache {
+    private var failedSourceIds: Set<String> = []
+
+    func markFailed(_ id: String) {
+        failedSourceIds.insert(id)
+    }
+
+    func markSucceeded(_ id: String) {
+        failedSourceIds.remove(id)
+    }
+
+    func isFailed(_ id: String) -> Bool {
+        failedSourceIds.contains(id)
+    }
+}
+
 final class SuwayomiService: Sendable {
+    private let sourceHealth = SuwayomiSourceHealthCache()
     func resolveURL(config: SuwayomiConfig, path: String) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -196,22 +235,54 @@ final class SuwayomiService: Sendable {
         return decoded.data.mangas.nodes.map { $0.toModel(config: config, service: self) }
     }
 
-    func searchManga(config: SuwayomiConfig, query searchTerm: String) async throws -> [SuwayomiManga] {
-        let trimmed = searchTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+    func searchManga(
+        config: SuwayomiConfig,
+        query searchTerm: String,
+        alternativeQueries: [String] = [],
+        preferredLanguages: [String] = ["en", "all", "multi", "ar"]
+    ) async throws -> [SuwayomiManga] {
+        let rawCandidates = [searchTerm] + alternativeQueries
+        var seenNorm = Set<String>()
+        var uniqueQueries: [String] = []
+        for candidate in rawCandidates {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = normalizeTitle(trimmed)
+            guard !trimmed.isEmpty, !norm.isEmpty, seenNorm.insert(norm).inserted else { continue }
+            uniqueQueries.append(trimmed)
+        }
+        guard let primaryQuery = uniqueQueries.first else { return [] }
 
         // 1. Check Suwayomi's local DB first (fast and also verifies server connectivity).
-        let localResults = try await searchLocalManga(config: config, query: trimmed)
+        var localResults = try await searchLocalManga(config: config, query: primaryQuery)
+        if uniqueQueries.count > 1 {
+            for alt in uniqueQueries.dropFirst().prefix(2) {
+                if let extraLocal = try? await searchLocalManga(config: config, query: alt) {
+                    localResults.append(contentsOf: extraLocal)
+                }
+            }
+        }
 
         // 2. Run live remote search across installed Suwayomi sources so any manga can be found directly from iPhone.
-        let remoteResults = await searchRemoteSources(config: config, query: trimmed)
+        var remoteResults = await searchRemoteSources(
+            config: config,
+            query: primaryQuery,
+            preferredLanguages: preferredLanguages
+        )
+
+        // If primary query (e.g. English) had no exact/prefix hit, try the Romaji/alternate title remotely.
+        if !hasStrongMatch(localResults + remoteResults, for: primaryQuery),
+           let altQuery = uniqueQueries.dropFirst().first {
+            let altRemote = await searchRemoteSources(
+                config: config,
+                query: altQuery,
+                preferredLanguages: preferredLanguages
+            )
+            remoteResults.append(contentsOf: altRemote)
+        }
 
         // 3. Merge and deduplicate by manga ID, preserving library state and richer metadata.
         var mergedById: [Int: SuwayomiManga] = [:]
-        for manga in localResults {
-            mergedById[manga.id] = manga
-        }
-        for manga in remoteResults {
+        for manga in localResults + remoteResults {
             if let existing = mergedById[manga.id] {
                 let bestChapters: Int?
                 if let a = existing.chaptersCount, let b = manga.chaptersCount {
@@ -232,7 +303,150 @@ final class SuwayomiService: Sendable {
             }
         }
 
-        return rankSearchResults(Array(mergedById.values), for: trimmed)
+        return rankSearchResults(Array(mergedById.values), for: uniqueQueries)
+    }
+
+    // MARK: - Repo & Extension Management
+    func fetchExtensionRepos(config: SuwayomiConfig) async throws -> [String] {
+        let query = """
+        query {
+          settings {
+            extensionRepos
+          }
+        }
+        """
+        let data = try await executeGraphQL(config: config, query: query, timeout: 15)
+        let decoded = try JSONDecoder().decode(SWSettingsReposResponse.self, from: data)
+        return decoded.data.settings.extensionRepos
+    }
+
+    func setExtensionRepos(config: SuwayomiConfig, repos: [String]) async throws -> [String] {
+        let mutation = """
+        mutation ($repos: [String!]!) {
+          setSettings(input: { settings: { extensionRepos: $repos } }) {
+            settings {
+              extensionRepos
+            }
+          }
+        }
+        """
+        let data = try await executeGraphQL(
+            config: config,
+            query: mutation,
+            variables: ["repos": repos],
+            timeout: 20
+        )
+        let decoded = try JSONDecoder().decode(SWSetSettingsReposResponse.self, from: data)
+        return decoded.data.setSettings?.settings.extensionRepos ?? repos
+    }
+
+    func addExtensionRepo(config: SuwayomiConfig, repoURL: String) async throws -> [String] {
+        let trimmed = repoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              parsed.host != nil else {
+            throw SuwayomiError.graphQLError("Enter a valid http:// or https:// repo URL.")
+        }
+
+        var current = try await fetchExtensionRepos(config: config)
+        if current.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return current
+        }
+        current.append(trimmed)
+        return try await setExtensionRepos(config: config, repos: current)
+    }
+
+    func removeExtensionRepo(config: SuwayomiConfig, repoURL: String) async throws -> [String] {
+        let current = try await fetchExtensionRepos(config: config)
+        let updated = current.filter { $0.caseInsensitiveCompare(repoURL) != .orderedSame }
+        return try await setExtensionRepos(config: config, repos: updated)
+    }
+
+    func fetchExtensions(config: SuwayomiConfig, refreshRemote: Bool = false) async throws -> [SuwayomiExtension] {
+        if refreshRemote {
+            let mutation = """
+            mutation {
+              fetchExtensions(input: {}) {
+                extensions {
+                  pkgName
+                  name
+                  lang
+                  versionName
+                  isInstalled
+                  hasUpdate
+                  isObsolete
+                  isNsfw
+                  iconUrl
+                  repo
+                }
+              }
+            }
+            """
+            let data = try await executeGraphQL(config: config, query: mutation, timeout: 45)
+            let decoded = try JSONDecoder().decode(SWFetchExtensionsResponse.self, from: data)
+            let list = decoded.data.fetchExtensions?.extensions ?? []
+            return list.map { $0.toModel(config: config, service: self) }
+        } else {
+            let query = """
+            query {
+              extensions {
+                nodes {
+                  pkgName
+                  name
+                  lang
+                  versionName
+                  isInstalled
+                  hasUpdate
+                  isObsolete
+                  isNsfw
+                  iconUrl
+                  repo
+                }
+              }
+            }
+            """
+            let data = try await executeGraphQL(config: config, query: query, timeout: 20)
+            let decoded = try JSONDecoder().decode(SWExtensionsResponse.self, from: data)
+            return decoded.data.extensions.nodes.map { $0.toModel(config: config, service: self) }
+        }
+    }
+
+    func updateExtension(
+        config: SuwayomiConfig,
+        pkgName: String,
+        install: Bool = false,
+        update: Bool = false,
+        uninstall: Bool = false
+    ) async throws -> SuwayomiExtension? {
+        let mutation = """
+        mutation ($id: String!, $install: Boolean, $update: Boolean, $uninstall: Boolean) {
+          updateExtension(input: { id: $id, patch: { install: $install, update: $update, uninstall: $uninstall } }) {
+            extension {
+              pkgName
+              name
+              lang
+              versionName
+              isInstalled
+              hasUpdate
+              isObsolete
+              isNsfw
+              iconUrl
+              repo
+            }
+          }
+        }
+        """
+        let variables: [String: Any] = [
+            "id": pkgName,
+            "install": install,
+            "update": update,
+            "uninstall": uninstall
+        ]
+        let data = try await executeGraphQL(config: config, query: mutation, variables: variables, timeout: 45)
+        let decoded = try JSONDecoder().decode(SWUpdateExtensionResponse.self, from: data)
+        return decoded.data.updateExtension?.extension?.toModel(config: config, service: self)
     }
 
     func fetchChapters(
@@ -363,27 +577,41 @@ final class SuwayomiService: Sendable {
         return decoded.data.sources.nodes.filter { $0.id != "0" }
     }
 
-    private func searchRemoteSources(config: SuwayomiConfig, query searchTerm: String) async -> [SuwayomiManga] {
+    private func searchRemoteSources(
+        config: SuwayomiConfig,
+        query searchTerm: String,
+        preferredLanguages: [String]
+    ) async -> [SuwayomiManga] {
         guard let allSources = try? await fetchInstalledSources(config: config), !allSources.isEmpty else {
             return []
         }
 
-        let preferredLangs: Set<String> = ["en", "all", "multi", "other", "ar"]
-        let filteredSources: [SWSourceItem]
-        if allSources.count > 16 {
-            let preferred = allSources.filter { preferredLangs.contains($0.lang.lowercased()) }
-            filteredSources = Array((preferred.isEmpty ? allSources : preferred).prefix(20))
+        let langSet = Set(preferredLanguages.map { $0.lowercased() }.filter { !$0.isEmpty })
+        let langFiltered: [SWSourceItem]
+        if langSet.isEmpty {
+            langFiltered = allSources
         } else {
-            filteredSources = allSources
+            let matching = allSources.filter { langSet.contains($0.lang.lowercased()) }
+            langFiltered = matching.isEmpty ? allSources : matching
         }
+
+        // Skip sources that already failed during this app session so dead extensions never stall searches.
+        var healthySources: [SWSourceItem] = []
+        healthySources.reserveCapacity(langFiltered.count)
+        for src in langFiltered {
+            if !(await sourceHealth.isFailed(src.id)) {
+                healthySources.append(src)
+            }
+        }
+        let targetSources = Array((healthySources.isEmpty ? langFiltered : healthySources).prefix(20))
 
         let maxConcurrent = 6
         var results: [SuwayomiManga] = []
 
         await withTaskGroup(of: [SuwayomiManga].self) { group in
-            var iterator = filteredSources.makeIterator()
+            var iterator = targetSources.makeIterator()
 
-            for _ in 0..<min(maxConcurrent, filteredSources.count) {
+            for _ in 0..<min(maxConcurrent, targetSources.count) {
                 if let source = iterator.next() {
                     group.addTask {
                         await self.searchSingleSource(config: config, source: source, query: searchTerm)
@@ -428,19 +656,24 @@ final class SuwayomiService: Sendable {
             "query": searchTerm
         ]
 
-        guard let data = try? await executeGraphQL(
-            config: config,
-            query: mutation,
-            variables: variables,
-            timeout: 15
-        ),
-        let decoded = try? JSONDecoder().decode(SWFetchSourceMangaResponse.self, from: data),
-        let mangas = decoded.data.fetchSourceManga?.mangas else {
+        do {
+            let data = try await executeGraphQL(
+                config: config,
+                query: mutation,
+                variables: variables,
+                timeout: 15
+            )
+            await sourceHealth.markSucceeded(source.id)
+            guard let decoded = try? JSONDecoder().decode(SWFetchSourceMangaResponse.self, from: data),
+                  let mangas = decoded.data.fetchSourceManga?.mangas else {
+                return []
+            }
+            let fallbackName = source.displayName ?? source.name
+            return mangas.map { $0.toModel(config: config, service: self, fallbackSourceName: fallbackName) }
+        } catch {
+            await sourceHealth.markFailed(source.id)
             return []
         }
-
-        let fallbackName = source.displayName ?? source.name
-        return mangas.map { $0.toModel(config: config, service: self, fallbackSourceName: fallbackName) }
     }
 
     private func fetchChaptersOnline(config: SuwayomiConfig, mangaId: Int) async throws -> [SuwayomiChapter] {
@@ -497,20 +730,34 @@ final class SuwayomiService: Sendable {
         return sortChaptersDescending(decoded.data.chapters.nodes.map { $0.toModel() })
     }
 
-    private func rankSearchResults(_ mangas: [SuwayomiManga], for query: String) -> [SuwayomiManga] {
+    private func hasStrongMatch(_ mangas: [SuwayomiManga], for query: String) -> Bool {
         let normalizedQuery = normalizeTitle(query)
-        let queryTokens = Set(normalizedQuery.split(separator: " ").map(String.init))
+        guard !normalizedQuery.isEmpty else { return false }
+        return mangas.contains { manga in
+            let norm = normalizeTitle(manga.title)
+            return norm == normalizedQuery || norm.hasPrefix(normalizedQuery)
+        }
+    }
+
+    private func rankSearchResults(_ mangas: [SuwayomiManga], for queries: [String]) -> [SuwayomiManga] {
+        let normalizedQueries = queries.map { normalizeTitle($0) }.filter { !$0.isEmpty }
 
         func matchTier(_ title: String) -> Int {
             let norm = normalizeTitle(title)
-            if norm == normalizedQuery { return 0 }
-            if norm.hasPrefix(normalizedQuery) { return 1 }
-            if norm.contains(normalizedQuery) { return 2 }
-            if !queryTokens.isEmpty {
-                let titleTokens = Set(norm.split(separator: " ").map(String.init))
-                if queryTokens.isSubset(of: titleTokens) { return 3 }
+            var best = 4
+            for nq in normalizedQueries {
+                if norm == nq { return 0 }
+                if norm.hasPrefix(nq) { best = min(best, 1) }
+                if norm.contains(nq) { best = min(best, 2) }
+                let queryTokens = Set(nq.split(separator: " ").map(String.init))
+                if !queryTokens.isEmpty {
+                    let titleTokens = Set(norm.split(separator: " ").map(String.init))
+                    if queryTokens.isSubset(of: titleTokens) {
+                        best = min(best, 3)
+                    }
+                }
             }
-            return 4
+            return best
         }
 
         return mangas.sorted { lhs, rhs in
@@ -733,4 +980,93 @@ private struct SWFetchPagesData: Decodable {
 
 private struct SWFetchPagesPayload: Decodable {
     let pages: [String]?
+}
+
+private struct SWSettingsReposResponse: Decodable {
+    let data: SWSettingsReposData
+}
+
+private struct SWSettingsReposData: Decodable {
+    let settings: SWSettingsReposPayload
+}
+
+private struct SWSetSettingsReposResponse: Decodable {
+    let data: SWSetSettingsReposData
+}
+
+private struct SWSetSettingsReposData: Decodable {
+    let setSettings: SWSetSettingsReposWrapper?
+}
+
+private struct SWSetSettingsReposWrapper: Decodable {
+    let settings: SWSettingsReposPayload
+}
+
+private struct SWSettingsReposPayload: Decodable {
+    let extensionRepos: [String]
+}
+
+private struct SWExtensionsResponse: Decodable {
+    let data: SWExtensionsData
+}
+
+private struct SWExtensionsData: Decodable {
+    let extensions: SWExtensionConnection
+}
+
+private struct SWExtensionConnection: Decodable {
+    let nodes: [SWExtensionNode]
+}
+
+private struct SWFetchExtensionsResponse: Decodable {
+    let data: SWFetchExtensionsData
+}
+
+private struct SWFetchExtensionsData: Decodable {
+    let fetchExtensions: SWFetchExtensionsPayload?
+}
+
+private struct SWFetchExtensionsPayload: Decodable {
+    let extensions: [SWExtensionNode]?
+}
+
+private struct SWUpdateExtensionResponse: Decodable {
+    let data: SWUpdateExtensionData
+}
+
+private struct SWUpdateExtensionData: Decodable {
+    let updateExtension: SWUpdateExtensionPayload?
+}
+
+private struct SWUpdateExtensionPayload: Decodable {
+    let `extension`: SWExtensionNode?
+}
+
+private struct SWExtensionNode: Decodable {
+    let pkgName: String
+    let name: String
+    let lang: String
+    let versionName: String
+    let isInstalled: Bool
+    let hasUpdate: Bool
+    let isObsolete: Bool
+    let isNsfw: Bool
+    let iconUrl: String?
+    let repo: String?
+
+    func toModel(config: SuwayomiConfig, service: SuwayomiService) -> SuwayomiExtension {
+        let resolvedIcon = iconUrl.flatMap { service.resolveURL(config: config, path: $0)?.absoluteString }
+        return SuwayomiExtension(
+            pkgName: pkgName,
+            name: name,
+            lang: lang,
+            versionName: versionName,
+            isInstalled: isInstalled,
+            hasUpdate: hasUpdate,
+            isObsolete: isObsolete,
+            isNsfw: isNsfw,
+            iconUrl: resolvedIcon,
+            repo: repo
+        )
+    }
 }

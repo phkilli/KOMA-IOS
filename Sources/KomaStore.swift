@@ -55,6 +55,13 @@ struct MergedContinueWatchingItem: Identifiable, Hashable {
     }
 }
 
+enum ServerProfileKind: String, CaseIterable, Identifiable, Codable {
+    case homeWiFi = "Home Wi-Fi"
+    case remoteTailscale = "Remote / Tailscale"
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class KomaStore: ObservableObject {
     let auth = AuthManager()
@@ -100,8 +107,11 @@ final class KomaStore: ObservableObject {
     @Published var isLoading = false
     @Published var isLoadingDrops = false
     @Published var isSearching = false
+    @Published var isSearchingSuwayomi = false
+    @Published var suwayomiSearchResults: [SuwayomiManga] = []
     @Published var toastMessage: String?
     @Published var undoSnapshot: UndoSnapshot?
+    private var isSwitchingProfile = false
 
     // Theme
     @Published var themeMode: AppThemeMode {
@@ -130,15 +140,30 @@ final class KomaStore: ObservableObject {
         didSet { KeychainHelper.save(tmdbApiKey, for: "cfg_tmdb_api_key") }
     }
 
+    // Server Profiles (Home Wi-Fi vs. Remote / Tailscale)
+    @Published var activeServerProfile: ServerProfileKind {
+        didSet {
+            UserDefaults.standard.set(activeServerProfile.rawValue, forKey: "koma_active_server_profile")
+        }
+    }
+
     // Suwayomi Server (LAN / Tailscale)
     @Published var suwayomiServerURL: String {
-        didSet { KeychainHelper.save(suwayomiServerURL, for: "cfg_suwayomi_url") }
+        didSet {
+            KeychainHelper.save(suwayomiServerURL, for: "cfg_suwayomi_url")
+            if !isSwitchingProfile {
+                KeychainHelper.save(suwayomiServerURL, for: Self.suwayomiProfileKey(for: activeServerProfile))
+            }
+        }
     }
     @Published var suwayomiUsername: String {
         didSet { KeychainHelper.save(suwayomiUsername, for: "cfg_suwayomi_username") }
     }
     @Published var suwayomiPassword: String {
         didSet { KeychainHelper.save(suwayomiPassword, for: "cfg_suwayomi_password") }
+    }
+    @Published var suwayomiPreferredLanguages: [String] {
+        didSet { UserDefaults.standard.set(suwayomiPreferredLanguages, forKey: "koma_suwayomi_preferred_langs") }
     }
 
     var suwayomiConfig: SuwayomiConfig {
@@ -151,7 +176,12 @@ final class KomaStore: ObservableObject {
 
     // Seanime Server (LAN / Tailscale)
     @Published var seanimeServerURL: String {
-        didSet { KeychainHelper.save(seanimeServerURL, for: "cfg_seanime_url") }
+        didSet {
+            KeychainHelper.save(seanimeServerURL, for: "cfg_seanime_url")
+            if !isSwitchingProfile {
+                KeychainHelper.save(seanimeServerURL, for: Self.seanimeProfileKey(for: activeServerProfile))
+            }
+        }
     }
     @Published var seanimeAuthToken: String {
         didSet { KeychainHelper.save(seanimeAuthToken, for: "cfg_seanime_token") }
@@ -225,10 +255,25 @@ final class KomaStore: ObservableObject {
         self.traktClientId = KeychainHelper.read(for: "cfg_trakt_client_id") ?? AppConfig.defaultTraktClientId
         self.traktClientSecret = KeychainHelper.read(for: "cfg_trakt_client_secret") ?? AppConfig.defaultTraktClientSecret
         self.tmdbApiKey = KeychainHelper.read(for: "cfg_tmdb_api_key") ?? AppConfig.defaultTMDBApiKey
+        let savedProfileRaw = UserDefaults.standard.string(forKey: "koma_active_server_profile") ?? ServerProfileKind.homeWiFi.rawValue
+        let loadedProfile = ServerProfileKind(rawValue: savedProfileRaw) ?? .homeWiFi
+        self.activeServerProfile = loadedProfile
+
+        let savedLangs = UserDefaults.standard.stringArray(forKey: "koma_suwayomi_preferred_langs")
+        self.suwayomiPreferredLanguages = (savedLangs?.isEmpty == false) ? savedLangs! : ["en", "all", "multi", "ar"]
+
         self.suwayomiServerURL = KeychainHelper.read(for: "cfg_suwayomi_url") ?? ""
         self.suwayomiUsername = KeychainHelper.read(for: "cfg_suwayomi_username") ?? ""
         self.suwayomiPassword = KeychainHelper.read(for: "cfg_suwayomi_password") ?? ""
         self.seanimeServerURL = KeychainHelper.read(for: "cfg_seanime_url") ?? ""
+
+        // Migrate existing URLs into the active profile slot if empty
+        if (KeychainHelper.read(for: Self.suwayomiProfileKey(for: loadedProfile)) ?? "").isEmpty && !self.suwayomiServerURL.isEmpty {
+            KeychainHelper.save(self.suwayomiServerURL, for: Self.suwayomiProfileKey(for: loadedProfile))
+        }
+        if (KeychainHelper.read(for: Self.seanimeProfileKey(for: loadedProfile)) ?? "").isEmpty && !self.seanimeServerURL.isEmpty {
+            KeychainHelper.save(self.seanimeServerURL, for: Self.seanimeProfileKey(for: loadedProfile))
+        }
         self.seanimeAuthToken = KeychainHelper.read(for: "cfg_seanime_token") ?? ""
         self.seanimeDefaultProvider = UserDefaults.standard.string(forKey: "koma_seanime_provider") ?? ""
         self.seanimePreferDub = UserDefaults.standard.bool(forKey: "koma_seanime_prefer_dub")
@@ -1004,6 +1049,53 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    // MARK: - Server Profiles & Language Preferences
+    private static func seanimeProfileKey(for profile: ServerProfileKind) -> String {
+        profile == .homeWiFi ? "cfg_profile_home_seanime" : "cfg_profile_remote_seanime"
+    }
+
+    private static func suwayomiProfileKey(for profile: ServerProfileKind) -> String {
+        profile == .homeWiFi ? "cfg_profile_home_suwayomi" : "cfg_profile_remote_suwayomi"
+    }
+
+    func profileURLSummary(for profile: ServerProfileKind) -> (seanime: String, suwayomi: String) {
+        if profile == activeServerProfile {
+            return (seanimeServerURL, suwayomiServerURL)
+        }
+        return (
+            KeychainHelper.read(for: Self.seanimeProfileKey(for: profile)) ?? "",
+            KeychainHelper.read(for: Self.suwayomiProfileKey(for: profile)) ?? ""
+        )
+    }
+
+    func switchServerProfile(to profile: ServerProfileKind) {
+        guard profile != activeServerProfile else { return }
+        KeychainHelper.save(seanimeServerURL, for: Self.seanimeProfileKey(for: activeServerProfile))
+        KeychainHelper.save(suwayomiServerURL, for: Self.suwayomiProfileKey(for: activeServerProfile))
+
+        isSwitchingProfile = true
+        activeServerProfile = profile
+        seanimeServerURL = KeychainHelper.read(for: Self.seanimeProfileKey(for: profile)) ?? ""
+        suwayomiServerURL = KeychainHelper.read(for: Self.suwayomiProfileKey(for: profile)) ?? ""
+        isSwitchingProfile = false
+
+        seanimeProviders = []
+        showToast("Switched to \(profile.rawValue)")
+    }
+
+    func toggleSuwayomiLanguage(_ code: String) {
+        let lower = code.lowercased()
+        if let idx = suwayomiPreferredLanguages.firstIndex(of: lower) {
+            guard suwayomiPreferredLanguages.count > 1 else {
+                showToast("Keep at least one search language selected.")
+                return
+            }
+            suwayomiPreferredLanguages.remove(at: idx)
+        } else {
+            suwayomiPreferredLanguages.append(lower)
+        }
+    }
+
     // MARK: - Suwayomi & Offline Reader
     private static let suwayomiMapKey = "koma_suwayomi_manga_map"
 
@@ -1027,8 +1119,13 @@ final class KomaStore: ObservableObject {
         try await suwayomi.testConnection(config: suwayomiConfig)
     }
 
-    func searchSuwayomiManga(query: String) async throws -> [SuwayomiManga] {
-        let direct = try await suwayomi.searchManga(config: suwayomiConfig, query: query)
+    func searchSuwayomiManga(query: String, alternativeQueries: [String] = []) async throws -> [SuwayomiManga] {
+        let direct = try await suwayomi.searchManga(
+            config: suwayomiConfig,
+            query: query,
+            alternativeQueries: alternativeQueries,
+            preferredLanguages: suwayomiPreferredLanguages
+        )
         if !direct.isEmpty {
             return direct
         }
@@ -1036,6 +1133,55 @@ final class KomaStore: ObservableObject {
         let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowered.isEmpty else { return libraryList }
         return libraryList.filter { $0.title.lowercased().contains(lowered) }
+    }
+
+    func searchAllSuwayomiSources(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, suwayomiConfig.isConfigured else {
+            suwayomiSearchResults = []
+            return
+        }
+        isSearchingSuwayomi = true
+        defer { isSearchingSuwayomi = false }
+        if let results = try? await searchSuwayomiManga(query: trimmed) {
+            suwayomiSearchResults = results
+        } else {
+            suwayomiSearchResults = []
+        }
+    }
+
+    func mediaItem(from suwayomiManga: SuwayomiManga) -> MediaItem {
+        let itemId = "suwayomi-\(suwayomiManga.id)"
+        saveSuwayomiMangaId(suwayomiManga.id, for: itemId)
+        return MediaItem(
+            id: itemId,
+            source: .anilist,
+            category: .manga,
+            anilistId: nil,
+            traktId: nil,
+            tmdbId: nil,
+            title: suwayomiManga.title,
+            subtitle: suwayomiManga.sourceName,
+            synopsis: suwayomiManga.sourceName.map { "Source: \($0)" } ?? "Discovered via Suwayomi",
+            coverURL: suwayomiManga.thumbnailUrl,
+            bannerURL: nil,
+            accentHex: nil,
+            status: nil,
+            progress: 0,
+            totalCount: suwayomiManga.chaptersCount,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: "MANGA",
+            countryOfOrigin: nil,
+            genres: [],
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: []
+        )
     }
 
     func downloadChapter(item: MediaItem, suwayomiMangaId: Int, chapter: SuwayomiChapter) async {
