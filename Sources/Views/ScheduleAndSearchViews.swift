@@ -1002,6 +1002,15 @@ struct SearchView: View {
                             } label: {
                                 Label(item.category == .manga ? "Read Now" : "Watch Now", systemImage: "safari")
                             }
+                            let isBookmarked = store.isSaved(item)
+                            Button {
+                                store.toggleSaved(item)
+                            } label: {
+                                Label(
+                                    isBookmarked ? "Remove from Saved" : (item.category == .manga ? "Add to Read Later" : "Add to Watch Later"),
+                                    systemImage: isBookmarked ? "bookmark.slash" : "bookmark"
+                                )
+                            }
                             if item.category == .anime || item.category == .manga {
                                 Button {
                                     Task { await store.toggleNotifications(for: item) }
@@ -1090,6 +1099,24 @@ struct SearchView: View {
                 }
             }
             .buttonStyle(.plain)
+
+            let isBookmarked = store.isSaved(item)
+            Button {
+                store.toggleSaved(item, sourceHint: badge?.displayText)
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 34, height: 34)
+                    .background(
+                        isBookmarked
+                            ? AnyShapeStyle(store.selectedTheme.accentColor.opacity(0.18))
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Circle()
+                    )
+                    .foregroundStyle(isBookmarked ? store.selectedTheme.accentColor : .secondary)
+            }
+            .buttonStyle(.plain)
+            .sensoryFeedback(.impact(weight: .light), trigger: isBookmarked)
 
             if item.category == .anime || item.category == .manga {
                 let isBellOn = store.isNotifying(item)

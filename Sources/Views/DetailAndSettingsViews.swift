@@ -459,27 +459,55 @@ struct MediaDetailView: View {
 
     // MARK: - Primary CTA & Quick Actions
     private var primaryActionBlock: some View {
-        VStack(spacing: 10) {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                Task { await handlePrimaryHeroAction() }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: primaryHeroCTA.icon)
-                        .font(.subheadline.weight(.bold))
-                    Text(primaryHeroCTA.label)
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .opacity(0.85)
+        let bookmarked = store.isSaved(liveItem)
+        return VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Task { await handlePrimaryHeroAction() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: primaryHeroCTA.icon)
+                            .font(.subheadline.weight(.bold))
+                        Text(primaryHeroCTA.label)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .opacity(0.85)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(titlePalette.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(titlePalette.accentGradient, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .foregroundStyle(.white)
+                .buttonStyle(KomaPressStyle())
+
+                Button {
+                    store.toggleSaved(liveItem)
+                } label: {
+                    Image(systemName: bookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 50, height: 50)
+                        .background(
+                            bookmarked
+                                ? AnyShapeStyle(titlePalette.pillFill)
+                                : AnyShapeStyle(.ultraThinMaterial),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(
+                                    bookmarked ? titlePalette.accent.opacity(0.65) : Color.primary.opacity(0.14),
+                                    lineWidth: 0.8
+                                )
+                        )
+                        .foregroundStyle(bookmarked ? titlePalette.accent : .primary)
+                }
+                .buttonStyle(KomaPressStyle())
+                .sensoryFeedback(.impact(weight: .light), trigger: bookmarked)
+                .accessibilityLabel(bookmarked ? "Remove from Saved" : "Save for Later")
             }
-            .buttonStyle(KomaPressStyle())
 
             HStack(spacing: 8) {
                 if item.category != .movie {

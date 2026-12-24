@@ -8,6 +8,7 @@ struct HomeView: View {
     @State private var showStats = false
     @State private var showAlerts = false
     @State private var showPickForMe = false
+    @State private var showSavedSheet = false
     @State private var heroDetailItem: MediaItem?
 
     var body: some View {
@@ -70,6 +71,9 @@ struct HomeView: View {
             }
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
+            }
+            .sheet(isPresented: $showSavedSheet) {
+                SavedLibrarySheet().environmentObject(store)
             }
         }
     }
@@ -149,6 +153,9 @@ struct HomeView: View {
                 ProgressView()
                     .scaleEffect(0.85)
             }
+            headerCircleButton(icon: "bookmark.fill", tint: store.visibleSavedForLater.isEmpty ? .primary : store.selectedTheme.accentColor) {
+                showSavedSheet = true
+            }
             headerCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
             headerCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
             headerCircleButton(
@@ -213,6 +220,15 @@ struct HomeView: View {
         } label: {
             Label(item.quickActionLabel, systemImage: "plus.circle")
         }
+        let isBookmarked = store.isSaved(item)
+        Button {
+            store.toggleSaved(item)
+        } label: {
+            Label(
+                isBookmarked ? "Remove from Saved" : (item.category == .manga ? "Add to Read Later" : "Add to Watch Later"),
+                systemImage: isBookmarked ? "bookmark.slash" : "bookmark"
+            )
+        }
         if item.category == .anime || item.category == .manga {
             Button {
                 Task { await store.toggleNotifications(for: item) }
@@ -259,6 +275,10 @@ struct LibraryView: View {
     @State private var showStats = false
     @State private var showPickForMe = false
     @State private var showDownloads = false
+    @State private var showSavedSegment = false
+    @State private var savedMediaFilter: SavedMediaType? = nil
+    @State private var savedSort: SavedSortOption = .recentlyAdded
+    @State private var startedSavedDestination: MediaItem? = nil
     @State private var containerWidth: CGFloat = 390
 
     private var gridColumns: [GridItem] {
@@ -276,10 +296,19 @@ struct LibraryView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         headerRow
-                        CategoryAndSortBar()
+                        if !showSavedSegment {
+                            CategoryAndSortBar()
+                        }
                         statusBar
+                        if showSavedSegment {
+                            savedFilterBar
+                        }
                         filterField
-                        gridContent
+                        if showSavedSegment {
+                            savedGridContent
+                        } else {
+                            gridContent
+                        }
                     }
                     .padding(.bottom, 160)
                 }
@@ -307,8 +336,14 @@ struct LibraryView: View {
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
             }
+            .sheet(isPresented: $showSavedSheet) {
+                SavedLibrarySheet().environmentObject(store)
+            }
             .sheet(isPresented: $showDownloads) {
                 DownloadsSheet().environmentObject(store)
+            }
+            .navigationDestination(item: $startedSavedDestination) { item in
+                MediaDetailView(item: item)
             }
         }
     }
@@ -377,11 +412,35 @@ struct LibraryView: View {
     private var statusBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showSavedSegment = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.caption2)
+                        Text("Saved (\(store.visibleSavedForLater.count))")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        showSavedSegment
+                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(showSavedSegment ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+
                 ForEach(TrackStatus.allCases) { status in
-                    let active = store.selectedLibraryStatus == status
+                    let active = !showSavedSegment && store.selectedLibraryStatus == status
                     let count = store.filteredItems(status: status).count
                     Button {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            showSavedSegment = false
                             store.selectedLibraryStatus = status
                         }
                     } label: {
@@ -402,6 +461,134 @@ struct LibraryView: View {
                         .foregroundStyle(active ? .white : .primary)
                     }
                     .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private var savedFilterBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    savedFilterPill(title: "All", type: nil)
+                    ForEach(SavedMediaType.allCases) { type in
+                        savedFilterPill(title: type.displayName, type: type)
+                    }
+                }
+                .padding(.leading, 16)
+            }
+
+            Menu {
+                ForEach(SavedSortOption.allCases) { option in
+                    Button {
+                        savedSort = option
+                    } label: {
+                        Label(option.rawValue, systemImage: savedSort == option ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.caption2.weight(.bold))
+                    Text(savedSort.rawValue)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .foregroundStyle(.primary)
+            }
+            .padding(.trailing, 16)
+        }
+    }
+
+    private func savedFilterPill(title: String, type: SavedMediaType?) -> some View {
+        let active = savedMediaFilter == type
+        return Button {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                savedMediaFilter = type
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    active
+                        ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                        : AnyShapeStyle(Color.primary.opacity(0.08)),
+                    in: Capsule()
+                )
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var displayedSavedItems: [SavedMediaItem] {
+        var list = store.visibleSavedForLater
+        if let savedMediaFilter {
+            list = list.filter { $0.mediaType == savedMediaFilter }
+        }
+        let trimmed = localFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            list = list.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
+        }
+        switch savedSort {
+        case .recentlyAdded:
+            return list.sorted { $0.addedAt > $1.addedAt }
+        case .titleAZ:
+            return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+    }
+
+    @ViewBuilder
+    private var savedGridContent: some View {
+        if displayedSavedItems.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "bookmark")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text("No saved titles yet")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("Tap the bookmark icon on any Anime, Manga, or Manhwa to save it for later.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 50)
+        } else {
+            LazyVGrid(columns: gridColumns, spacing: 16) {
+                ForEach(displayedSavedItems) { saved in
+                    let resolved = store.resolveMediaItem(for: saved)
+                    NavigationLink(destination: MediaDetailView(item: resolved)) {
+                        SavedMediaGridCard(
+                            saved: saved,
+                            onStart: {
+                                startedSavedDestination = store.markSavedAsStarted(saved)
+                            },
+                            onRemove: {
+                                store.removeSaved(id: saved.id)
+                            }
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            startedSavedDestination = store.markSavedAsStarted(saved)
+                        } label: {
+                            Label("Mark as Started", systemImage: "play.fill")
+                        }
+                        Button(role: .destructive) {
+                            store.removeSaved(id: saved.id)
+                        } label: {
+                            Label("Remove from Saved", systemImage: "bookmark.slash")
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -458,6 +645,15 @@ struct LibraryView: View {
                             Task { await store.quickIncrement(item) }
                         } label: {
                             Label(item.quickActionLabel, systemImage: "plus.circle")
+                        }
+                        let isBookmarked = store.isSaved(item)
+                        Button {
+                            store.toggleSaved(item)
+                        } label: {
+                            Label(
+                                isBookmarked ? "Remove from Saved" : (item.category == .manga ? "Add to Read Later" : "Add to Watch Later"),
+                                systemImage: isBookmarked ? "bookmark.slash" : "bookmark"
+                            )
                         }
                     }
                 }
@@ -571,5 +767,209 @@ struct LibraryGridCard: View {
 
     var body: some View {
         KomaLibraryCell(item: item, onQuickPlus: onQuickPlus)
+    }
+}
+
+struct SavedMediaGridCard: View {
+    let saved: SavedMediaItem
+    let onStart: () -> Void
+    let onRemove: () -> Void
+
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                PosterImage(urlString: saved.coverURL, cornerRadius: KomaTokens.Radius.poster)
+                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    .clipped()
+
+                HStack {
+                    Text(saved.mediaType.displayName.uppercased())
+                        .font(.system(size: 8.5, weight: .heavy))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.72), in: Capsule())
+                        .foregroundStyle(.white)
+
+                    Spacer()
+
+                    Button(action: onRemove) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .frame(width: 26, height: 26)
+                            .background(Color.black.opacity(0.72), in: Circle())
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(7)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous)
+                    .strokeBorder(KomaSurface.hairline(for: scheme), lineWidth: 0.5)
+            )
+
+            Text(saved.title)
+                .font(.caption.weight(.semibold))
+                .lineLimit(2)
+                .foregroundStyle(.primary)
+
+            HStack(spacing: 6) {
+                if let hint = saved.sourceHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                Button(action: onStart) {
+                    Text("Start")
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(store.selectedTheme.accentGradient, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous))
+    }
+}
+
+struct SavedLibrarySheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var mediaFilter: SavedMediaType? = nil
+    @State private var sortOption: SavedSortOption = .recentlyAdded
+    @State private var searchText = ""
+    @State private var containerWidth: CGFloat = 390
+    @State private var startedDestination: MediaItem? = nil
+
+    private var displayed: [SavedMediaItem] {
+        var list = store.visibleSavedForLater
+        if let mediaFilter {
+            list = list.filter { $0.mediaType == mediaFilter }
+        }
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            list = list.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
+        }
+        switch sortOption {
+        case .recentlyAdded:
+            return list.sorted { $0.addedAt > $1.addedAt }
+        case .titleAZ:
+            return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                filterChip("All", type: nil)
+                                ForEach(SavedMediaType.allCases) { type in
+                                    filterChip(type.displayName, type: type)
+                                }
+                            }
+                            .padding(.leading, 16)
+                        }
+
+                        Menu {
+                            ForEach(SavedSortOption.allCases) { opt in
+                                Button {
+                                    sortOption = opt
+                                } label: {
+                                    Label(opt.rawValue, systemImage: sortOption == opt ? "checkmark" : "")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 32, height: 32)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                        }
+                        .padding(.trailing, 16)
+                    }
+
+                    if displayed.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "bookmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(.secondary)
+                            Text("No saved titles")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                    } else {
+                        LazyVGrid(columns: KomaLayout.adaptivePosterColumns(for: containerWidth), spacing: 16) {
+                            ForEach(displayed) { saved in
+                                NavigationLink(destination: MediaDetailView(item: store.resolveMediaItem(for: saved))) {
+                                    SavedMediaGridCard(
+                                        saved: saved,
+                                        onStart: {
+                                            startedDestination = store.markSavedAsStarted(saved)
+                                        },
+                                        onRemove: {
+                                            store.removeSaved(id: saved.id)
+                                        }
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { containerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                }
+            )
+            .searchable(text: $searchText, prompt: "Filter saved titles...")
+            .navigationTitle("Saved / Watch Later")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .navigationDestination(item: $startedDestination) { item in
+                MediaDetailView(item: item)
+            }
+        }
+    }
+
+    private func filterChip(_ title: String, type: SavedMediaType?) -> some View {
+        let active = mediaFilter == type
+        return Button {
+            mediaFilter = type
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    active
+                        ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                        : AnyShapeStyle(Color.primary.opacity(0.08)),
+                    in: Capsule()
+                )
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -19,6 +19,7 @@ struct KomaSyncPayload: Codable, Sendable {
     var directRepoURLs: [String]? = nil
     var enabledDirectModuleIds: [String]? = nil
     var sourceMappings: SourceMappingsSnapshot? = nil
+    var savedForLater: [SavedMediaItem]? = nil
 }
 
 enum CloudSyncError: LocalizedError {

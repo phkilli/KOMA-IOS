@@ -295,3 +295,90 @@ struct RecommendedMediaItem: Identifiable, Hashable, Codable {
     let sourceTitle: String
     let rating: Int
 }
+
+enum SavedMediaType: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case anime = "anime"
+    case manga = "manga"
+    case manhwa = "manhwa"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .anime: return "Anime"
+        case .manga: return "Manga"
+        case .manhwa: return "Manhwa"
+        }
+    }
+
+    var mediaCategory: MediaCategory {
+        self == .anime ? .anime : .manga
+    }
+
+    var countryOfOrigin: String? {
+        self == .manhwa ? "KR" : nil
+    }
+}
+
+enum SavedSortOption: String, CaseIterable, Identifiable {
+    case recentlyAdded = "Recently Added"
+    case titleAZ = "Title A–Z"
+
+    var id: String { rawValue }
+}
+
+struct SavedMediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: String
+    var title: String
+    var coverURL: String?
+    var mediaType: SavedMediaType
+    var isNSFW: Bool
+    var addedAt: Date
+    var updatedAt: Date
+    var sourceHint: String? = nil
+    var note: String? = nil
+    var anilistId: Int? = nil
+    var isDeleted: Bool = false
+
+    func toFallbackMediaItem() -> MediaItem {
+        let inferredAniListId: Int? = anilistId ?? {
+            if id.hasPrefix("anilist-") {
+                return Int(id.dropFirst("anilist-".count))
+            }
+            return nil
+        }()
+
+        return MediaItem(
+            id: id,
+            source: .anilist,
+            category: mediaType.mediaCategory,
+            anilistId: inferredAniListId,
+            traktId: nil,
+            tmdbId: nil,
+            title: title,
+            subtitle: sourceHint,
+            synopsis: note ?? (sourceHint.map { "Saved from \($0)" } ?? "Saved for later"),
+            coverURL: coverURL,
+            bannerURL: nil,
+            accentHex: nil,
+            status: nil,
+            progress: 0,
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: mediaType == .anime ? "TV" : "MANGA",
+            countryOfOrigin: mediaType.countryOfOrigin,
+            genres: [],
+            updatedAt: updatedAt,
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: [],
+            malId: nil,
+            hasEnglishDubSignal: nil,
+            isAdult: isNSFW
+        )
+    }
+}

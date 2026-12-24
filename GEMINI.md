@@ -9,7 +9,7 @@
 ## Tech Stack & Architecture
 - **Language / UI:** Pure Swift / SwiftUI (iOS), Flagship Editorial Media Design System + Liquid Glass chrome (`Sources/Theme/KomaDesignSystem.swift` + `Sources/GlassTheme.swift`), tuned for 120Hz ProMotion (opaque 0.5pt-bordered surfaces inside scrolling lists/grids, reserving translucency strictly for static chrome and player HUD).
 - **Central State:** `Sources/KomaStore.swift` (`@MainActor final class KomaStore: ObservableObject`, including `MergedContinueWatchingItem` merging on-device watch memory with AniList `CURRENT` anime, and `ServerProfileKind` switching `Home Wi-Fi` vs `Remote / Tailscale` URLs for Seanime & Suwayomi).
-- **Models:** `Sources/Models.swift` (`MediaItem`, `RecommendedMediaItem`, `ScheduleItem`, `MangaDropItem`, `MediaCategory`, `MangaSubFilter`, `TrackStatus`, `SortOption`).
+- **Models:** `Sources/Models.swift` (`MediaItem`, `SavedMediaItem`, `SavedMediaType`, `SavedSortOption`, `RecommendedMediaItem`, `ScheduleItem`, `MangaDropItem`, `MediaCategory`, `MangaSubFilter`, `TrackStatus`, `SortOption`).
 - **Design System, Theming & Image Caching:**
   - `Sources/Theme/KomaDesignSystem.swift` (`KomaTokens`, `KomaSurface`, `.komaEditorialCard`, `KomaPressStyle`, `TitleThemePalette` + `TitleThemePaletteCache` for contrast-clamped per-title detail theming, `KomaHeroBanner`, `KomaPosterCard`, `KomaContinueCard`, `KomaLibraryCell`, `KomaSectionHeader`, `KomaStatusDot`, `KomaShimmerBlock` / skeleton rails).
   - `Sources/GlassTheme.swift` (`ImageCacheManager` memory + disk cache in `Caches/KomaImageCache` with off-main-thread `CGImageSource` downsampling + `preparingForDisplay()` for 120Hz ProMotion, `CachedAsyncImage`, 120Hz-safe `AmbientGlassBackground`, `LiquidGlassCard`, swipe-down `QuickTrackPill`).

@@ -127,6 +127,7 @@ final class KomaStore: ObservableObject {
     @Published var suwayomiSearchResults: [SuwayomiManga] = []
     @Published var isSearchingDirectSources = false
     @Published var directSearchResults: [DirectMediaResult] = []
+    @Published var savedForLaterRecords: [SavedMediaItem] = []
     @Published var toastMessage: String?
     @Published var undoSnapshot: UndoSnapshot?
     @Published var unreachableServers: Set<String> = []
@@ -379,6 +380,7 @@ final class KomaStore: ObservableObject {
 
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
+        self.savedForLaterRecords = Self.loadSavedForLater()
 
         notifications.objectWillChange
             .sink { [weak self] _ in
@@ -2269,6 +2271,144 @@ final class KomaStore: ObservableObject {
         return nil
     }
 
+    // MARK: - Saved / Watch Later
+    private static let savedForLaterKey = "koma_saved_for_later_v1"
+
+    private static func loadSavedForLater() -> [SavedMediaItem] {
+        guard let data = UserDefaults.standard.data(forKey: savedForLaterKey),
+              let decoded = try? JSONDecoder().decode([SavedMediaItem].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistSavedForLater() {
+        if let data = try? JSONEncoder().encode(savedForLaterRecords) {
+            UserDefaults.standard.set(data, forKey: Self.savedForLaterKey)
+        }
+    }
+
+    var visibleSavedForLater: [SavedMediaItem] {
+        savedForLaterRecords
+            .filter { !$0.isDeleted && (showNSFWContent || !$0.isNSFW) }
+            .sorted { $0.addedAt > $1.addedAt }
+    }
+
+    func isSaved(_ item: MediaItem) -> Bool {
+        isSaved(id: item.id)
+    }
+
+    func isSaved(id: String) -> Bool {
+        savedForLaterRecords.contains { $0.id == id && !$0.isDeleted }
+    }
+
+    private func savedMediaType(for item: MediaItem) -> SavedMediaType {
+        if item.category == .manga {
+            return item.mangaSubType == .manhwa ? .manhwa : .manga
+        }
+        return .anime
+    }
+
+    func toggleSaved(_ item: MediaItem, sourceHint: String? = nil) {
+        let now = Date()
+        if let idx = savedForLaterRecords.firstIndex(where: { $0.id == item.id }), !savedForLaterRecords[idx].isDeleted {
+            savedForLaterRecords[idx].isDeleted = true
+            savedForLaterRecords[idx].updatedAt = now
+            persistSavedForLater()
+            scheduleCloudSyncPush()
+            showToast("Removed from Saved")
+            return
+        }
+
+        let newRecord = SavedMediaItem(
+            id: item.id,
+            title: item.title,
+            coverURL: item.coverURL,
+            mediaType: savedMediaType(for: item),
+            isNSFW: item.isNSFW,
+            addedAt: now,
+            updatedAt: now,
+            sourceHint: sourceHint ?? item.subtitle,
+            note: nil,
+            anilistId: item.anilistId,
+            isDeleted: false
+        )
+
+        if let idx = savedForLaterRecords.firstIndex(where: { $0.id == item.id }) {
+            savedForLaterRecords[idx] = newRecord
+        } else {
+            savedForLaterRecords.insert(newRecord, at: 0)
+        }
+        persistSavedForLater()
+        scheduleCloudSyncPush()
+        showToast("Saved to Library")
+
+        // Sync AniList-backed items to PLANNING if signed in and not already on list
+        if item.source == .anilist,
+           let mediaId = item.anilistId,
+           let token = auth.aniListToken,
+           !library.contains(where: { $0.id == item.id && $0.status != nil }) {
+            upsertLocalItem(item, status: .planning, progress: item.progress, score: item.score)
+            Task {
+                try? await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: .planning,
+                    progress: item.progress,
+                    score: item.score
+                )
+            }
+        }
+    }
+
+    func removeSaved(id: String) {
+        guard let idx = savedForLaterRecords.firstIndex(where: { $0.id == id }) else { return }
+        savedForLaterRecords[idx].isDeleted = true
+        savedForLaterRecords[idx].updatedAt = Date()
+        persistSavedForLater()
+        scheduleCloudSyncPush()
+        showToast("Removed from Saved")
+    }
+
+    func resolveMediaItem(for saved: SavedMediaItem) -> MediaItem {
+        if let existing = library.first(where: { $0.id == saved.id }) {
+            return existing
+        }
+        if let alId = saved.anilistId,
+           let byAl = library.first(where: { $0.anilistId == alId }) {
+            return byAl
+        }
+        return saved.toFallbackMediaItem()
+    }
+
+    func markSavedAsStarted(_ saved: SavedMediaItem) -> MediaItem {
+        let resolved = resolveMediaItem(for: saved)
+        if let idx = savedForLaterRecords.firstIndex(where: { $0.id == saved.id }) {
+            savedForLaterRecords[idx].isDeleted = true
+            savedForLaterRecords[idx].updatedAt = Date()
+            persistSavedForLater()
+        }
+
+        let targetStatus: TrackStatus = .current
+        upsertLocalItem(resolved, status: targetStatus, progress: resolved.progress, score: resolved.score)
+        scheduleCloudSyncPush()
+
+        if resolved.source == .anilist,
+           let mediaId = resolved.anilistId,
+           let token = auth.aniListToken {
+            Task {
+                try? await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: targetStatus,
+                    progress: resolved.progress,
+                    score: resolved.score
+                )
+            }
+        }
+        return library.first(where: { $0.id == resolved.id }) ?? resolved
+    }
+
     // MARK: - Cross-Device GitHub Gist Sync
     func buildSyncPayload() -> KomaSyncPayload {
         let home = profileURLSummary(for: .homeWiFi)
@@ -2285,7 +2425,8 @@ final class KomaStore: ObservableObject {
             suwayomiPreferredLanguages: suwayomiPreferredLanguages,
             directRepoURLs: directRepos.savedRepoURLs(),
             enabledDirectModuleIds: Array(directRepos.enabledModuleIds).sorted(),
-            sourceMappings: sourceMappings.snapshot()
+            sourceMappings: sourceMappings.snapshot(),
+            savedForLater: savedForLaterRecords
         )
     }
 
@@ -2355,6 +2496,28 @@ final class KomaStore: ObservableObject {
         }
         if let remoteMappings = remote.sourceMappings {
             _ = sourceMappings.mergeRemote(remoteMappings)
+        }
+        if let remoteSaved = remote.savedForLater {
+            var byId: [String: SavedMediaItem] = Dictionary(
+                savedForLaterRecords.map { ($0.id, $0) },
+                uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+            )
+            var savedChanged = false
+            for remoteItem in remoteSaved {
+                if let localItem = byId[remoteItem.id] {
+                    if remoteItem.updatedAt > localItem.updatedAt {
+                        byId[remoteItem.id] = remoteItem
+                        savedChanged = true
+                    }
+                } else {
+                    byId[remoteItem.id] = remoteItem
+                    savedChanged = true
+                }
+            }
+            if savedChanged {
+                savedForLaterRecords = Array(byId.values)
+                persistSavedForLater()
+            }
         }
     }
 
