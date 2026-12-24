@@ -336,9 +336,6 @@ struct LibraryView: View {
             .sheet(isPresented: $showPickForMe) {
                 PickForMeSheet().environmentObject(store)
             }
-            .sheet(isPresented: $showSavedSheet) {
-                SavedLibrarySheet().environmentObject(store)
-            }
             .sheet(isPresented: $showDownloads) {
                 DownloadsSheet().environmentObject(store)
             }
