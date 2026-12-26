@@ -106,6 +106,38 @@ enum MediaSource: String, Codable, Hashable {
     case trakt
 }
 
+enum KomaSourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case tailscaleOnly = "tailscale_only"
+    case hybrid = "hybrid"
+    case reposOnly = "repos_only"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .tailscaleOnly: return "Laptop / Tailscale Only"
+        case .hybrid: return "Repos + Tailscale"
+        case .reposOnly: return "Direct Repos Only"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .tailscaleOnly: return "Tailscale"
+        case .hybrid: return "Hybrid"
+        case .reposOnly: return "Direct Only"
+        }
+    }
+
+    var allowsDirectRepos: Bool {
+        self == .hybrid || self == .reposOnly
+    }
+
+    var allowsLocalServers: Bool {
+        self == .tailscaleOnly || self == .hybrid
+    }
+}
+
 struct RelatedMedia: Identifiable, Hashable, Codable {
     let id: Int
     let title: String

@@ -52,6 +52,7 @@ struct RootTabView: View {
     @State private var showPortraitDrawer = false
     @State private var presentedQuickItem: MediaItem?
     @State private var showSettings = false
+    @State private var showOfflineDownloads = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -71,6 +72,10 @@ struct RootTabView: View {
             NavigationStack {
                 SettingsView()
             }
+        }
+        .sheet(isPresented: $showOfflineDownloads) {
+            EpisodeDownloadsManagerSheet()
+                .environmentObject(store)
         }
     }
 
@@ -93,7 +98,12 @@ struct RootTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) {
-                if !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
+                if store.isEffectivelyOffline {
+                    offlineModeBanner
+                        .padding(.top, 6)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else if store.sourceMode.allowsLocalServers && !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
                     tailscaleOfflineBanner
                         .padding(.top, 6)
                         .padding(.horizontal, 16)
@@ -163,7 +173,11 @@ struct RootTabView: View {
                                 .padding(.horizontal, 16)
                             }
 
-                            if !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
+                            if store.isEffectivelyOffline {
+                                offlineModeBanner
+                                    .padding(.horizontal, 16)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            } else if store.sourceMode.allowsLocalServers && !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
                                 tailscaleOfflineBanner
                                     .padding(.horizontal, 16)
                                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -313,6 +327,31 @@ struct RootTabView: View {
                         .lineLimit(1)
                 }
 
+                Menu {
+                    ForEach(KomaSourceMode.allCases) { mode in
+                        Button {
+                            store.sourceMode = mode
+                        } label: {
+                            Label(mode.displayName, systemImage: store.sourceMode == mode ? "checkmark" : "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption.weight(.bold))
+                        Text(store.sourceMode.shortLabel)
+                            .font(.caption.weight(.bold))
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(.primary)
+                }
+
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     store.showNSFWContent.toggle()
@@ -425,12 +464,16 @@ struct RootTabView: View {
     }
 
     private var serverHealthColor: Color {
+        if store.isEffectivelyOffline { return .orange }
+        if !store.sourceMode.allowsLocalServers { return store.selectedTheme.accentColor }
         if !store.unreachableServers.isEmpty { return .orange }
         if store.suwayomiConfig.isConfigured || store.seanimeConfig.isConfigured { return .green }
         return .gray.opacity(0.55)
     }
 
     private var serverHealthLabel: String {
+        if store.isEffectivelyOffline { return "Offline Mode" }
+        if !store.sourceMode.allowsLocalServers { return "Direct Repos Only" }
         if !store.unreachableServers.isEmpty {
             return "Offline: \(store.unreachableServers.sorted().joined(separator: ", "))"
         }
@@ -544,6 +587,37 @@ struct RootTabView: View {
         .padding(.vertical, 4)
         .liquidGlass(cornerRadius: 32)
         .padding(.horizontal, 18)
+    }
+
+    private var offlineModeBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(store.selectedTheme.accentColor)
+
+            Text("Offline Mode — Showing Downloaded Content")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 4)
+
+            Button {
+                showOfflineDownloads = true
+            } label: {
+                Text("Downloads")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(store.selectedTheme.accentGradient, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .liquidGlass(cornerRadius: 18)
+        .frame(maxWidth: KomaLayout.isPad ? 560 : .infinity)
     }
 
     private var tailscaleOfflineBanner: some View {

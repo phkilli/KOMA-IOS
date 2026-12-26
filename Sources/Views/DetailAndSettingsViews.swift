@@ -826,8 +826,27 @@ struct MediaDetailView: View {
     private func handlePrimaryHeroAction() async {
         switch item.category {
         case .anime:
-            let hasDirectAnime = !store.directRepos.enabledAnimeModules.isEmpty
-            guard store.seanimeConfig.isConfigured || hasDirectAnime else {
+            if store.isEffectivelyOffline {
+                let cached = store.episodeCache.cachedEpisodes(for: item.anilistId)
+                guard !cached.isEmpty else {
+                    store.showToast("No downloaded episodes available offline.")
+                    return
+                }
+                let eps = cached.map { SeanimeEpisode(number: $0.episodeNumber, title: $0.episodeTitle, image: nil, description: nil) }
+                let targetEp = eps.first(where: { $0.number > progress })?.number ?? eps.first!.number
+                heroPlayerContext = AnimePlayerLaunchContext(
+                    item: liveItem,
+                    episodes: eps,
+                    initialEpisodeNumber: targetEp,
+                    initialProvider: cached.first?.providerId ?? "",
+                    initialDub: cached.first?.isDub ?? store.seanimePreferDub,
+                    providers: store.seanimeProviders
+                )
+                return
+            }
+            let hasDirectAnime = store.sourceMode.allowsDirectRepos && !store.directRepos.enabledAnimeModules.isEmpty
+            let hasSeanime = store.sourceMode.allowsLocalServers && store.seanimeConfig.isConfigured
+            guard hasSeanime || hasDirectAnime else {
                 store.showToast("Configure Seanime or add a Direct JS repo in Settings.")
                 return
             }
@@ -873,10 +892,12 @@ struct MediaDetailView: View {
         isLaunchingHeroMedia = true
         defer { isLaunchingHeroMedia = false }
 
-        let boundDirect = store.directAnimeBinding(for: item.id)
-        let explicitDirectMod = store.directRepos.module(byId: provider)
-            ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) }
-        let shouldUseDirect = explicitDirectMod != nil || (!store.seanimeConfig.isConfigured && !store.directRepos.enabledAnimeModules.isEmpty)
+        let boundDirect = store.sourceMode.allowsDirectRepos ? store.directAnimeBinding(for: item.id) : nil
+        let explicitDirectMod = store.sourceMode.allowsDirectRepos
+            ? (store.directRepos.module(byId: provider) ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) })
+            : nil
+        let shouldUseDirect = store.sourceMode.allowsDirectRepos
+            && (explicitDirectMod != nil || ((!store.sourceMode.allowsLocalServers || !store.seanimeConfig.isConfigured) && !store.directRepos.enabledAnimeModules.isEmpty))
 
         if shouldUseDirect {
             let candidateModules: [DirectSourceModule]
@@ -964,7 +985,18 @@ struct MediaDetailView: View {
         let offline = store.offlineChapters.chapters(for: item.id)
         let hasDirectManga = !store.directRepos.enabledMangaModules.isEmpty
 
-        if !offline.isEmpty && !store.suwayomiConfig.isConfigured && !hasDirectManga {
+        if store.isEffectivelyOffline {
+            if !offline.isEmpty {
+                let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
+                let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
+                heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
+            } else {
+                store.showToast("No downloaded chapters available offline.")
+            }
+            return
+        }
+
+        if !offline.isEmpty && !store.canUseSuwayomi && !hasDirectManga {
             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
             let idx = asc.firstIndex(where: { $0.chapterNumber > Double(progress) && !$0.isRead }) ?? 0
             heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: idx)
@@ -1290,6 +1322,7 @@ struct SettingsView: View {
     @State private var imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
     @State private var isTestingAllServers = false
     @State private var serverHealthReport: String?
+    @State private var repoPendingDeletion: DirectRepoRecord? = nil
 
     private var aniListHealth: KomaHealthState {
         store.auth.aniListToken != nil ? .connected : .inactive
@@ -1347,10 +1380,37 @@ struct SettingsView: View {
 
                 Toggle("Animated Launch Screen", isOn: $store.animatedLaunchScreenEnabled)
                     .sensoryFeedback(.selection, trigger: store.animatedLaunchScreenEnabled)
+
+                Toggle("Force Offline Mode", isOn: Binding(
+                    get: { store.networkMonitor.forceOfflineMode },
+                    set: { store.networkMonitor.forceOfflineMode = $0 }
+                ))
+                .sensoryFeedback(.selection, trigger: store.networkMonitor.forceOfflineMode)
             } header: {
                 Text("Appearance & Content")
             } footer: {
-                Text("When Show NSFW Content is off, adult titles and 18+ extensions are filtered across AniList, TMDB, Suwayomi, Seanime, and notifications.")
+                Text("Force Offline Mode filters Home and Library to downloaded content and queues progress until online.")
+            }
+
+            Section {
+                Picker("Source Engine", selection: $store.sourceMode) {
+                    ForEach(KomaSourceMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .sensoryFeedback(.selection, trigger: store.sourceMode)
+            } header: {
+                Text("Source Engine")
+            } footer: {
+                switch store.sourceMode {
+                case .tailscaleOnly:
+                    Text("Uses only your Seanime & Suwayomi servers via Home Wi-Fi or Tailscale. Direct JS repos are skipped.")
+                case .hybrid:
+                    Text("Queries Direct JS repos and Seanime/Suwayomi in parallel. Direct repos load immediately even if Tailscale is off.")
+                case .reposOnly:
+                    Text("Uses only on-device JavaScriptCore Direct Repos with zero laptop/Tailscale requests or server timeouts.")
+                }
             }
 
             // AniList Connection
@@ -1784,6 +1844,27 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .alert(
+            "Remove \(repoPendingDeletion?.name ?? "Repo")?",
+            isPresented: Binding(
+                get: { repoPendingDeletion != nil },
+                set: { if !$0 { repoPendingDeletion = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                repoPendingDeletion = nil
+            }
+            Button("Remove", role: .destructive) {
+                if let repo = repoPendingDeletion {
+                    store.directRepos.removeRepo(urlString: repo.url)
+                    store.scheduleCloudSyncPush()
+                    store.showToast("Removed \(repo.name)")
+                    repoPendingDeletion = nil
+                }
+            }
+        } message: {
+            Text("This deletes the repo and its cached JavaScript modules from this device.")
+        }
     }
 
     private var directReposSection: some View {
@@ -1848,24 +1929,43 @@ struct SettingsView: View {
             }
 
             ForEach(store.directRepos.repos) { repo in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(repo.name)
-                            .font(.subheadline.weight(.bold))
-                        Spacer()
-                        Text("\(repo.modules.count) module(s)")
-                            .font(.caption2.monospacedDigit())
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(repo.name)
+                                .font(.subheadline.weight(.bold))
+                            Spacer()
+                            Text("\(repo.modules.count) module(s)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(repo.url)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    Text(repo.url)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+
+                    Button {
+                        repoPendingDeletion = repo
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.red)
+                            .frame(width: 32, height: 32)
+                            .background(Color.red.opacity(0.12), in: Circle())
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .contextMenu {
+                    Button(role: .destructive) {
+                        repoPendingDeletion = repo
+                    } label: {
+                        Label("Remove Repo", systemImage: "trash")
+                    }
                 }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
-                        store.directRepos.removeRepo(urlString: repo.url)
-                        store.scheduleCloudSyncPush()
+                        repoPendingDeletion = repo
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
@@ -2325,6 +2425,10 @@ private struct SeanimeAnimeSection: View {
     }
 
     private var effectiveEpisodes: [SeanimeEpisode] {
+        if store.isEffectivelyOffline {
+            return store.episodeCache.cachedEpisodes(for: item.anilistId)
+                .map { SeanimeEpisode(number: $0.episodeNumber, title: $0.episodeTitle, image: nil, description: nil) }
+        }
         if !episodes.isEmpty {
             return episodes
         }
@@ -2368,9 +2472,23 @@ private struct SeanimeAnimeSection: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Episodes")
-                        .font(.headline)
-                    if !selectedProvider.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("Episodes")
+                            .font(.headline)
+                        if store.isEffectivelyOffline {
+                            Text("OFFLINE")
+                                .font(.system(size: 9, weight: .heavy))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    if store.isEffectivelyOffline {
+                        Text("\(effectiveEpisodes.count) episode(s) available offline")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if !selectedProvider.isEmpty {
                         let sourceKind = activeDirectModule != nil ? "Direct" : "Seanime"
                         Text("\(sourceKind) · \(activeProviderName) (\(isDub ? "Dub" : "Sub"))")
                             .font(.caption)
@@ -2381,7 +2499,7 @@ private struct SeanimeAnimeSection: View {
 
                 Spacer()
 
-                if store.seanimeConfig.isConfigured || !store.directRepos.enabledAnimeModules.isEmpty {
+                if !store.isEffectivelyOffline && (store.canUseSeanime || (store.sourceMode.allowsDirectRepos && !store.directRepos.enabledAnimeModules.isEmpty)) {
                     Button {
                         let prevDub = isDub
                         let prevProv = selectedProvider
@@ -3071,11 +3189,16 @@ private struct SeanimeAnimeSection: View {
         revertDubOnEmpty: Bool? = nil,
         revertProviderOnEmpty: String? = nil
     ) async {
-        let boundDirect = store.directAnimeBinding(for: item.id)
-        let explicitDirectMod = activeDirectModule
-            ?? store.directRepos.module(byId: selectedProvider)
-            ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) }
-        let enabledDirectModules = store.directRepos.enabledAnimeModules.filter { store.showNSFWContent || !$0.isNsfw }
+        guard !store.isEffectivelyOffline else { return }
+        let boundDirect = store.sourceMode.allowsDirectRepos ? store.directAnimeBinding(for: item.id) : nil
+        let explicitDirectMod = store.sourceMode.allowsDirectRepos
+            ? (activeDirectModule
+                ?? store.directRepos.module(byId: selectedProvider)
+                ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) })
+            : nil
+        let enabledDirectModules = store.sourceMode.allowsDirectRepos
+            ? store.directRepos.enabledAnimeModules.filter { store.showNSFWContent || !$0.isNsfw }
+            : []
 
         // 1. Direct Repo (JavaScriptCore) path if pinned/bound or when Seanime is unconfigured
         if let directMod = explicitDirectMod {
@@ -3110,7 +3233,7 @@ private struct SeanimeAnimeSection: View {
             }
         }
 
-        if !store.seanimeConfig.isConfigured && !enabledDirectModules.isEmpty {
+        if !store.canUseSeanime && !enabledDirectModules.isEmpty {
             isLoading = true
             errorMessage = nil
             defer { isLoading = false }
@@ -3137,7 +3260,7 @@ private struct SeanimeAnimeSection: View {
             return
         }
 
-        guard store.seanimeConfig.isConfigured,
+        guard store.canUseSeanime,
               let mediaId = item.anilistId else { return }
         if forceRefresh {
             await store.seanime.invalidateCache(for: mediaId)
@@ -3236,6 +3359,9 @@ private struct SuwayomiMangaSection: View {
     }
 
     private var effectiveChaptersDescending: [SuwayomiChapter] {
+        if store.isEffectivelyOffline {
+            return offlineRecords.map { $0.asSuwayomiChapter }
+        }
         if !chapters.isEmpty {
             return chapters
         }
@@ -3295,7 +3421,7 @@ private struct SuwayomiMangaSection: View {
 
                 Spacer()
 
-                if store.suwayomiConfig.isConfigured {
+                if store.canUseSuwayomi {
                     let sourceChipLabel = store.sourceMappings.mangaMapping(for: item)?.sourceName
                         ?? matchedManga?.sourceName
                         ?? "Auto"
@@ -3409,7 +3535,7 @@ private struct SuwayomiMangaSection: View {
         .padding(16)
         .komaEditorialCard(cornerRadius: 18)
         .task(id: item.id) {
-            if store.suwayomiConfig.isConfigured && chapters.isEmpty {
+            if store.canUseSuwayomi && chapters.isEmpty {
                 await loadChapters(refreshOnline: false)
             }
         }
@@ -3570,7 +3696,7 @@ private struct SuwayomiMangaSection: View {
     }
 
     private func loadChapters(refreshOnline: Bool) async {
-        guard store.suwayomiConfig.isConfigured else { return }
+        guard store.canUseSuwayomi else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }

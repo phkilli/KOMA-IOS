@@ -163,6 +163,9 @@ final class DirectRepoService: ObservableObject {
                 try? Self.fileManager.removeItem(at: scriptFile)
             }
         }
+        if repos.isEmpty {
+            lastError = nil
+        }
         saveState()
     }
 

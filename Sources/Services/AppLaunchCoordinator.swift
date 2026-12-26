@@ -82,6 +82,10 @@ final class AppLaunchCoordinator {
                     await store.loadDiscoverIfNeeded()
                 }
                 group.addTask { [weak self] in
+                    let shouldProbe = await MainActor.run {
+                        store.sourceMode.allowsLocalServers && !store.isEffectivelyOffline
+                    }
+                    guard shouldProbe else { return }
                     let reachable = await Self.probeSuwayomi(config: store.suwayomiConfig)
                     await MainActor.run {
                         self?.suwayomiReachable = reachable
@@ -89,6 +93,10 @@ final class AppLaunchCoordinator {
                     }
                 }
                 group.addTask { [weak self] in
+                    let shouldProbe = await MainActor.run {
+                        store.sourceMode.allowsLocalServers && !store.isEffectivelyOffline
+                    }
+                    guard shouldProbe else { return }
                     let reachable = await Self.probeSeanime(config: store.seanimeConfig)
                     await MainActor.run {
                         self?.seanimeReachable = reachable

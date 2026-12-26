@@ -77,6 +77,7 @@ final class KomaStore: ObservableObject {
     let jsRuntime = JSExtensionRuntime()
     let episodeCache = EpisodeCacheManager.shared
     let watchTime = WatchTimeTracker.shared
+    let networkMonitor = NetworkMonitor.shared
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -185,6 +186,15 @@ final class KomaStore: ObservableObject {
             }
             syncNotifications()
             Task { await self.loadDiscoverIfNeeded(force: true) }
+        }
+    }
+    @Published var sourceMode: KomaSourceMode {
+        didSet {
+            UserDefaults.standard.set(sourceMode.rawValue, forKey: "koma_source_mode_v1")
+            if !sourceMode.allowsLocalServers {
+                unreachableServers.removeAll()
+                offlineBannerDismissed = false
+            }
         }
     }
 
@@ -318,6 +328,8 @@ final class KomaStore: ObservableObject {
             self.animatedLaunchScreenEnabled = UserDefaults.standard.bool(forKey: "koma_animated_launch_screen")
         }
         self.showNSFWContent = UserDefaults.standard.bool(forKey: "koma_show_nsfw_content")
+        let savedSourceMode = UserDefaults.standard.string(forKey: "koma_source_mode_v1") ?? KomaSourceMode.hybrid.rawValue
+        self.sourceMode = KomaSourceMode(rawValue: savedSourceMode) ?? .hybrid
         self.recentSearches = UserDefaults.standard.stringArray(forKey: "koma_recent_searches_v1") ?? []
 
         self.aniListClientId = KeychainHelper.read(for: "cfg_anilist_client_id") ?? AppConfig.defaultAniListClientId
@@ -422,6 +434,117 @@ final class KomaStore: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+
+        networkMonitor.onReconnect = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.flushPendingOfflineSyncs()
+                await self.flushPendingOfflineAnimeScrobbles()
+                await self.autoPullCloudSyncIfNeeded()
+            }
+        }
+    }
+
+    var isEffectivelyOffline: Bool {
+        networkMonitor.isOffline
+    }
+
+    var canUseSeanime: Bool {
+        sourceMode.allowsLocalServers && seanimeConfig.isConfigured && !isEffectivelyOffline
+    }
+
+    var canUseSuwayomi: Bool {
+        sourceMode.allowsLocalServers && suwayomiConfig.isConfigured && !isEffectivelyOffline
+    }
+
+    var canUseDirectRepos: Bool {
+        sourceMode.allowsDirectRepos && !isEffectivelyOffline
+    }
+
+    var offlineDownloadedAnimeItems: [MediaItem] {
+        let grouped = episodeCache.groupedAllCachedEpisodes(showNSFW: showNSFWContent)
+        let byAlId = Dictionary(
+            library.compactMap { item -> (Int, MediaItem)? in
+                guard let id = item.anilistId else { return nil }
+                return (id, item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return grouped.map { entry in
+            if let existing = byAlId[entry.anilistId] {
+                return existing
+            }
+            return MediaItem(
+                id: "anilist-\(entry.anilistId)",
+                source: .anilist,
+                category: .anime,
+                anilistId: entry.anilistId,
+                traktId: nil,
+                tmdbId: nil,
+                title: entry.animeTitle,
+                subtitle: "\(entry.episodes.count) ep offline",
+                synopsis: "Downloaded for offline playback.",
+                coverURL: entry.coverURL,
+                bannerURL: entry.bannerURL,
+                accentHex: nil,
+                status: .current,
+                progress: 0,
+                totalCount: nil,
+                currentSeason: nil,
+                currentEpisodeInSeason: nil,
+                score: 0,
+                averageScore: nil,
+                year: nil,
+                format: "TV",
+                countryOfOrigin: "JP",
+                genres: [],
+                updatedAt: entry.episodes.map(\.lastAccessedAt).max() ?? Date(),
+                nextAiringEpisode: nil,
+                nextAiringAt: nil,
+                relations: []
+            )
+        }
+    }
+
+    var offlineDownloadedMangaItems: [MediaItem] {
+        let grouped = Dictionary(grouping: offlineChapters.downloadedChapters, by: \.mediaItemId)
+        let byId = Dictionary(uniqueKeysWithValues: library.map { ($0.id, $0) })
+        return grouped.compactMap { mediaId, chapters in
+            if let existing = byId[mediaId] {
+                return isAllowedByNSFW(existing) ? existing : nil
+            }
+            guard let head = chapters.first else { return nil }
+            return MediaItem(
+                id: mediaId,
+                source: .anilist,
+                category: .manga,
+                anilistId: head.anilistId,
+                traktId: nil,
+                tmdbId: nil,
+                title: head.mangaTitle,
+                subtitle: "\(chapters.count) ch offline",
+                synopsis: "Downloaded for offline reading.",
+                coverURL: head.coverURL,
+                bannerURL: nil,
+                accentHex: nil,
+                status: .current,
+                progress: 0,
+                totalCount: nil,
+                currentSeason: nil,
+                currentEpisodeInSeason: nil,
+                score: 0,
+                averageScore: nil,
+                year: nil,
+                format: "MANGA",
+                countryOfOrigin: nil,
+                genres: [],
+                updatedAt: chapters.map(\.downloadedAt).max() ?? Date(),
+                nextAiringEpisode: nil,
+                nextAiringAt: nil,
+                relations: []
+            )
+        }
+        .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     func bootstrap() async {
@@ -676,6 +799,7 @@ final class KomaStore: ObservableObject {
 
     // MARK: - Discover Feed Loader
     func loadDiscoverIfNeeded(force: Bool = false) async {
+        guard !isEffectivelyOffline else { return }
         if !force && !seasonalAnime.isEmpty && !trendingManga.isEmpty {
             return
         }
@@ -787,6 +911,7 @@ final class KomaStore: ObservableObject {
 
     // MARK: - Syncing
     func refreshAll() async {
+        guard !isEffectivelyOffline else { return }
         isLoading = true
         defer { isLoading = false }
 
@@ -1574,7 +1699,7 @@ final class KomaStore: ObservableObject {
 
     func searchAllSuwayomiSources(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, suwayomiConfig.isConfigured else {
+        guard !trimmed.isEmpty, canUseSuwayomi else {
             suwayomiSearchResults = []
             return
         }
@@ -1841,7 +1966,7 @@ final class KomaStore: ObservableObject {
     func searchAllDirectMangaSources(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let modules = directRepos.enabledMangaModules
-        guard !trimmed.isEmpty, !modules.isEmpty else {
+        guard !trimmed.isEmpty, !modules.isEmpty, canUseDirectRepos else {
             directSearchResults = []
             return
         }
@@ -2055,7 +2180,7 @@ final class KomaStore: ObservableObject {
     }
 
     func loadSeanimeProvidersIfNeeded(force: Bool = false) async {
-        guard seanimeConfig.isConfigured else { return }
+        guard canUseSeanime else { return }
         if !force && !seanimeProviders.isEmpty { return }
         if let fetched = try? await seanime.fetchProviders(config: seanimeConfig) {
             seanimeProviders = fetched
@@ -2103,6 +2228,11 @@ final class KomaStore: ObservableObject {
         if existingItem.source == .anilist,
            let token = auth.aniListToken,
            let mediaId = existingItem.anilistId {
+            if isEffectivelyOffline {
+                queueOfflineAnimeScrobble(anilistId: mediaId, episodeNumber: episodeNumber)
+                showToast("Saved Ep. \(episodeNumber) offline — will sync when online")
+                return
+            }
             do {
                 try await aniList.updateEntry(
                     token: token,
@@ -2112,7 +2242,8 @@ final class KomaStore: ObservableObject {
                     score: existingItem.score
                 )
             } catch {
-                showToast("Saved Ep. \(episodeNumber) locally (AniList sync failed)")
+                queueOfflineAnimeScrobble(anilistId: mediaId, episodeNumber: episodeNumber)
+                showToast("Saved Ep. \(episodeNumber) locally (AniList sync queued)")
                 return
             }
         }
@@ -2120,7 +2251,47 @@ final class KomaStore: ObservableObject {
         presentUndoBanner(undoSnap)
     }
 
+    private static let pendingAnimeScrobblesKey = "koma_pending_anime_scrobbles_v1"
+
+    func queueOfflineAnimeScrobble(anilistId: Int, episodeNumber: Int) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.pendingAnimeScrobblesKey) as? [String: Int]) ?? [:]
+        let key = String(anilistId)
+        map[key] = max(map[key] ?? 0, episodeNumber)
+        UserDefaults.standard.set(map, forKey: Self.pendingAnimeScrobblesKey)
+    }
+
+    func flushPendingOfflineAnimeScrobbles() async {
+        guard !isEffectivelyOffline, let token = auth.aniListToken else { return }
+        guard var map = UserDefaults.standard.dictionary(forKey: Self.pendingAnimeScrobblesKey) as? [String: Int],
+              !map.isEmpty else { return }
+
+        for (key, epNum) in map {
+            guard let mediaId = Int(key) else {
+                map.removeValue(forKey: key)
+                continue
+            }
+            let libItem = library.first(where: { $0.anilistId == mediaId })
+            let isDone = libItem?.totalCount != nil && epNum >= (libItem?.totalCount ?? Int.max)
+            let targetStatus: TrackStatus = isDone ? .completed : (libItem?.status ?? .current)
+            let targetScore = libItem?.score ?? 0
+            do {
+                try await aniList.updateEntry(
+                    token: token,
+                    mediaId: mediaId,
+                    status: targetStatus,
+                    progress: epNum,
+                    score: targetScore
+                )
+                map.removeValue(forKey: key)
+            } catch {
+                continue
+            }
+        }
+        UserDefaults.standard.set(map, forKey: Self.pendingAnimeScrobblesKey)
+    }
+
     func loadRecommendationsIfNeeded(force: Bool = false) async {
+        guard !isEffectivelyOffline else { return }
         if !force && !animeRecommendations.isEmpty && !mangaRecommendations.isEmpty {
             return
         }
@@ -2575,8 +2746,18 @@ final class KomaStore: ObservableObject {
         let excludedIds = sourceMappings.excludedSeanimeProviderIds
         let seanimeSvc = seanime
         let jsSvc = jsRuntime
-        let enabledDirectMods = directRepos.enabledAnimeModules.filter { showNSFWContent || !$0.isNsfw }
-        let chosenDirectMod = directModule ?? (!seanimeCfg.isConfigured ? enabledDirectMods.first : nil)
+        let enabledDirectMods = sourceMode.allowsDirectRepos
+            ? directRepos.enabledAnimeModules.filter { showNSFWContent || !$0.isNsfw }
+            : []
+        let chosenDirectMod: DirectSourceModule?
+        if sourceMode == .tailscaleOnly {
+            chosenDirectMod = nil
+        } else if sourceMode == .reposOnly {
+            chosenDirectMod = directModule ?? enabledDirectMods.first
+        } else {
+            chosenDirectMod = directModule ?? (!seanimeCfg.isConfigured ? enabledDirectMods.first : nil)
+        }
+        let allowSeanimeFallback = sourceMode.allowsLocalServers && seanimeCfg.isConfigured
         let itemTitle = item.title
         let altTitle = item.romajiTitle
         let anilistId = item.anilistId ?? 0
@@ -2614,6 +2795,9 @@ final class KomaStore: ObservableObject {
                 )
             }
 
+            guard allowSeanimeFallback else {
+                throw SeanimeError.noSources
+            }
             var activeProviders = providersSnapshot
             if activeProviders.isEmpty {
                 activeProviders = (try? await seanimeSvc.fetchProviders(config: seanimeCfg)) ?? []
@@ -2900,6 +3084,11 @@ final class KomaStore: ObservableObject {
 
     // MARK: - Tailscale / Server Reachability Banner
     func updateServerReachability(suwayomi: Bool?, seanime: Bool?) {
+        guard sourceMode.allowsLocalServers else {
+            unreachableServers.removeAll()
+            offlineBannerDismissed = false
+            return
+        }
         var next = unreachableServers
         if suwayomiConfig.isConfigured, let suwayomi {
             if suwayomi { next.remove("Suwayomi") } else { next.insert("Suwayomi") }
@@ -2918,6 +3107,7 @@ final class KomaStore: ObservableObject {
     }
 
     func reportServerError(name: String) {
+        guard sourceMode.allowsLocalServers, !isEffectivelyOffline else { return }
         if unreachableServers.insert(name).inserted {
             offlineBannerDismissed = false
         }

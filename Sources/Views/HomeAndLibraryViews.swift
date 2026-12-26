@@ -24,7 +24,9 @@ struct HomeView: View {
                         headerRow(title: "Koma")
                         CategoryAndSortBar()
 
-                        if store.auth.aniListToken == nil && store.auth.traktToken == nil && store.library.isEmpty {
+                        if store.isEffectivelyOffline {
+                            offlineDownloadedHomeContent
+                        } else if store.auth.aniListToken == nil && store.auth.traktToken == nil && store.library.isEmpty {
                             onboardingCard
                         } else {
                             if KomaLayout.isPad, let featured = store.filteredItems(status: .current).first {
@@ -240,7 +242,7 @@ struct HomeView: View {
             Text(title)
                 .font(.system(size: 34, weight: .bold, design: .rounded))
             Spacer()
-            if store.isLoading {
+            if store.isLoading && !store.isEffectivelyOffline {
                 ProgressView()
                     .scaleEffect(0.85)
             }
@@ -328,6 +330,54 @@ struct HomeView: View {
                     store.isNotifying(item) ? "Mute Alerts" : "Notify on New Drops",
                     systemImage: store.isNotifying(item) ? "bell.slash" : "bell"
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var offlineDownloadedHomeContent: some View {
+        let offlineAnime = store.offlineDownloadedAnimeItems.filter {
+            store.selectedCategory == .all || store.selectedCategory == .anime
+        }
+        let offlineManga = store.offlineDownloadedMangaItems.filter {
+            store.selectedCategory == .all || store.selectedCategory == .manga
+        }
+
+        if offlineAnime.isEmpty && offlineManga.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text("No Downloaded Content Available")
+                    .font(.headline)
+                Text("Download episodes or manga chapters while online to watch and read offline.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                if store.networkMonitor.forceOfflineMode {
+                    Button("Disable Force Offline Mode") {
+                        store.networkMonitor.forceOfflineMode = false
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(store.selectedTheme.accentGradient, in: Capsule())
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(24)
+            .liquidGlass(cornerRadius: 22)
+            .padding(.horizontal, 16)
+        } else {
+            if !offlineAnime.isEmpty {
+                sectionHeader("Downloaded Anime", subtitle: "\(offlineAnime.count) available offline")
+                horizontalPosterStrip(offlineAnime)
+            }
+            if !offlineManga.isEmpty {
+                sectionHeader("Downloaded Manga", subtitle: "\(offlineManga.count) available offline")
+                horizontalPosterStrip(offlineManga)
             }
         }
     }
@@ -788,7 +838,18 @@ struct LibraryView: View {
     }
 
     private var displayedItems: [MediaItem] {
-        let base = store.filteredItems(status: store.selectedLibraryStatus)
+        let base: [MediaItem]
+        if store.isEffectivelyOffline {
+            let offlinePool = store.offlineDownloadedAnimeItems + store.offlineDownloadedMangaItems
+            base = offlinePool.filter { item in
+                if store.selectedCategory != .all && item.category != store.selectedCategory {
+                    return false
+                }
+                return true
+            }
+        } else {
+            base = store.filteredItems(status: store.selectedLibraryStatus)
+        }
         guard !localFilterText.isEmpty else { return base }
         return base.filter { $0.title.localizedCaseInsensitiveContains(localFilterText) }
     }

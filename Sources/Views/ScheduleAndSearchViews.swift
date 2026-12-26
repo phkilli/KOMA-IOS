@@ -494,7 +494,9 @@ struct SearchView: View {
                             )
                         }
 
-                        if (store.suwayomiConfig.isConfigured || !store.directRepos.enabledMangaModules.isEmpty) && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+                        if ((store.sourceMode.allowsLocalServers && store.suwayomiConfig.isConfigured)
+                            || (store.sourceMode.allowsDirectRepos && !store.directRepos.enabledMangaModules.isEmpty))
+                            && (store.selectedCategory == .all || store.selectedCategory == .manga) {
                             suwayomiSourceToggleBar
                         }
 
@@ -630,8 +632,8 @@ struct SearchView: View {
     }
 
     private var suwayomiSourceToggleBar: some View {
-        let hasSuwayomi = store.suwayomiConfig.isConfigured
-        let hasDirect = !store.directRepos.enabledMangaModules.isEmpty
+        let hasSuwayomi = store.sourceMode.allowsLocalServers && store.suwayomiConfig.isConfigured
+        let hasDirect = store.sourceMode.allowsDirectRepos && !store.directRepos.enabledMangaModules.isEmpty
         let labelText: String = {
             if hasDirect && hasSuwayomi { return "Search Direct & Suwayomi Sources" }
             if hasDirect { return "Search Direct JS Sources" }
@@ -746,8 +748,8 @@ struct SearchView: View {
         let canSearchSources = !trimmed.isEmpty && searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
         if canSearchSources {
             async let trackerTask: Void = store.search(query: trimmed, recordHistory: recordHistory)
-            async let suwayomiTask: Void = store.suwayomiConfig.isConfigured ? store.searchAllSuwayomiSources(query: trimmed) : ()
-            async let directTask: Void = !store.directRepos.enabledMangaModules.isEmpty ? store.searchAllDirectMangaSources(query: trimmed) : ()
+            async let suwayomiTask: Void = (store.canUseSuwayomi) ? store.searchAllSuwayomiSources(query: trimmed) : ()
+            async let directTask: Void = (store.canUseDirectRepos && !store.directRepos.enabledMangaModules.isEmpty) ? store.searchAllDirectMangaSources(query: trimmed) : ()
             _ = await (trackerTask, suwayomiTask, directTask)
         } else {
             await store.search(query: trimmed, recordHistory: recordHistory)

@@ -681,6 +681,39 @@ final class EpisodeCacheManager {
         }
     }
 
+    func cachedEpisodes(for anilistId: Int?) -> [CachedEpisodeRecord] {
+        guard let anilistId else { return [] }
+        return records.values
+            .filter { $0.anilistId == anilistId && verifyFilesExist(for: $0) }
+            .sorted {
+                if $0.episodeNumber != $1.episodeNumber {
+                    return $0.episodeNumber < $1.episodeNumber
+                }
+                return $0.isPinnedDownload && !$1.isPinnedDownload
+            }
+    }
+
+    func groupedAllCachedEpisodes(showNSFW: Bool) -> [(anilistId: Int, animeTitle: String, coverURL: String?, bannerURL: String?, episodes: [CachedEpisodeRecord])] {
+        let valid = records.values.filter { (showNSFW || !$0.isNSFW) && verifyFilesExist(for: $0) }
+        let grouped = Dictionary(grouping: valid, by: \.anilistId)
+        return grouped.map { (alId, list) in
+            let sortedEps = list.sorted { $0.episodeNumber < $1.episodeNumber }
+            let head = sortedEps.first
+            return (
+                anilistId: alId,
+                animeTitle: head?.animeTitle ?? "Anime",
+                coverURL: head?.coverURL,
+                bannerURL: head?.bannerURL ?? head?.coverURL,
+                episodes: sortedEps
+            )
+        }
+        .sorted { a, b in
+            let aDate = a.episodes.map(\.lastAccessedAt).max() ?? .distantPast
+            let bDate = b.episodes.map(\.lastAccessedAt).max() ?? .distantPast
+            return aDate > bDate
+        }
+    }
+
     var autoCachedRecords: [CachedEpisodeRecord] {
         records.values
             .filter { !$0.isPinnedDownload }

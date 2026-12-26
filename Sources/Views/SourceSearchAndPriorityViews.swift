@@ -108,6 +108,13 @@ struct SeanimeProviderSearchSheet: View {
                                                     .padding(.vertical, 2)
                                                     .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
                                                     .foregroundStyle(store.selectedTheme.accentColor)
+                                            } else {
+                                                Text("Server")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.primary.opacity(0.10), in: Capsule())
+                                                    .foregroundStyle(.secondary)
                                             }
                                         }
 
@@ -177,9 +184,14 @@ struct SeanimeProviderSearchSheet: View {
         currentSourceName = ""
         isSearching = true
 
-        let directModules = store.directRepos.enabledAnimeModules.filter { mod in
-            guard store.showNSFWContent || !mod.isNsfw else { return false }
-            return preferDub ? mod.supportsDub : (mod.supportsSub || !mod.supportsDub)
+        let directModules: [DirectSourceModule]
+        if store.sourceMode.allowsDirectRepos {
+            directModules = store.directRepos.enabledAnimeModules.filter { mod in
+                guard store.showNSFWContent || !mod.isNsfw else { return false }
+                return preferDub ? mod.supportsDub : (mod.supportsSub || !mod.supportsDub)
+            }
+        } else {
+            directModules = []
         }
         let candidateTitles: [String] = {
             var seen = Set<String>()
@@ -192,7 +204,7 @@ struct SeanimeProviderSearchSheet: View {
             }
             return out
         }()
-        let shouldSearchSeanime = store.seanimeConfig.isConfigured && item.anilistId != nil
+        let shouldSearchSeanime = store.sourceMode.allowsLocalServers && store.seanimeConfig.isConfigured && item.anilistId != nil
 
         searchTask = Task {
             let directTotal = directModules.count
