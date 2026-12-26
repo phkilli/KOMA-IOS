@@ -2585,7 +2585,7 @@ final class KomaStore: ObservableObject {
                     hits = (try? await jsSvc.search(module: mod, query: altTitle)) ?? []
                 }
                 guard let firstMatch = hits.first else {
-                    throw SeanimeError.noEpisodes
+                    throw SeanimeError.noSources
                 }
                 let jsEps = try await jsSvc.getEpisodes(module: mod, mediaId: firstMatch.id)
                 guard let targetEp = jsEps.first(where: { $0.number == targetEpNum })
