@@ -96,9 +96,20 @@ struct SeanimeProviderSearchSheet: View {
                                         .frame(width: 40, height: 56)
 
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(match.providerName)
-                                            .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(match.providerName)
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(.primary)
+
+                                            if match.isDirectRepo {
+                                                Text("Direct")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                            }
+                                        }
 
                                         HStack(spacing: 6) {
                                             Text("\(match.episodeCount) ep\(match.episodeCount == 1 ? "" : "s")")
@@ -166,35 +177,138 @@ struct SeanimeProviderSearchSheet: View {
         currentSourceName = ""
         isSearching = true
 
-        guard let anilistId = item.anilistId else {
-            isSearching = false
-            return
+        let directModules = store.directRepos.enabledAnimeModules.filter { mod in
+            guard store.showNSFWContent || !mod.isNsfw else { return false }
+            return preferDub ? mod.supportsDub : (mod.supportsSub || !mod.supportsDub)
         }
+        let candidateTitles: [String] = {
+            var seen = Set<String>()
+            var out: [String] = []
+            for raw in ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap({ $0 }) {
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = t.lowercased()
+                guard !t.isEmpty, seen.insert(key).inserted else { continue }
+                out.append(t)
+            }
+            return out
+        }()
+        let shouldSearchSeanime = store.seanimeConfig.isConfigured && item.anilistId != nil
 
         searchTask = Task {
-            await store.loadSeanimeProvidersIfNeeded()
-            let stream = store.seanime.searchProvidersStreaming(
-                config: store.seanimeConfig,
-                anilistId: anilistId,
-                providers: store.seanimeProviders,
-                preferDub: preferDub,
-                includeNsfw: store.showNSFWContent,
-                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
-                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
-            )
-            for await event in stream {
-                if Task.isCancelled { break }
-                switch event {
-                case .progress(let completed, let total, let name):
-                    completedCount = completed
-                    totalCount = total
-                    currentSourceName = name
-                case .match(let match):
-                    if !matches.contains(where: { $0.providerId == match.providerId }) {
-                        matches.append(match)
+            let directTotal = directModules.count
+            totalCount = directTotal
+
+            await withTaskGroup(of: Void.self) { topGroup in
+                // 1. Run Direct Repo (JavaScriptCore) modules immediately & independently in parallel
+                if !directModules.isEmpty, let primaryTitle = candidateTitles.first {
+                    let runtime = store.jsRuntime
+                    let altTitle = candidateTitles.dropFirst().first
+                    let wantDub = preferDub
+
+                    topGroup.addTask {
+                        await withTaskGroup(of: (String, SeanimeProviderMatch?).self) { modGroup in
+                            for mod in directModules {
+                                modGroup.addTask {
+                                    guard !Task.isCancelled else { return (mod.name, nil) }
+                                    var hits = (try? await runtime.search(module: mod, query: primaryTitle)) ?? []
+                                    if hits.isEmpty, let altTitle, !Task.isCancelled {
+                                        hits = (try? await runtime.search(module: mod, query: altTitle)) ?? []
+                                    }
+                                    guard let best = SmartSearchEngine.bestDirectMatch(in: hits, for: candidateTitles),
+                                          !Task.isCancelled else {
+                                        return (mod.name, nil)
+                                    }
+                                    let eps = (try? await runtime.getEpisodes(module: mod, mediaId: best.id)) ?? []
+                                    guard !eps.isEmpty else { return (mod.name, nil) }
+
+                                    let audioFiltered = eps.filter { wantDub ? $0.hasDub : $0.hasSub }
+                                    let usableEps = audioFiltered.isEmpty ? eps : audioFiltered
+                                    let mapped = usableEps.map {
+                                        SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil)
+                                    }
+                                    let match = SeanimeProviderMatch(
+                                        providerId: mod.id,
+                                        providerName: mod.name,
+                                        episodeCount: mapped.count,
+                                        episodes: mapped,
+                                        supportsDub: mod.supportsDub,
+                                        isDub: wantDub,
+                                        isDirectRepo: true,
+                                        directModule: mod,
+                                        directMediaId: best.id,
+                                        directEpisodes: usableEps
+                                    )
+                                    return (mod.name, match)
+                                }
+                            }
+
+                            for await (modName, match) in modGroup {
+                                if Task.isCancelled {
+                                    modGroup.cancelAll()
+                                    break
+                                }
+                                await MainActor.run {
+                                    completedCount += 1
+                                    currentSourceName = modName
+                                    if let match, !matches.contains(where: { $0.providerId == match.providerId }) {
+                                        matches.insert(match, at: 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Run Seanime streaming providers independently (never blocks Direct Repos when Tailscale is off)
+                if shouldSearchSeanime, let anilistId = item.anilistId {
+                    topGroup.addTask {
+                        await store.loadSeanimeProvidersIfNeeded()
+                        let providers = await MainActor.run { store.seanimeProviders }
+                        guard !providers.isEmpty, !Task.isCancelled else { return }
+
+                        let orderedCount = await MainActor.run {
+                            store.seanime.orderedProviders(
+                                from: providers,
+                                preferredId: "",
+                                dub: preferDub,
+                                includeNsfw: store.showNSFWContent,
+                                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
+                            ).count
+                        }
+                        await MainActor.run {
+                            totalCount = directTotal + orderedCount
+                        }
+
+                        let stream = await MainActor.run {
+                            store.seanime.searchProvidersStreaming(
+                                config: store.seanimeConfig,
+                                anilistId: anilistId,
+                                providers: providers,
+                                preferDub: preferDub,
+                                includeNsfw: store.showNSFWContent,
+                                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
+                            )
+                        }
+                        for await event in stream {
+                            if Task.isCancelled { break }
+                            await MainActor.run {
+                                switch event {
+                                case .progress(_, _, let name):
+                                    completedCount += 1
+                                    currentSourceName = name
+                                case .match(let match):
+                                    if !matches.contains(where: { $0.providerId == match.providerId }) {
+                                        matches.append(match)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+
             isSearching = false
         }
     }

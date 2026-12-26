@@ -283,6 +283,104 @@ enum SmartSearchEngine {
         return (Array(matchedGenres.prefix(3)), Array(matchedTags.prefix(3)))
     }
 
+    static func cleanScrapedTitle(_ raw: String) -> String {
+        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working.isEmpty else { return "" }
+
+        let formatTokens: Set<String> = [
+            "tv", "movie", "ona", "ova", "special", "music", "web", "sub", "dub", "hd", "bd", "raw", "ep", "eps"
+        ]
+
+        var didStrip = true
+        while didStrip && !working.isEmpty {
+            didStrip = false
+
+            // Strip leading bracketed/parenthesized tags like [2024], (TV), [Sub]
+            if let range = working.range(of: #"^(\[[^\]]*\]|\([^\)]*\))\s*"#, options: .regularExpression) {
+                let candidate = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    working = candidate
+                    didStrip = true
+                    continue
+                }
+            }
+
+            // Strip leading separators
+            if let range = working.range(of: #"^[-:|•/]+\s*"#, options: .regularExpression) {
+                let candidate = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    working = candidate
+                    didStrip = true
+                    continue
+                }
+            }
+
+            // Strip leading episode patterns like "EP 12 ", "40 EP ", "12 EPS ", "24/24 "
+            if let range = working.range(of: #"^(?i)(?:ep(?:isode)?s?\s*\d+|\d+\s*/\s*\d+|\d+\s*eps?)\s+"#, options: .regularExpression) {
+                let candidate = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    working = candidate
+                    didStrip = true
+                    continue
+                }
+            }
+
+            // Strip leading single token if it's a format/year/episode-count metadata token
+            if let spaceIdx = working.firstIndex(where: { $0.isWhitespace }) {
+                let firstToken = String(working[..<spaceIdx])
+                let lower = firstToken.lowercased()
+                let isYear = firstToken.count == 4 && (firstToken.hasPrefix("19") || firstToken.hasPrefix("20")) && Int(firstToken) != nil
+                let isCount = firstToken.count <= 4 && Int(firstToken) != nil
+                if formatTokens.contains(lower) || isYear || isCount {
+                    let candidate = String(working[working.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !candidate.isEmpty {
+                        working = candidate
+                        didStrip = true
+                        continue
+                    }
+                }
+            }
+        }
+
+        return working.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : working
+    }
+
+    static func bestDirectMatch(in results: [DirectMediaResult], for titles: [String]) -> DirectMediaResult? {
+        guard !results.isEmpty else { return nil }
+        let cleanedQueries = titles
+            .map { normalize($0) }
+            .filter { !$0.isEmpty }
+        guard !cleanedQueries.isEmpty else { return results.first }
+
+        var bestResult: DirectMediaResult?
+        var bestScore: Double = -1
+
+        for res in results {
+            let cleanedTitle = cleanScrapedTitle(res.title)
+            let normTitle = normalize(cleanedTitle)
+            let rawNorm = normalize(res.title)
+
+            var score = 0.0
+            for (idx, nq) in cleanedQueries.enumerated() {
+                let queryKeywords = extractKeywords(nq)
+                let baseScore = max(
+                    titleMatchScore(normQuery: nq, keywords: queryKeywords, candidateTitle: cleanedTitle),
+                    titleMatchScore(normQuery: nq, keywords: queryKeywords, candidateTitle: res.title) * 0.9
+                )
+                let exactBonus = (normTitle == nq || rawNorm == nq) ? 15.0 : 0.0
+                let priorityWeight = idx == 0 ? 1.0 : 0.94
+                score = max(score, (baseScore + exactBonus) * priorityWeight)
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestResult = res
+            }
+        }
+
+        return bestResult ?? results.first
+    }
+
     static func rankCandidates(
         _ items: [MediaItem],
         rawQuery: String,

@@ -2292,6 +2292,9 @@ private struct SeanimeAnimeSection: View {
     @State private var showProviderSearch = false
     @State private var hasInitializedPreferences = false
     @State private var episodeLoadTask: Task<Void, Never>?
+    @State private var activeDirectModule: DirectSourceModule?
+    @State private var activeDirectMediaId: String?
+    @State private var directEpisodes: [DirectEpisode] = []
 
     private var currentProgress: Int {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
@@ -2313,7 +2316,12 @@ private struct SeanimeAnimeSection: View {
     }
 
     private var activeProviderName: String {
-        store.seanimeProviders.first(where: { $0.id == selectedProvider })?.name ?? selectedProvider
+        if let directMod = activeDirectModule {
+            return directMod.name
+        }
+        return store.seanimeProviders.first(where: { $0.id == selectedProvider })?.name
+            ?? store.directRepos.module(byId: selectedProvider)?.name
+            ?? selectedProvider
     }
 
     private var effectiveEpisodes: [SeanimeEpisode] {
@@ -2363,7 +2371,8 @@ private struct SeanimeAnimeSection: View {
                     Text("Episodes")
                         .font(.headline)
                     if !selectedProvider.isEmpty {
-                        Text("Seanime · \(activeProviderName) (\(isDub ? "Dub" : "Sub"))")
+                        let sourceKind = activeDirectModule != nil ? "Direct" : "Seanime"
+                        Text("\(sourceKind) · \(activeProviderName) (\(isDub ? "Dub" : "Sub"))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -2372,7 +2381,7 @@ private struct SeanimeAnimeSection: View {
 
                 Spacer()
 
-                if store.seanimeConfig.isConfigured {
+                if store.seanimeConfig.isConfigured || !store.directRepos.enabledAnimeModules.isEmpty {
                     Button {
                         let prevDub = isDub
                         let prevProv = selectedProvider
@@ -2395,7 +2404,7 @@ private struct SeanimeAnimeSection: View {
                     }
                     .buttonStyle(.plain)
 
-                    if !store.seanimeProviders.isEmpty {
+                    if !store.seanimeProviders.isEmpty || !store.directRepos.enabledAnimeModules.isEmpty {
                         Button {
                             showProviderSearch = true
                         } label: {
@@ -2602,7 +2611,8 @@ private struct SeanimeAnimeSection: View {
             if selectedProvider.isEmpty {
                 selectedProvider = store.seanimeDefaultProvider
             }
-            if store.seanimeConfig.isConfigured && !selectedProvider.isEmpty && episodes.isEmpty {
+            let hasDirect = !store.directRepos.enabledAnimeModules.isEmpty || store.directAnimeBinding(for: item.id) != nil
+            if (store.seanimeConfig.isConfigured || hasDirect) && episodes.isEmpty {
                 await loadEpisodes()
             }
         }
@@ -2612,11 +2622,30 @@ private struct SeanimeAnimeSection: View {
                 isDub = match.isDub
                 episodes = match.episodes
                 errorMessage = nil
+                if match.isDirectRepo, let mod = match.directModule, let mediaId = match.directMediaId {
+                    activeDirectModule = mod
+                    activeDirectMediaId = mediaId
+                    directEpisodes = match.directEpisodes
+                    store.saveDirectAnimeBinding(
+                        KomaStore.DirectSourceBinding(
+                            moduleId: mod.id,
+                            mediaId: mediaId,
+                            title: item.title,
+                            moduleName: mod.name
+                        ),
+                        for: item.id
+                    )
+                } else {
+                    activeDirectModule = nil
+                    activeDirectMediaId = nil
+                    directEpisodes = []
+                }
                 store.sourceMappings.pinAnimeSource(
                     for: item,
                     providerId: match.providerId,
                     providerName: match.providerName,
-                    preferDub: match.isDub
+                    preferDub: match.isDub,
+                    remoteAnimeId: match.directMediaId
                 )
                 store.watchHistory.setPreferredAudio(item: item, isDub: match.isDub, provider: match.providerId)
                 store.scheduleCloudSyncPush()
@@ -3004,7 +3033,10 @@ private struct SeanimeAnimeSection: View {
             initialEpisodeNumber: episodeNumber,
             initialProvider: provider,
             initialDub: isDub,
-            providers: store.seanimeProviders
+            providers: store.seanimeProviders,
+            directModule: activeDirectModule,
+            directMediaId: activeDirectMediaId,
+            directEpisodes: directEpisodes
         )
     }
 
@@ -3039,6 +3071,72 @@ private struct SeanimeAnimeSection: View {
         revertDubOnEmpty: Bool? = nil,
         revertProviderOnEmpty: String? = nil
     ) async {
+        let boundDirect = store.directAnimeBinding(for: item.id)
+        let explicitDirectMod = activeDirectModule
+            ?? store.directRepos.module(byId: selectedProvider)
+            ?? boundDirect.flatMap { store.directRepos.module(byId: $0.moduleId) }
+        let enabledDirectModules = store.directRepos.enabledAnimeModules.filter { store.showNSFWContent || !$0.isNsfw }
+
+        // 1. Direct Repo (JavaScriptCore) path if pinned/bound or when Seanime is unconfigured
+        if let directMod = explicitDirectMod {
+            isLoading = true
+            errorMessage = nil
+            defer { isLoading = false }
+            let candidateTitles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            var mediaIdStr = (boundDirect?.moduleId == directMod.id ? boundDirect?.mediaId : nil)
+                ?? (activeDirectModule?.id == directMod.id ? activeDirectMediaId : nil)
+            if mediaIdStr == nil {
+                let hits = await store.searchDirectModules(modules: [directMod], query: item.title, alternativeQueries: Array(candidateTitles.dropFirst()))
+                if let best = SmartSearchEngine.bestDirectMatch(in: hits.map(\.result), for: candidateTitles) {
+                    mediaIdStr = best.id
+                    store.saveDirectAnimeBinding(
+                        KomaStore.DirectSourceBinding(moduleId: directMod.id, mediaId: best.id, title: best.title, moduleName: directMod.name),
+                        for: item.id
+                    )
+                }
+            }
+            if let mediaIdStr,
+               let fetched = try? await store.jsRuntime.getEpisodes(module: directMod, mediaId: mediaIdStr),
+               !fetched.isEmpty {
+                activeDirectModule = directMod
+                activeDirectMediaId = mediaIdStr
+                directEpisodes = fetched
+                selectedProvider = directMod.id
+                episodes = fetched.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                if let mediaId = item.anilistId {
+                    richMetadata = await EpisodeMetadataService.shared.fetchMetadata(anilistId: mediaId)
+                }
+                return
+            }
+        }
+
+        if !store.seanimeConfig.isConfigured && !enabledDirectModules.isEmpty {
+            isLoading = true
+            errorMessage = nil
+            defer { isLoading = false }
+            let candidateTitles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            let hits = await store.searchDirectModules(modules: enabledDirectModules, query: item.title, alternativeQueries: Array(candidateTitles.dropFirst()))
+            if let firstHit = hits.first,
+               let fetched = try? await store.jsRuntime.getEpisodes(module: firstHit.module, mediaId: firstHit.result.id),
+               !fetched.isEmpty {
+                activeDirectModule = firstHit.module
+                activeDirectMediaId = firstHit.result.id
+                directEpisodes = fetched
+                selectedProvider = firstHit.module.id
+                episodes = fetched.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                store.saveDirectAnimeBinding(
+                    KomaStore.DirectSourceBinding(moduleId: firstHit.module.id, mediaId: firstHit.result.id, title: firstHit.result.title, moduleName: firstHit.module.name),
+                    for: item.id
+                )
+            } else {
+                errorMessage = "No matching Direct JS episodes found. Tap Source to search manually."
+            }
+            if let mediaId = item.anilistId {
+                richMetadata = await EpisodeMetadataService.shared.fetchMetadata(anilistId: mediaId)
+            }
+            return
+        }
+
         guard store.seanimeConfig.isConfigured,
               let mediaId = item.anilistId else { return }
         if forceRefresh {
@@ -4082,6 +4180,12 @@ private struct DirectSourceTestSheet: View {
     @State private var results: [DirectMediaResult] = []
     @State private var errorMessage: String?
 
+    @State private var selectedHit: DirectMediaResult?
+    @State private var isTestingDetail = false
+    @State private var detailSteps: [String] = []
+    @State private var detailError: String?
+    @State private var detailLogs: [String] = []
+
     var body: some View {
         NavigationStack {
             List {
@@ -4107,6 +4211,42 @@ private struct DirectSourceTestSheet: View {
                     }
                 }
 
+                if let selectedHit {
+                    Section("End-to-End Test: \(selectedHit.title)") {
+                        if isTestingDetail {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(module.mediaType == .anime ? "Testing getEpisodes() & getStream()..." : "Testing getChapters() & getPages()...")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(detailSteps, id: \.self) { step in
+                            Text(step)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.green)
+                                .textSelection(.enabled)
+                        }
+                        if let detailError {
+                            Text(detailError)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                        if !detailLogs.isEmpty {
+                            DisclosureGroup("JS Console Logs (\(detailLogs.count))") {
+                                ForEach(detailLogs.indices, id: \.self) { idx in
+                                    Text(detailLogs[idx])
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+
                 if isRunning {
                     Section {
                         HStack(spacing: 10) {
@@ -4123,27 +4263,43 @@ private struct DirectSourceTestSheet: View {
                             .textSelection(.enabled)
                     }
                 } else {
-                    Section("Sample Results (\(results.count))") {
+                    Section {
                         if results.isEmpty {
                             Text("No results returned for \"\(query)\".")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(results.prefix(20)) { hit in
-                                HStack(spacing: 12) {
-                                    PosterImage(urlString: hit.coverUrl, cornerRadius: 8)
-                                        .frame(width: 40, height: 56)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(hit.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .lineLimit(2)
-                                        Text(hit.id)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                Button {
+                                    Task { await testSelectedHit(hit) }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        PosterImage(urlString: hit.coverUrl, cornerRadius: 8)
+                                            .frame(width: 40, height: 56)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(hit.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(2)
+                                            Text(hit.id)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "play.circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle(store.selectedTheme.accentColor)
                                     }
                                 }
+                                .buttonStyle(.plain)
                             }
+                        }
+                    } header: {
+                        Text("Sample Results (\(results.count))")
+                    } footer: {
+                        if !results.isEmpty {
+                            Text("Tap any result to test \(module.mediaType == .anime ? "getEpisodes() & getStream()" : "getChapters() & getPages()") on-device.")
                         }
                     }
                 }
@@ -4167,12 +4323,65 @@ private struct DirectSourceTestSheet: View {
         guard !trimmed.isEmpty else { return }
         isRunning = true
         errorMessage = nil
+        selectedHit = nil
+        detailSteps = []
+        detailError = nil
+        detailLogs = []
         defer { isRunning = false }
-        do {
-            results = try await store.jsRuntime.search(module: module, query: trimmed)
-        } catch {
-            results = []
-            errorMessage = error.localizedDescription
+        let res = await store.jsRuntime.testSearch(module: module, query: trimmed)
+        results = res.results
+        errorMessage = res.error
+        if let err = res.error, !res.logs.isEmpty {
+            errorMessage = err + "\n\n" + res.logs.joined(separator: "\n")
+        }
+    }
+
+    private func testSelectedHit(_ hit: DirectMediaResult) async {
+        selectedHit = hit
+        isTestingDetail = true
+        detailSteps = []
+        detailError = nil
+        detailLogs = []
+        defer { isTestingDetail = false }
+
+        if module.mediaType == .anime {
+            do {
+                let eps = try await store.jsRuntime.getEpisodes(module: module, mediaId: hit.id)
+                detailSteps.append("getEpisodes(): \(eps.count) episode(s) found")
+                guard let firstEp = eps.first else {
+                    detailError = "getEpisodes() returned 0 episodes."
+                    return
+                }
+                let audioMode = module.supportsSub ? "sub" : "dub"
+                let streams = try await store.jsRuntime.getStreams(module: module, episodeId: firstEp.id, audioMode: audioMode)
+                if let firstStream = streams.first {
+                    detailSteps.append("getStream(Ep \(firstEp.number), \(audioMode)): \(streams.count) stream(s) · \(firstStream.quality)")
+                    detailSteps.append(firstStream.url)
+                } else {
+                    detailError = "getStream(Ep \(firstEp.number)) returned 0 streams."
+                }
+            } catch let jsErr as JSExtensionError {
+                detailError = jsErr.localizedDescription
+                detailLogs = jsErr.logs
+            } catch {
+                detailError = error.localizedDescription
+            }
+        } else {
+            do {
+                let chapters = try await store.jsRuntime.getChapters(module: module, mediaId: hit.id)
+                detailSteps.append("getChapters(): \(chapters.count) chapter(s) found")
+                guard let firstCh = chapters.first else {
+                    detailError = "getChapters() returned 0 chapters."
+                    return
+                }
+                let pages = try await store.jsRuntime.getPages(module: module, chapterId: firstCh.id)
+                detailSteps.append("getPages(Ch \(firstCh.formattedChapterNumber)): \(pages.count) page(s) found")
+            } catch let jsErr as JSExtensionError {
+                detailError = jsErr.localizedDescription
+                detailLogs = jsErr.logs
+            } catch {
+                detailError = error.localizedDescription
+            }
         }
     }
 }

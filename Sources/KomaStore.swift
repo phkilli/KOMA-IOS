@@ -1821,16 +1821,19 @@ final class KomaStore: ObservableObject {
             }
         }
 
-        let normPrimary = primary.lowercased()
+        let normPrimary = SmartSearchEngine.normalize(primary)
         return collected.sorted { lhs, rhs in
-            let lTitle = lhs.result.title.lowercased()
-            let rTitle = rhs.result.title.lowercased()
+            let lTitle = SmartSearchEngine.normalize(SmartSearchEngine.cleanScrapedTitle(lhs.result.title))
+            let rTitle = SmartSearchEngine.normalize(SmartSearchEngine.cleanScrapedTitle(rhs.result.title))
             let lExact = lTitle == normPrimary
             let rExact = rTitle == normPrimary
             if lExact != rExact { return lExact }
             let lPrefix = lTitle.hasPrefix(normPrimary)
             let rPrefix = rTitle.hasPrefix(normPrimary)
             if lPrefix != rPrefix { return lPrefix }
+            let lContains = lTitle.contains(normPrimary)
+            let rContains = rTitle.contains(normPrimary)
+            if lContains != rContains { return lContains }
             return lTitle < rTitle
         }
     }

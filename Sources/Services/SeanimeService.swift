@@ -133,6 +133,10 @@ struct SeanimeProviderMatch: Identifiable, Hashable, Sendable {
     let episodes: [SeanimeEpisode]
     let supportsDub: Bool
     let isDub: Bool
+    var isDirectRepo: Bool = false
+    var directModule: DirectSourceModule? = nil
+    var directMediaId: String? = nil
+    var directEpisodes: [DirectEpisode] = []
 }
 
 enum SeanimeProviderSearchEvent: Sendable {
