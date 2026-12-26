@@ -172,6 +172,7 @@ final class AniListService {
     genres
     synonyms
     tags { name }
+    studios(isMain: true) { nodes { name } }
     title { romaji english native }
     coverImage { extraLarge large color }
     bannerImage
@@ -675,6 +676,45 @@ final class AniListService {
             .map { $0 }
     }
 
+    func fetchSingleMediaRecommendations(
+        mediaId: Int,
+        excludingIds: Set<Int> = [],
+        includeAdult: Bool = false
+    ) async -> [MediaItem] {
+        let query = """
+        query ($id: Int) {
+          Media(id: $id) {
+            id
+            recommendations(sort: RATING_DESC, perPage: 20) {
+              nodes {
+                rating
+                mediaRecommendation {
+                  \(self.mediaFields)
+                }
+              }
+            }
+          }
+        }
+        """
+        guard let data = try? await execute(query: query, variables: ["id": mediaId], token: nil),
+              let decoded = try? JSONDecoder().decode(ALRecommendationsResponse.self, from: data),
+              let nodes = decoded.data.Media.recommendations?.nodes else {
+            return []
+        }
+
+        var seen = Set<Int>()
+        return nodes.compactMap { node in
+            guard let recMedia = node.mediaRecommendation else { return nil }
+            if !includeAdult && recMedia.isAdult == true { return nil }
+            if excludingIds.contains(recMedia.id) || recMedia.id == mediaId { return nil }
+            guard seen.insert(recMedia.id).inserted else { return nil }
+            let mapped = mapMedia(recMedia, entry: nil, fallbackCategory: .anime)
+            if !includeAdult && mapped.isNSFW { return nil }
+            guard mapped.category == .anime else { return nil }
+            return mapped
+        }
+    }
+
     private func execute(query: String, variables: [String: Any], token: String?) async throws -> Data {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -770,7 +810,8 @@ final class AniListService {
             romajiTitle: media.title.romaji,
             nativeTitle: media.title.native,
             synonyms: media.synonyms,
-            tags: media.tags?.compactMap { $0.name }
+            tags: media.tags?.compactMap { $0.name },
+            studios: media.studios?.nodes?.compactMap { $0.name }
         )
     }
 }
@@ -874,6 +915,7 @@ private struct ALMedia: Decodable {
     let genres: [String]?
     let synonyms: [String]?
     let tags: [ALTagName]?
+    let studios: ALStudioConnection?
     let title: ALTitle
     let coverImage: ALCover?
     let bannerImage: String?
@@ -896,6 +938,8 @@ private struct ALVoiceActor: Decodable {
 }
 
 private struct ALTagName: Decodable { let name: String? }
+private struct ALStudioConnection: Decodable { let nodes: [ALStudioNode]? }
+private struct ALStudioNode: Decodable { let name: String? }
 private struct ALDate: Decodable { let year: Int? }
 private struct ALTitle: Decodable { let romaji: String?; let english: String?; let native: String? }
 private struct ALCover: Decodable { let extraLarge: String?; let large: String?; let color: String? }

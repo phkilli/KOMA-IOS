@@ -43,7 +43,9 @@ struct HomeView: View {
                                 )
                             }
                             activeSection
+                            aiPickedForYouSection
                             plannedSection
+                            aiWorthARewatchSection
                             completedSection
                         }
                     }
@@ -54,6 +56,9 @@ struct HomeView: View {
                         await store.refreshAll()
                     }.value
                 }
+            }
+            .task {
+                await store.loadTwiceDailyAIPicksIfNeeded()
             }
             .komaUndoBanner()
             .toolbar(.hidden, for: .navigationBar)
@@ -132,6 +137,92 @@ struct HomeView: View {
             .padding(.horizontal, 16)
 
             horizontalPosterStrip(planned)
+        }
+    }
+
+    @ViewBuilder
+    private var aiPickedForYouSection: some View {
+        let picks = store.visibleAIPickedForYou
+        if (store.selectedCategory == .all || store.selectedCategory == .anime) && (!picks.isEmpty || store.isLoadingAIDailyPicks) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                        Text("Picked for You")
+                            .font(.title3.weight(.bold))
+                    }
+                    Spacer()
+                    Text(store.aiDailyRefreshSubtitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+
+                if picks.isEmpty && store.isLoadingAIDailyPicks {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                        Text("Analyzing your AniList favorites & taste...")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ForEach(picks) { pick in
+                                NavigationLink(destination: MediaDetailView(item: pick.item)) {
+                                    AIDailyPickCard(pick: pick)
+                                }
+                                .buttonStyle(.plain)
+                                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .contextMenu { itemContextMenu(pick.item) }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var aiWorthARewatchSection: some View {
+        let rewatches = store.visibleAIWorthARewatch
+        if (store.selectedCategory == .all || store.selectedCategory == .anime) && !rewatches.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.counterclockwise.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                        Text("Worth a Rewatch")
+                            .font(.title3.weight(.bold))
+                    }
+                    Spacer()
+                    Text("From your Completed favorites")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(rewatches) { pick in
+                            NavigationLink(destination: MediaDetailView(item: pick.item)) {
+                                AIDailyPickCard(pick: pick)
+                            }
+                            .buttonStyle(.plain)
+                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .contextMenu { itemContextMenu(pick.item) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
         }
     }
 
@@ -276,6 +367,8 @@ struct LibraryView: View {
     @State private var showPickForMe = false
     @State private var showDownloads = false
     @State private var showSavedSegment = false
+    @State private var showEpisodeDownloadsSegment = false
+    @State private var offlinePlayerContext: AnimePlayerLaunchContext? = nil
     @State private var savedMediaFilter: SavedMediaType? = nil
     @State private var savedSort: SavedSortOption = .recentlyAdded
     @State private var startedSavedDestination: MediaItem? = nil
@@ -296,7 +389,7 @@ struct LibraryView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         headerRow
-                        if !showSavedSegment {
+                        if !showSavedSegment && !showEpisodeDownloadsSegment {
                             CategoryAndSortBar()
                         }
                         statusBar
@@ -304,7 +397,9 @@ struct LibraryView: View {
                             savedFilterBar
                         }
                         filterField
-                        if showSavedSegment {
+                        if showEpisodeDownloadsSegment {
+                            episodeDownloadsContent
+                        } else if showSavedSegment {
                             savedGridContent
                         } else {
                             gridContent
@@ -341,6 +436,10 @@ struct LibraryView: View {
             }
             .navigationDestination(item: $startedSavedDestination) { item in
                 MediaDetailView(item: item)
+            }
+            .fullScreenCover(item: $offlinePlayerContext) { ctx in
+                AnimePlayerView(context: ctx)
+                    .environmentObject(store)
             }
         }
     }
@@ -407,11 +506,15 @@ struct LibraryView: View {
     }
 
     private var statusBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let epDownloadsCount = store.episodeCache.visiblePinnedDownloads(showNSFW: store.showNSFWContent).count
+            + store.episodeCache.activeDownloads.values.filter(\.isPinned).count
+
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                         showSavedSegment = true
+                        showEpisodeDownloadsSegment = false
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -432,12 +535,37 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
 
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showEpisodeDownloadsSegment = true
+                        showSavedSegment = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.caption2)
+                        Text("Downloads (\(epDownloadsCount))")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        showEpisodeDownloadsSegment
+                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(showEpisodeDownloadsSegment ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+
                 ForEach(TrackStatus.allCases) { status in
-                    let active = !showSavedSegment && store.selectedLibraryStatus == status
+                    let active = !showSavedSegment && !showEpisodeDownloadsSegment && store.selectedLibraryStatus == status
                     let count = store.filteredItems(status: status).count
                     Button {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                             showSavedSegment = false
+                            showEpisodeDownloadsSegment = false
                             store.selectedLibraryStatus = status
                         }
                     } label: {
@@ -663,6 +791,329 @@ struct LibraryView: View {
         let base = store.filteredItems(status: store.selectedLibraryStatus)
         guard !localFilterText.isEmpty else { return base }
         return base.filter { $0.title.localizedCaseInsensitiveContains(localFilterText) }
+    }
+
+    @ViewBuilder
+    private var episodeDownloadsContent: some View {
+        let trimmed = localFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeJobs = store.episodeCache.activeDownloads.values
+            .filter { $0.isPinned && (trimmed.isEmpty || $0.animeTitle.localizedCaseInsensitiveContains(trimmed)) }
+            .sorted { $0.episodeNumber < $1.episodeNumber }
+
+        let groups = store.episodeCache.groupedPinnedDownloads(showNSFW: store.showNSFWContent)
+            .filter { trimmed.isEmpty || $0.animeTitle.localizedCaseInsensitiveContains(trimmed) }
+
+        if activeJobs.isEmpty && groups.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary)
+                Text("No downloaded episodes yet")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("Tap the download button on any anime episode to save it for 100% offline playback.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+
+                if !store.offlineChapters.downloadedChapters.isEmpty {
+                    Button {
+                        showDownloads = true
+                    } label: {
+                        Label("Open Offline Manga Chapters (\(store.offlineChapters.downloadedChapters.count))", systemImage: "book.closed.fill")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 48)
+        } else {
+            VStack(alignment: .leading, spacing: 16) {
+                if !activeJobs.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("ACTIVE DOWNLOADS (\(activeJobs.count))")
+                            .font(.system(size: 11, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(activeJobs) { job in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(job.animeTitle) · Ep \(job.episodeNumber)")
+                                        .font(.subheadline.weight(.bold))
+                                        .lineLimit(1)
+                                    ProgressView(value: job.fraction)
+                                        .tint(store.selectedTheme.accentColor)
+                                    Text("\(job.isDub ? "DUB" : "SUB") · \(job.statusLabel)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Button {
+                                    store.episodeCache.togglePauseDownload(id: job.id)
+                                } label: {
+                                    Image(systemName: job.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.primary.opacity(0.08), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    store.episodeCache.cancelDownload(id: job.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.red.opacity(0.14), in: Circle())
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(12)
+                            .komaEditorialCard(cornerRadius: 14)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                ForEach(groups, id: \.anilistId) { group in
+                    let totalBytes = group.episodes.reduce(Int64(0)) { $0 + $1.byteSize }
+                    let resolvedAnime = store.library.first(where: { $0.anilistId == group.anilistId })
+                        ?? MediaItem(
+                            id: "anilist-\(group.anilistId)",
+                            source: .anilist,
+                            category: .anime,
+                            anilistId: group.anilistId,
+                            traktId: nil,
+                            tmdbId: nil,
+                            title: group.animeTitle,
+                            subtitle: "Offline Anime",
+                            synopsis: "",
+                            coverURL: group.coverURL,
+                            bannerURL: group.episodes.first?.bannerURL,
+                            accentHex: nil,
+                            status: nil,
+                            progress: 0,
+                            totalCount: nil,
+                            currentSeason: nil,
+                            currentEpisodeInSeason: nil,
+                            score: 0,
+                            averageScore: nil,
+                            year: nil,
+                            format: "TV",
+                            countryOfOrigin: "JP",
+                            genres: [],
+                            updatedAt: Date(),
+                            nextAiringEpisode: nil,
+                            nextAiringAt: nil,
+                            relations: []
+                        )
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            NavigationLink(destination: MediaDetailView(item: resolvedAnime)) {
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: group.coverURL, cornerRadius: 10)
+                                        .frame(width: 48, height: 68)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(group.animeTitle)
+                                            .font(.headline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("\(group.episodes.count) episode(s) · \(EpisodeCacheManager.formatBytes(totalBytes))")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            Menu {
+                                Button(role: .destructive) {
+                                    store.episodeCache.deleteAllForAnime(anilistId: group.anilistId, pinnedOnly: true)
+                                    store.showToast("Deleted downloads for \(group.animeTitle)")
+                                } label: {
+                                    Label("Delete All (\(group.episodes.count))", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Divider()
+
+                        ForEach(group.episodes) { rec in
+                            HStack(spacing: 12) {
+                                Button {
+                                    launchOfflineDownloadedEpisode(rec, groupEpisodes: group.episodes, anime: resolvedAnime)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(store.selectedTheme.accentColor)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("E\(rec.episodeNumber)" + (rec.episodeTitle.map { " · \($0)" } ?? ""))
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+
+                                            HStack(spacing: 6) {
+                                                Text(rec.isDub ? "DUB" : "SUB")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(store.selectedTheme.accentColor.opacity(0.16), in: Capsule())
+                                                    .foregroundStyle(store.selectedTheme.accentColor)
+
+                                                Text(rec.formattedSize)
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+
+                                                if !rec.providerName.isEmpty {
+                                                    Text("· \(rec.providerName)")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    store.episodeCache.deleteCachedEpisode(id: rec.id)
+                                    store.showToast("Deleted Ep \(rec.episodeNumber)")
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.red.opacity(0.12), in: Circle())
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    .padding(14)
+                    .komaEditorialCard(cornerRadius: 18)
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private func launchOfflineDownloadedEpisode(
+        _ rec: CachedEpisodeRecord,
+        groupEpisodes: [CachedEpisodeRecord],
+        anime: MediaItem
+    ) {
+        let epList = groupEpisodes.map {
+            SeanimeEpisode(number: $0.episodeNumber, title: $0.episodeTitle, image: nil, description: nil)
+        }
+        offlinePlayerContext = AnimePlayerLaunchContext(
+            item: anime,
+            episodes: epList,
+            initialEpisodeNumber: rec.episodeNumber,
+            initialProvider: rec.providerId,
+            initialDub: rec.isDub,
+            providers: store.seanimeProviders
+        )
+    }
+}
+
+// MARK: - AI Daily Recommendation Card (Picked for You & Worth a Rewatch)
+private struct AIDailyPickCard: View {
+    let pick: AIDailyRecommendationItem
+    @EnvironmentObject var store: KomaStore
+
+    var body: some View {
+        let item = pick.item
+        let isBookmarked = store.isSaved(item)
+        let hasDub = store.hasEnglishDub(item)
+
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .top) {
+                PosterImage(urlString: item.coverURL, cornerRadius: KomaTokens.Radius.poster)
+                    .frame(width: 158, height: 222)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.poster, style: .continuous))
+
+                HStack {
+                    if pick.isRewatch, item.score > 0 {
+                        Text(String(format: "★ %.1f", Double(item.score) / 10.0))
+                            .font(.system(size: 9.5, weight: .heavy).monospacedDigit())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.76), in: Capsule())
+                            .foregroundStyle(.yellow)
+                    } else if hasDub {
+                        Text("DUB")
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.76), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleSaved(item)
+                    } label: {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.black.opacity(0.72), in: Circle())
+                            .foregroundStyle(isBookmarked ? store.selectedTheme.accentColor : .white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(8)
+            }
+            .frame(width: 158, height: 222)
+
+            Text(item.title)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            HStack(spacing: 5) {
+                if let avg = item.averageScore, avg > 0 {
+                    Text("★ \(avg)%")
+                        .fontWeight(.bold)
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                }
+                if !item.genres.isEmpty {
+                    Text(item.genres.prefix(2).joined(separator: " · "))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .font(.system(size: 10, weight: .medium))
+
+            Text(pick.reason)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .frame(height: 28, alignment: .topLeading)
+        }
+        .frame(width: 158, alignment: .leading)
     }
 }
 

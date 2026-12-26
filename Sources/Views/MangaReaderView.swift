@@ -56,6 +56,7 @@ struct MangaReaderView: View {
     @State private var didApplyInitialPage = false
     @State private var dualPageSpreadEnabled = true
     @State private var isLandscapePad = false
+    @State private var lastReaderInteractionAt: Date = Date()
 
     init(context: ReaderLaunchContext) {
         self.context = context
@@ -159,14 +160,17 @@ struct MangaReaderView: View {
         .komaUndoBanner()
         .focusable()
         .onKeyPress(.rightArrow) {
+            noteReaderInteraction()
             turnPage(isLeftEdge: false)
             return .handled
         }
         .onKeyPress(.leftArrow) {
+            noteReaderInteraction()
             turnPage(isLeftEdge: true)
             return .handled
         }
         .onKeyPress(.space) {
+            noteReaderInteraction()
             turnPage(isLeftEdge: readerMode == .pagedRTL)
             return .handled
         }
@@ -176,23 +180,43 @@ struct MangaReaderView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            noteReaderInteraction()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             saveCurrentReadingProgress()
+            store.watchTime.flushNow()
+            store.scheduleCloudSyncPush()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 UIApplication.shared.isIdleTimerDisabled = true
+                noteReaderInteraction()
             } else if newPhase == .background || newPhase == .inactive {
                 UIApplication.shared.isIdleTimerDisabled = false
                 saveCurrentReadingProgress()
+                store.watchTime.flushNow()
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                if scenePhase == .active,
+                   !isLoadingChapter,
+                   errorMessage == nil,
+                   pageCount > 0,
+                   Date().timeIntervalSince(lastReaderInteractionAt) <= 120 {
+                    store.watchTime.recordMangaActiveSecond(count: 1)
+                }
             }
         }
         .task(id: currentChapterIndex) {
+            noteReaderInteraction()
             await loadActiveChapter()
         }
         .onChange(of: currentPage) { _, newPage in
+            noteReaderInteraction()
             guard !isLoadingChapter, pageCount > 0 else { return }
             prefetchAround(index: newPage)
             saveCurrentReadingProgress()
@@ -209,6 +233,10 @@ struct MangaReaderView: View {
     private func isWideSpreadPage(_ index: Int) -> Bool {
         guard let img = pageImages[index], img.size.height > 0 else { return false }
         return img.size.width > img.size.height * 1.15
+    }
+
+    private func noteReaderInteraction() {
+        lastReaderInteractionAt = Date()
     }
 
     private func buildPageSpreads() -> [[Int]] {
@@ -234,6 +262,7 @@ struct MangaReaderView: View {
                     ForEach(0..<pageCount, id: \.self) { index in
                         webtoonPageView(index: index)
                             .onAppear {
+                                noteReaderInteraction()
                                 currentPage = index
                                 ensurePageLoaded(index: index)
                                 prefetchAround(index: index)
@@ -246,8 +275,15 @@ struct MangaReaderView: View {
                     chapterEndFooter
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { _ in
+                        noteReaderInteraction()
+                    }
+            )
             .contentShape(Rectangle())
             .onTapGesture {
+                noteReaderInteraction()
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showHUD.toggle()
                 }

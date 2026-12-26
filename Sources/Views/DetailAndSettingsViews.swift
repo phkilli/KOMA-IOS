@@ -1278,6 +1278,7 @@ struct SettingsView: View {
     @State private var suwayomiTestMessage: String?
     @State private var suwayomiTestSuccess = false
     @State private var showDownloads = false
+    @State private var showEpisodeDownloads = false
     @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
     @State private var showImportSyncSheet = false
@@ -1687,6 +1688,9 @@ struct SettingsView: View {
                 }
             }
 
+            // Active Anime Watch Time & Manga Reading Time Stats
+            watchTimeStatsSection
+
             // Cross-Device Sync (Private GitHub Gist)
             crossDeviceSyncSection
 
@@ -1751,6 +1755,10 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showDownloads) {
             DownloadsSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showEpisodeDownloads) {
+            EpisodeDownloadsManagerSheet()
                 .environmentObject(store)
         }
         .sheet(isPresented: $showSuwayomiRepos) {
@@ -2014,8 +2022,137 @@ struct SettingsView: View {
         }
     }
 
+    private var watchTimeStatsSection: some View {
+        Section {
+            HStack {
+                Label("Anime Watch Time", systemImage: "play.tv.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(WatchTimeTracker.formatDuration(store.watchTime.totalAnimeSeconds))
+                    .font(.headline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+
+            HStack {
+                Text("Today · This Week (Anime)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(WatchTimeTracker.formatDuration(store.watchTime.todayAnimeSeconds)) · \(WatchTimeTracker.formatDuration(store.watchTime.thisWeekAnimeSeconds))")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Label("Manga Reading Time", systemImage: "book.pages.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(WatchTimeTracker.formatDuration(store.watchTime.totalMangaSeconds))
+                    .font(.headline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+
+            HStack {
+                Text("Today · This Week (Manga)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(WatchTimeTracker.formatDuration(store.watchTime.todayMangaSeconds)) · \(WatchTimeTracker.formatDuration(store.watchTime.thisWeekMangaSeconds))")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Time Spent")
+        } footer: {
+            Text("Counts active video playback and active manga/manhwa reading (auto-pauses after 2 minutes idle) and syncs across your iPhone & iPad via GitHub Gist.")
+        }
+    }
+
     private var storageAndHealthSection: some View {
         Section {
+            Toggle(
+                "Smart Episode Pre-Cache",
+                isOn: Binding(
+                    get: { store.episodeCache.smartPreCacheEnabled },
+                    set: { store.episodeCache.smartPreCacheEnabled = $0 }
+                )
+            )
+
+            Picker(
+                "Episodes to Cache Ahead",
+                selection: Binding(
+                    get: { store.episodeCache.episodesToCacheAhead },
+                    set: { store.episodeCache.episodesToCacheAhead = $0 }
+                )
+            ) {
+                Text("Off").tag(0)
+                Text("1 Episode").tag(1)
+                Text("2 Episodes").tag(2)
+                Text("3 Episodes").tag(3)
+            }
+
+            Toggle(
+                "Wi-Fi Only Downloads",
+                isOn: Binding(
+                    get: { store.episodeCache.wifiOnly },
+                    set: { store.episodeCache.wifiOnly = $0 }
+                )
+            )
+
+            Picker(
+                "After Watching Cached Episode",
+                selection: Binding(
+                    get: { store.episodeCache.postWatchPolicy },
+                    set: { store.episodeCache.postWatchPolicy = $0 }
+                )
+            ) {
+                ForEach(PostWatchCleanupPolicy.allCases) { policy in
+                    Text(policy.rawValue).tag(policy)
+                }
+            }
+
+            Picker(
+                "Max Auto-Cache Size",
+                selection: Binding(
+                    get: { store.episodeCache.maxAutoCacheGB },
+                    set: { store.episodeCache.maxAutoCacheGB = $0 }
+                )
+            ) {
+                Text("2 GB").tag(2)
+                Text("4 GB").tag(4)
+                Text("8 GB").tag(8)
+                Text("16 GB").tag(16)
+            }
+
+            HStack {
+                Label("Auto-Cache Size", systemImage: "bolt.horizontal.circle")
+                Spacer()
+                Text(store.episodeCache.formattedAutoCacheSize)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if store.episodeCache.autoCacheBytes > 0 {
+                Button(role: .destructive) {
+                    store.episodeCache.clearAutoCache()
+                    store.showToast("Cleared auto-cached episodes")
+                } label: {
+                    Label("Clear Auto-Cache", systemImage: "trash")
+                }
+            }
+
+            Button {
+                showEpisodeDownloads = true
+            } label: {
+                HStack {
+                    Label("Manual Episode Downloads", systemImage: "arrow.down.circle.fill")
+                    Spacer()
+                    Text("\(store.episodeCache.pinnedDownloads.count) ep · \(store.episodeCache.formattedManualDownloadsSize)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             HStack {
                 Label("Image Cache", systemImage: "photo.stack")
                 Spacer()
@@ -2030,7 +2167,7 @@ struct SettingsView: View {
                 imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
                 store.showToast("Cleared image cache")
             } label: {
-                Label("Clear Cache", systemImage: "trash")
+                Label("Clear Image Cache", systemImage: "trash")
             }
 
             HStack {
@@ -2080,6 +2217,8 @@ struct SettingsView: View {
             }
         } header: {
             Text("Storage & Sync")
+        } footer: {
+            Text("Smart Pre-Cache waits until you watch 30% of an episode before caching ahead sequentially, and never evicts your pinned manual downloads.")
         }
         .onAppear {
             imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
@@ -2177,8 +2316,19 @@ private struct SeanimeAnimeSection: View {
         store.seanimeProviders.first(where: { $0.id == selectedProvider })?.name ?? selectedProvider
     }
 
+    private var effectiveEpisodes: [SeanimeEpisode] {
+        if !episodes.isEmpty {
+            return episodes
+        }
+        guard let alId = item.anilistId else { return [] }
+        return store.episodeCache.records.values
+            .filter { $0.anilistId == alId }
+            .sorted { $0.episodeNumber < $1.episodeNumber }
+            .map { SeanimeEpisode(number: $0.episodeNumber, title: $0.episodeTitle, image: nil, description: nil) }
+    }
+
     private var episodeRanges: [(label: String, range: ClosedRange<Int>)] {
-        let maxNum = episodes.map(\.number).max() ?? 0
+        let maxNum = effectiveEpisodes.map(\.number).max() ?? 0
         guard maxNum > 24 else { return [] }
         var ranges: [(String, ClosedRange<Int>)] = []
         var start = 1
@@ -2191,7 +2341,7 @@ private struct SeanimeAnimeSection: View {
     }
 
     private var filteredEpisodes: [SeanimeEpisode] {
-        var list = episodes
+        var list = effectiveEpisodes
         let trimmed = episodeSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             list = list.filter { ep in
@@ -2265,6 +2415,69 @@ private struct SeanimeAnimeSection: View {
                         .buttonStyle(.plain)
                     }
 
+                    if !effectiveEpisodes.isEmpty {
+                        Menu {
+                            let ascending = effectiveEpisodes.sorted { $0.number < $1.number }
+                            let unwatched = ascending.filter { ep in
+                                let loc = store.watchHistory.episodeProgress(anilistId: item.anilistId, episodeNumber: ep.number)
+                                return ep.number > currentProgress && loc?.isCompleted != true
+                            }
+                            let nextPool = unwatched.isEmpty ? ascending : unwatched
+
+                            Button {
+                                enqueueBatchDownload(Array(nextPool.prefix(3)))
+                            } label: {
+                                Label("Download Next 3 Episodes", systemImage: "arrow.down.circle")
+                            }
+
+                            Button {
+                                enqueueBatchDownload(Array(nextPool.prefix(5)))
+                            } label: {
+                                Label("Download Next 5 Episodes", systemImage: "arrow.down.circle")
+                            }
+
+                            if !unwatched.isEmpty {
+                                Button {
+                                    enqueueBatchDownload(unwatched)
+                                } label: {
+                                    Label("Download Unwatched (\(unwatched.count))", systemImage: "arrow.down.to.line")
+                                }
+                            }
+
+                            Button {
+                                enqueueBatchDownload(filteredEpisodes.sorted { $0.number < $1.number })
+                            } label: {
+                                Label(
+                                    episodeRanges.isEmpty
+                                        ? "Download Season (\(effectiveEpisodes.count))"
+                                        : "Download Current Range (\(filteredEpisodes.count))",
+                                    systemImage: "square.and.arrow.down.on.square"
+                                )
+                            }
+
+                            if let alId = item.anilistId,
+                               store.episodeCache.activeDownloads.values.contains(where: { $0.anilistId == alId }) {
+                                Divider()
+                                Button(role: .destructive) {
+                                    let ids = store.episodeCache.activeDownloads.values
+                                        .filter { $0.anilistId == alId }
+                                        .map(\.id)
+                                    for id in ids {
+                                        store.episodeCache.cancelDownload(id: id)
+                                    }
+                                    store.showToast("Cancelled active downloads")
+                                } label: {
+                                    Label("Cancel Active Downloads", systemImage: "xmark.circle")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.down.to.line.circle")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 28, height: 28)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                        }
+                    }
+
                     Button {
                         triggerEpisodeLoad(forceRefresh: true)
                     } label: {
@@ -2277,17 +2490,17 @@ private struct SeanimeAnimeSection: View {
                 }
             }
 
-            if isLoading {
+            if isLoading && effectiveEpisodes.isEmpty {
                 KomaSkeletonEpisodeList(count: 4)
-            } else if !store.seanimeConfig.isConfigured {
+            } else if !store.seanimeConfig.isConfigured && effectiveEpisodes.isEmpty {
                 Text("Configure your Seanime server in Settings to stream episodes directly in Koma.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if let errorMessage, episodes.isEmpty {
+            } else if let errorMessage, effectiveEpisodes.isEmpty {
                 Text("Couldn't reach Seanime or load episodes: \(errorMessage)")
                     .font(.caption)
                     .foregroundStyle(.orange)
-            } else if !episodes.isEmpty {
+            } else if !effectiveEpisodes.isEmpty {
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -2562,6 +2775,8 @@ private struct SeanimeAnimeSection: View {
             }
             .buttonStyle(.plain)
 
+            episodeDownloadControl(for: ep, title: epTitle)
+
             Menu {
                 Button {
                     openInternalPlayer(episodeNumber: ep.number)
@@ -2630,6 +2845,139 @@ private struct SeanimeAnimeSection: View {
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    @ViewBuilder
+    private func episodeDownloadControl(for ep: SeanimeEpisode, title: String) -> some View {
+        let dlProgress = store.episodeCache.downloadProgress(
+            anilistId: item.anilistId,
+            episodeNumber: ep.number,
+            isDub: isDub
+        )
+        let cachedRecord = store.episodeCache.record(
+            anilistId: item.anilistId,
+            episodeNumber: ep.number,
+            isDub: isDub
+        )
+
+        if let prog = dlProgress {
+            Menu {
+                Button {
+                    store.episodeCache.togglePauseDownload(id: prog.id)
+                } label: {
+                    Label(prog.isPaused ? "Resume Download" : "Pause Download", systemImage: prog.isPaused ? "play.fill" : "pause.fill")
+                }
+                Button(role: .destructive) {
+                    store.episodeCache.cancelDownload(id: prog.id)
+                    store.showToast("Cancelled Ep. \(ep.number) download")
+                } label: {
+                    Label("Cancel Download", systemImage: "xmark.circle")
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(0.14), lineWidth: 2.6)
+                    Circle()
+                        .trim(from: 0, to: min(max(prog.fraction, 0.04), 1.0))
+                        .stroke(
+                            prog.isPaused ? Color.orange : store.selectedTheme.accentColor,
+                            style: StrokeStyle(lineWidth: 2.6, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: prog.isPaused ? "pause.fill" : "stop.fill")
+                        .font(.system(size: 8.5, weight: .black))
+                        .foregroundStyle(prog.isPaused ? .orange : store.selectedTheme.accentColor)
+                }
+                .frame(width: 28, height: 28)
+            }
+        } else if let rec = cachedRecord, rec.isPinnedDownload {
+            Menu {
+                Button {
+                    openInternalPlayer(episodeNumber: ep.number)
+                } label: {
+                    Label("Play Offline (\(rec.formattedSize))", systemImage: "play.circle.fill")
+                }
+                Button(role: .destructive) {
+                    store.episodeCache.deleteCachedEpisode(id: rec.id)
+                    store.showToast("Deleted Ep. \(ep.number) (\(rec.formattedSize))")
+                } label: {
+                    Label("Delete Download (\(rec.formattedSize))", systemImage: "trash")
+                }
+            } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.green)
+                    Text(rec.formattedSize)
+                        .font(.system(size: 8, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(minWidth: 34)
+            }
+        } else {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                startSingleEpisodeDownload(ep, title: title)
+            } label: {
+                Image(systemName: cachedRecord != nil ? "arrow.down.circle.fill" : "arrow.down.circle")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 30, height: 30)
+                    .foregroundStyle(cachedRecord != nil ? store.selectedTheme.accentColor : .secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func startSingleEpisodeDownload(_ ep: SeanimeEpisode, title: String) {
+        let prov = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
+        let wasAutoCached = store.episodeCache.record(
+            anilistId: item.anilistId,
+            episodeNumber: ep.number,
+            isDub: isDub
+        ) != nil
+        let resolver = store.makeEpisodeStreamResolver(
+            for: item,
+            preferredProvider: prov,
+            isDub: isDub
+        )
+        let started = store.episodeCache.downloadEpisodeManually(
+            item: item,
+            episodeNumber: ep.number,
+            episodeTitle: title,
+            isDub: isDub,
+            streamResolver: resolver
+        )
+        if started {
+            store.showToast(wasAutoCached ? "Pinned Ep. \(ep.number) from Smart Cache" : "Downloading Ep. \(ep.number)")
+        } else if store.episodeCache.wifiOnly && !store.episodeCache.isOnWiFi {
+            store.showToast("Wi-Fi Only is enabled in Settings")
+        }
+    }
+
+    private func enqueueBatchDownload(_ list: [SeanimeEpisode]) {
+        guard !list.isEmpty else { return }
+        let prov = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
+        let resolver = store.makeEpisodeStreamResolver(
+            for: item,
+            preferredProvider: prov,
+            isDub: isDub
+        )
+        let pairs = list.map { ep -> (number: Int, title: String?) in
+            let richTitle = richMetadata[ep.number]?.title ?? ep.title
+            return (ep.number, richTitle)
+        }
+        let count = store.episodeCache.downloadEpisodeBatch(
+            item: item,
+            episodes: pairs,
+            isDub: isDub,
+            streamResolver: resolver
+        )
+        if count > 0 {
+            store.showToast("Queued \(count) episode(s) for offline download")
+        } else if store.episodeCache.wifiOnly && !store.episodeCache.isOnWiFi {
+            store.showToast("Wi-Fi Only is enabled in Settings")
+        }
+    }
+
     private func launchPlayer(episodeNumber: Int) {
         switch store.defaultAnimePlayer {
         case .koma:
@@ -2645,9 +2993,10 @@ private struct SeanimeAnimeSection: View {
 
     private func openInternalPlayer(episodeNumber: Int) {
         let provider = selectedProvider.isEmpty ? store.seanimeDefaultProvider : selectedProvider
-        let epList = episodes.isEmpty
+        let baseList = effectiveEpisodes
+        let epList = baseList.isEmpty
             ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
-            : episodes
+            : baseList
 
         playerContext = AnimePlayerLaunchContext(
             item: item,
@@ -3824,6 +4173,162 @@ private struct DirectSourceTestSheet: View {
         } catch {
             results = []
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Episode Downloads Manager Sheet (Settings & Offline Management)
+struct EpisodeDownloadsManagerSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var playerContext: AnimePlayerLaunchContext? = nil
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let activeJobs = Array(store.episodeCache.activeDownloads.values).sorted { $0.episodeNumber < $1.episodeNumber }
+                if !activeJobs.isEmpty {
+                    Section("Active Downloads (\(activeJobs.count))") {
+                        ForEach(activeJobs) { job in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(job.animeTitle) · Ep \(job.episodeNumber)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    ProgressView(value: job.fraction)
+                                        .tint(store.selectedTheme.accentColor)
+                                    Text("\(job.isPinned ? "Pinned" : "Pre-Cache") · \(job.isDub ? "DUB" : "SUB") · \(job.statusLabel)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Button {
+                                    store.episodeCache.togglePauseDownload(id: job.id)
+                                } label: {
+                                    Image(systemName: job.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                        .font(.title3)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    store.episodeCache.cancelDownload(id: job.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                let groups = store.episodeCache.groupedPinnedDownloads(showNSFW: store.showNSFWContent)
+                if groups.isEmpty {
+                    Section("Pinned Episode Downloads") {
+                        Text("No manually downloaded anime episodes yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(groups, id: \.anilistId) { group in
+                        Section(group.animeTitle) {
+                            ForEach(group.episodes) { rec in
+                                HStack {
+                                    Button {
+                                        let anime = store.library.first(where: { $0.anilistId == group.anilistId })
+                                            ?? MediaItem(
+                                                id: "anilist-\(group.anilistId)",
+                                                source: .anilist,
+                                                category: .anime,
+                                                anilistId: group.anilistId,
+                                                traktId: nil,
+                                                tmdbId: nil,
+                                                title: group.animeTitle,
+                                                subtitle: "Offline Anime",
+                                                synopsis: "",
+                                                coverURL: group.coverURL,
+                                                bannerURL: rec.bannerURL,
+                                                accentHex: nil,
+                                                status: nil,
+                                                progress: 0,
+                                                totalCount: nil,
+                                                currentSeason: nil,
+                                                currentEpisodeInSeason: nil,
+                                                score: 0,
+                                                averageScore: nil,
+                                                year: nil,
+                                                format: "TV",
+                                                countryOfOrigin: "JP",
+                                                genres: [],
+                                                updatedAt: Date(),
+                                                nextAiringEpisode: nil,
+                                                nextAiringAt: nil,
+                                                relations: []
+                                            )
+                                        let epList = group.episodes.map {
+                                            SeanimeEpisode(number: $0.episodeNumber, title: $0.episodeTitle, image: nil, description: nil)
+                                        }
+                                        playerContext = AnimePlayerLaunchContext(
+                                            item: anime,
+                                            episodes: epList,
+                                            initialEpisodeNumber: rec.episodeNumber,
+                                            initialProvider: rec.providerId,
+                                            initialDub: rec.isDub,
+                                            providers: store.seanimeProviders
+                                        )
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "play.circle.fill")
+                                                .foregroundStyle(store.selectedTheme.accentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("Episode \(rec.episodeNumber)" + (rec.episodeTitle.map { " · \($0)" } ?? ""))
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text("\(rec.isDub ? "DUB" : "SUB") · \(rec.formattedSize)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Spacer()
+                                }
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        store.episodeCache.deleteCachedEpisode(id: rec.id)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if store.episodeCache.manualDownloadsBytes > 0 {
+                    Section {
+                        Button("Delete All Downloaded Episodes (\(store.episodeCache.formattedManualDownloadsSize))", role: .destructive) {
+                            store.episodeCache.clearAllManualDownloads()
+                            store.showToast("Deleted all downloaded episodes")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Episode Downloads")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .fullScreenCover(item: $playerContext) { ctx in
+                AnimePlayerView(context: ctx)
+                    .environmentObject(store)
+            }
         }
     }
 }

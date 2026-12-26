@@ -792,10 +792,342 @@ final class KomaAIService: @unchecked Sendable {
         )
         return (cleaned, titles)
     }
+
+    // MARK: - Twice-Daily Home Recommendations & Worth a Rewatch Generator
+    struct TwiceDailyPickCandidate: Codable, Sendable {
+        let title: String
+        let reason: String
+    }
+
+    private struct TwiceDailyJSONResponse: Decodable {
+        let pickedForYou: [TwiceDailyPickCandidate]?
+        let worthARewatch: [TwiceDailyPickCandidate]?
+    }
+
+    func generateTwiceDailyHomePicks(
+        config: KomaAIConfig,
+        tasteSummary: String,
+        rewatchCandidates: [String]
+    ) async throws -> (pickedForYou: [TwiceDailyPickCandidate], worthARewatch: [TwiceDailyPickCandidate]) {
+        guard config.isConfigured else { throw KomaAIError.notConfigured }
+
+        let rewatchSection: String
+        if rewatchCandidates.isEmpty {
+            rewatchSection = "User has no eligible completed anime for rewatch yet; return an empty array [] for \"worthARewatch\"."
+        } else {
+            rewatchSection = """
+            Eligible COMPLETED anime for "worthARewatch" (ONLY pick 3 to 5 titles verbatim from this list, never invent outside titles for worthARewatch):
+            \(rewatchCandidates.joined(separator: " | "))
+            """
+        }
+
+        let prompt = """
+        Analyze the user's AniList taste profile below and return ONLY valid JSON (no markdown commentary) with two arrays:
+        1. "pickedForYou": 10 brand-new anime recommendations tailored to the specific themes, tags, genres, and studios they rate 8-10/10, while strictly avoiding EVERY title in their watched/active/paused/dropped lists and avoiding tropes from their dropped/low-rated shows. Each entry needs "title" (official English or Romaji AniList title) and "reason" (one punchy sentence <= 110 chars explaining why it fits their taste).
+        2. "worthARewatch": 3 to 5 anime selected ONLY from the Eligible COMPLETED list below that hold up best for a rewatch, with a tailored 1-line "reason" (<= 110 chars).
+
+        JSON Schema:
+        {"pickedForYou":[{"title":"...","reason":"..."}],"worthARewatch":[{"title":"...","reason":"..."}]}
+
+        --- USER TASTE PROFILE ---
+        \(tasteSummary)
+
+        --- REWATCH POOL ---
+        \(rewatchSection)
+        """
+
+        let history = [KomaAIChatMessage(role: .user, displayText: prompt)]
+        let reply = try await sendMessage(
+            config: config,
+            systemInstruction: "You are Koma's anime recommendation engine. Output strictly valid JSON matching the requested schema.",
+            history: history
+        )
+
+        let raw = reply.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let jsonSlice = Self.extractJSONObjectString(from: raw),
+              let data = jsonSlice.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(TwiceDailyJSONResponse.self, from: data) else {
+            throw KomaAIError.emptyResponse
+        }
+
+        let cleanNew = (decoded.pickedForYou ?? []).compactMap { entry -> TwiceDailyPickCandidate? in
+            let t = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "[[", with: "")
+                .replacingOccurrences(of: "]]", with: "")
+            let r = entry.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return nil }
+            return TwiceDailyPickCandidate(title: t, reason: r.isEmpty ? "Matched to your top-rated anime" : r)
+        }
+
+        let cleanRewatch = (decoded.worthARewatch ?? []).compactMap { entry -> TwiceDailyPickCandidate? in
+            let t = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "[[", with: "")
+                .replacingOccurrences(of: "]]", with: "")
+            let r = entry.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return nil }
+            return TwiceDailyPickCandidate(title: t, reason: r.isEmpty ? "High-rated favorite worth revisiting" : r)
+        }
+
+        return (cleanNew, cleanRewatch)
+    }
+
+    private static func extractJSONObjectString(from raw: String) -> String? {
+        var cleaned = raw
+        if cleaned.contains("```") {
+            cleaned = cleaned
+                .replacingOccurrences(of: "```json", with: "")
+                .replacingOccurrences(of: "```JSON", with: "")
+                .replacingOccurrences(of: "```", with: "")
+        }
+        guard let firstBrace = cleaned.firstIndex(of: "{"),
+              let lastBrace = cleaned.lastIndex(of: "}"),
+              firstBrace <= lastBrace else {
+            return nil
+        }
+        return String(cleaned[firstBrace...lastBrace])
+    }
 }
 
-// MARK: - Trimmed Token-Efficient AniList & Watch-History Context Builder
+// MARK: - Hard Code-Level Watched Exclusion Filter
+
+struct WatchedExclusionIndex: Sendable {
+    let excludedAniListIds: Set<Int>
+    let excludedNormalizedTitles: Set<String>
+
+    init(library: [MediaItem], watchHistory: [LocalAnimeWatchRecord]) {
+        var ids = Set<Int>()
+        var titles = Set<String>()
+
+        for item in library {
+            guard let status = item.status else { continue }
+            // Exclude COMPLETED, CURRENT, PAUSED, and DROPPED (keep PLANNING eligible when browsing/chatting if needed)
+            guard status == .completed || status == .current || status == .paused || status == .dropped else {
+                continue
+            }
+            if let alId = item.anilistId {
+                ids.insert(alId)
+            }
+            for candidate in Self.allNames(for: item) {
+                let norm = Self.normalizeTitle(candidate)
+                if norm.count >= 2 {
+                    titles.insert(norm)
+                }
+            }
+        }
+
+        for rec in watchHistory {
+            ids.insert(rec.anilistId)
+            let norm = Self.normalizeTitle(rec.title)
+            if norm.count >= 2 {
+                titles.insert(norm)
+            }
+        }
+
+        self.excludedAniListIds = ids
+        self.excludedNormalizedTitles = titles
+    }
+
+    func isAlreadyWatched(_ item: MediaItem) -> Bool {
+        if let status = item.status,
+           (status == .completed || status == .current || status == .paused || status == .dropped) {
+            return true
+        }
+        if let alId = item.anilistId, excludedAniListIds.contains(alId) {
+            return true
+        }
+        for name in Self.allNames(for: item) {
+            let norm = Self.normalizeTitle(name)
+            if norm.count >= 2 && excludedNormalizedTitles.contains(norm) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isTitleStringAlreadyWatched(_ rawTitle: String) -> Bool {
+        let norm = Self.normalizeTitle(rawTitle)
+        guard norm.count >= 2 else { return false }
+        return excludedNormalizedTitles.contains(norm)
+    }
+
+    static func userPromptRequestsRewatch(_ prompt: String) -> Bool {
+        let lower = prompt.lowercased()
+        return lower.contains("rewatch")
+            || lower.contains("re-watch")
+            || lower.contains("watch again")
+            || lower.contains("already watched")
+            || lower.contains("from my completed")
+            || lower.contains("revisit")
+    }
+
+    static func allNames(for item: MediaItem) -> [String] {
+        var names: [String] = [item.title]
+        if let r = item.romajiTitle, !r.isEmpty { names.append(r) }
+        if let n = item.nativeTitle, !n.isEmpty { names.append(n) }
+        if let syns = item.synonyms { names.append(contentsOf: syns) }
+        return names
+    }
+
+    static func normalizeTitle(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+            .replacingOccurrences(of: "[[", with: "")
+            .replacingOccurrences(of: "]]", with: "")
+        let scalars = lowered.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+}
+
+// MARK: - AniList Taste Profile & Watch-History Context Builder
+
 enum KomaAIContextBuilder {
+    static func buildTasteProfileSummary(
+        library: [MediaItem],
+        watchHistory: [LocalAnimeWatchRecord] = [],
+        localRatings: [String: Int] = [:],
+        preferDub: Bool = false
+    ) -> String {
+        var lines: [String] = []
+        let aniListItems = library.filter { $0.source == .anilist }
+
+        func effectiveScore(_ item: MediaItem) -> Int {
+            let local = localRatings[item.id] ?? 0
+            return max(item.score, local)
+        }
+
+        // 1. Live On-Device Watch Memory
+        let recentWatch = watchHistory.prefix(12)
+        if !recentWatch.isEmpty {
+            let summary = recentWatch.map { rec in
+                "\(rec.title) (\(rec.formattedResumeLabel), \(rec.prefersDub ? "Dub" : "Sub"))"
+            }.joined(separator: "; ")
+            lines.append("Recently watched on-device: \(summary).")
+        }
+
+        let dubCount = watchHistory.filter(\.prefersDub).count
+        let audioPrefLabel = (preferDub || (watchHistory.count > 0 && dubCount > watchHistory.count / 2))
+            ? "English Dub"
+            : "Japanese Sub"
+        lines.append("Preferred anime audio: \(audioPrefLabel).")
+
+        // 2. Currently watching / reading on AniList
+        let currentItems = aniListItems
+            .filter { $0.status == .current }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(14)
+        if !currentItems.isEmpty {
+            let summary = currentItems.map { "\($0.title) (\($0.unitLabel) \($0.progress)\($0.totalCount.map { "/\($0)" } ?? ""))" }
+                .joined(separator: "; ")
+            lines.append("Currently Watching/Reading (DO NOT recommend): \(summary).")
+        }
+
+        // 3. Top-Rated & Favorites (8-10/10)
+        let highRatedPool = aniListItems
+            .filter { effectiveScore($0) >= 80 || ($0.status == .completed && effectiveScore($0) == 0) }
+            .sorted { (effectiveScore($0), $0.updatedAt) > (effectiveScore($1), $1.updatedAt) }
+        let topFavorites = highRatedPool.prefix(24)
+        if !topFavorites.isEmpty {
+            let summary = topFavorites.map { item in
+                let s = effectiveScore(item)
+                return s > 0 ? "\(item.title) [\(String(format: "%.1f", Double(s) / 10.0))/10]" : item.title
+            }.joined(separator: ", ")
+            lines.append("Top-rated favorites (8-10/10 — analyze these for taste, DO NOT recommend them as new shows): \(summary).")
+        }
+
+        // 4. Recurring Favorite Genres, AniList Tags/Themes, and Preferred Studios
+        var genreWeights: [String: Int] = [:]
+        var tagWeights: [String: Int] = [:]
+        var studioWeights: [String: Int] = [:]
+
+        for item in aniListItems where item.status == .completed || item.status == .current || effectiveScore(item) >= 75 {
+            let weight = effectiveScore(item) >= 90 ? 3 : (effectiveScore(item) >= 80 ? 2 : 1)
+            for g in item.genres {
+                genreWeights[g, default: 0] += weight
+            }
+            for tag in (item.tags ?? []).prefix(10) {
+                tagWeights[tag, default: 0] += weight
+            }
+            for studio in (item.studios ?? []) {
+                studioWeights[studio, default: 0] += weight
+            }
+        }
+
+        let topGenres = genreWeights.sorted { $0.value > $1.value }.prefix(7).map(\.key)
+        if !topGenres.isEmpty {
+            lines.append("Favorite genres: \(topGenres.joined(separator: ", ")).")
+        }
+
+        let topTags = tagWeights.sorted { $0.value > $1.value }.prefix(12).map(\.key)
+        if !topTags.isEmpty {
+            lines.append("Loved AniList themes & tropes: \(topTags.joined(separator: ", ")).")
+        }
+
+        let topStudios = studioWeights.sorted { $0.value > $1.value }.prefix(6).map(\.key)
+        if !topStudios.isEmpty {
+            lines.append("Preferred studios: \(topStudios.joined(separator: ", ")).")
+        }
+
+        // 5. Low-Rated (<= 5/10) & Dropped Titles + Avoided Tags/Genres
+        let dislikedPool = aniListItems.filter {
+            $0.status == .dropped || (effectiveScore($0) > 0 && effectiveScore($0) <= 55)
+        }
+        if !dislikedPool.isEmpty {
+            let dislikedNames = dislikedPool.prefix(20).map { item in
+                let s = effectiveScore(item)
+                let label = item.status == .dropped ? "Dropped" : "\(String(format: "%.1f", Double(s) / 10.0))/10"
+                return "\(item.title) (\(label))"
+            }.joined(separator: ", ")
+            lines.append("Low-rated or Dropped (NEVER recommend, actively avoid similar execution): \(dislikedNames).")
+
+            let lovedTagSet = Set(topTags)
+            var dislikedTagCounts: [String: Int] = [:]
+            for item in dislikedPool {
+                for tag in (item.tags ?? []).prefix(8) where !lovedTagSet.contains(tag) {
+                    dislikedTagCounts[tag, default: 0] += 1
+                }
+            }
+            let avoidTags = dislikedTagCounts.filter { $0.value >= 2 }.sorted { $0.value > $1.value }.prefix(6).map(\.key)
+            if !avoidTags.isEmpty {
+                lines.append("Common tags in dropped/disliked shows to avoid: \(avoidTags.joined(separator: ", ")).")
+            }
+        }
+
+        // 6. Plan to Watch / Read Awareness
+        let planningTitles = aniListItems
+            .filter { $0.status == .planning }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(25)
+            .map(\.title)
+        if !planningTitles.isEmpty {
+            lines.append("On user's Plan-to-Watch/Read list (only mention if helping them pick from Backlog/Planning): \(planningTitles.joined(separator: ", ")).")
+        }
+
+        // 7. Complete Watched / Paused / Dropped Exclusion Set
+        let alreadyListedIds = Set(topFavorites.map(\.id) + currentItems.map(\.id) + dislikedPool.prefix(20).map(\.id))
+        var excludedNames = aniListItems
+            .filter {
+                !alreadyListedIds.contains($0.id)
+                    && ($0.status == .completed || $0.status == .paused || $0.status == .dropped)
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(160)
+            .map(\.title)
+
+        let lowerExcluded = Set(
+            excludedNames.map { $0.lowercased() }
+                + topFavorites.map { $0.title.lowercased() }
+                + currentItems.map { $0.title.lowercased() }
+                + recentWatch.map { $0.title.lowercased() }
+        )
+        for rec in watchHistory.dropFirst(12).prefix(25) where !lowerExcluded.contains(rec.title.lowercased()) {
+            excludedNames.append(rec.title)
+        }
+        if !excludedNames.isEmpty {
+            lines.append("Other completed/paused/watched titles (STRICTLY DO NOT RECOMMEND unless asked for a rewatch): \(excludedNames.joined(separator: ", ")).")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
     static func buildSystemPrompt(
         library: [MediaItem],
         watchHistory: [LocalAnimeWatchRecord] = [],
@@ -807,86 +1139,18 @@ enum KomaAIContextBuilder {
         var lines: [String] = [
             "You are Koma AI, a sharp, concise anime, manga, and manhwa companion inside the Koma iOS app.",
             "Wrap every recommended anime, manga, manhwa, or light novel title in double brackets like [[Title Name]] so Koma renders tappable cards.",
-            "NEVER recommend any title listed below as recently watched, active, seen, or dropped."
+            "STRICT GUARDRAIL: NEVER recommend any anime or manga from the user's COMPLETED, CURRENT, PAUSED, or DROPPED lists (or on-device watch history) unless the user explicitly asks for a rewatch!",
+            "Ground recommendations in the specific genres, AniList tags/themes, and animation studios from their 8-10/10 favorites while steering clear of patterns in their dropped/low-rated titles."
         ]
 
-        let aniListItems = library.filter { $0.source == .anilist }
-        func effectiveScore(_ item: MediaItem) -> Int {
-            let local = localRatings[item.id] ?? 0
-            return max(item.score, local)
-        }
-
-        // 1. Live On-Device Watch Memory (most recently watched episodes & timestamps)
-        let recentWatch = watchHistory.prefix(12)
-        if !recentWatch.isEmpty {
-            let summary = recentWatch.map { rec in
-                "\(rec.title) (\(rec.formattedResumeLabel), \(rec.prefersDub ? "Dub" : "Sub"))"
-            }.joined(separator: "; ")
-            lines.append("Recently watched on-device: \(summary).")
-        }
-
-        let dubCount = watchHistory.filter(\.prefersDub).count
-        let audioPrefLabel = (preferDub || dubCount > watchHistory.count / 2) ? "English Dub" : "Japanese Sub"
-        lines.append("Preferred anime audio: \(audioPrefLabel).")
-
-        // 2. Currently watching / reading on AniList
-        let currentItems = aniListItems
-            .filter { $0.status == .current }
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(14)
-        if !currentItems.isEmpty {
-            let summary = currentItems.map { "\($0.title) (\($0.unitLabel) \($0.progress)\($0.totalCount.map { "/\($0)" } ?? ""))" }
-                .joined(separator: "; ")
-            lines.append("Active on AniList: \(summary).")
-        }
-
-        // 3. Top favorites (8-10★ merging AniList + local ratings)
-        let topFavorites = aniListItems
-            .filter { $0.status == .completed || effectiveScore($0) >= 80 }
-            .sorted { (effectiveScore($0), $0.updatedAt) > (effectiveScore($1), $1.updatedAt) }
-            .prefix(20)
-        if !topFavorites.isEmpty {
-            let summary = topFavorites.map { item in
-                let s = effectiveScore(item)
-                return s > 0 ? "\(item.title) [\(String(format: "%.1f", Double(s) / 10.0))★]" : item.title
-            }.joined(separator: ", ")
-            lines.append("Top-rated favorites: \(summary).")
-        }
-
-        // 4. Favorite genres
-        var genreCounts: [String: Int] = [:]
-        for item in aniListItems where item.status == .completed || item.status == .current || effectiveScore(item) >= 75 {
-            for g in item.genres {
-                genreCounts[g, default: 0] += 1
-            }
-        }
-        let topGenres = genreCounts.sorted { $0.value > $1.value }.prefix(6).map(\.key)
-        if !topGenres.isEmpty {
-            lines.append("Favorite genres: \(topGenres.joined(separator: ", ")).")
-        }
-
-        // 5. Low-rated (<=5★) & Dropped titles (avoid similar tropes)
-        let dislikedOrDropped = aniListItems
-            .filter { $0.status == .dropped || (effectiveScore($0) > 0 && effectiveScore($0) <= 50) }
-            .prefix(20)
-            .map(\.title)
-        if !dislikedOrDropped.isEmpty {
-            lines.append("Dropped or low-rated (avoid similar tropes): \(dislikedOrDropped.joined(separator: ", ")).")
-        }
-
-        // 6. Compact exclusion list (library + local watch history)
-        let excludedInTop = Set(topFavorites.map(\.id) + currentItems.map(\.id))
-        var seenNames = aniListItems
-            .filter { !excludedInTop.contains($0.id) && ($0.status == .completed || $0.status == .paused || $0.status == .planning) }
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(135)
-            .map(\.title)
-        let existingTitleSet = Set(seenNames.map { $0.lowercased() } + recentWatch.map { $0.title.lowercased() })
-        for rec in watchHistory.dropFirst(12).prefix(15) where !existingTitleSet.contains(rec.title.lowercased()) {
-            seenNames.append(rec.title)
-        }
-        if !seenNames.isEmpty {
-            lines.append("Already seen/in library (do not recommend): \(seenNames.joined(separator: ", ")).")
+        let tasteProfile = buildTasteProfileSummary(
+            library: library,
+            watchHistory: watchHistory,
+            localRatings: localRatings,
+            preferDub: preferDub
+        )
+        if !tasteProfile.isEmpty {
+            lines.append(tasteProfile)
         }
 
         if let focused = focusedItem {
@@ -896,6 +1160,12 @@ enum KomaAIContextBuilder {
             lines.append("Title: \(focused.title) (\(focused.badgeText))")
             if !focused.genres.isEmpty {
                 lines.append("Genres: \(focused.genres.joined(separator: ", "))")
+            }
+            if let tags = focused.tags, !tags.isEmpty {
+                lines.append("Themes/Tags: \(tags.prefix(8).joined(separator: ", "))")
+            }
+            if let studios = focused.studios, !studios.isEmpty {
+                lines.append("Studio: \(studios.joined(separator: ", "))")
             }
             if !focused.synopsis.isEmpty {
                 lines.append("Synopsis: \(String(focused.synopsis.prefix(340)))")

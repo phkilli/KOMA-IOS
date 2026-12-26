@@ -75,6 +75,8 @@ final class KomaStore: ObservableObject {
     let cloudSync = CloudSyncService()
     let directRepos = DirectRepoService()
     let jsRuntime = JSExtensionRuntime()
+    let episodeCache = EpisodeCacheManager.shared
+    let watchTime = WatchTimeTracker.shared
     private let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
@@ -101,6 +103,10 @@ final class KomaStore: ObservableObject {
     @Published var animeRecommendations: [RecommendedMediaItem] = []
     @Published var mangaRecommendations: [RecommendedMediaItem] = []
     @Published var isLoadingRecommendations = false
+    @Published var aiPickedForYou: [AIDailyRecommendationItem] = []
+    @Published var aiWorthARewatch: [AIDailyRecommendationItem] = []
+    @Published var aiDailyWindowKey: String = ""
+    @Published var isLoadingAIDailyPicks = false
 
     // Filters & Sorting
     @Published var selectedCategory: MediaCategory = .all
@@ -381,6 +387,11 @@ final class KomaStore: ObservableObject {
         // Instant Launch: hydrate library from disk cache before network sync completes
         self.library = OfflineLibraryCache.load()
         self.savedForLaterRecords = Self.loadSavedForLater()
+        if let persistedAI = Self.loadPersistedAIDailyPicks() {
+            self.aiDailyWindowKey = persistedAI.windowKey
+            self.aiPickedForYou = persistedAI.pickedForYou
+            self.aiWorthARewatch = persistedAI.worthARewatch
+        }
 
         notifications.objectWillChange
             .sink { [weak self] _ in
@@ -901,6 +912,7 @@ final class KomaStore: ObservableObject {
         await flushPendingOfflineSyncs()
         await loadRecommendationsIfNeeded(force: true)
         syncNotifications()
+        Task { await loadTwiceDailyAIPicksIfNeeded() }
     }
 
     func refreshMangaDrops() async {
@@ -2261,7 +2273,13 @@ final class KomaStore: ObservableObject {
     func findAniListTitleForAI(_ title: String) async -> MediaItem? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let local = library.first(where: { $0.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
+        let normQuery = WatchedExclusionIndex.normalizeTitle(trimmed)
+        if let local = library.first(where: { item in
+            item.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+                || WatchedExclusionIndex.allNames(for: item).contains(where: {
+                    WatchedExclusionIndex.normalizeTitle($0) == normQuery && !normQuery.isEmpty
+                })
+        }) {
             return local
         }
         if let results = try? await aniList.search(query: trimmed, category: .all, includeAdult: showNSFWContent) {
@@ -2269,6 +2287,354 @@ final class KomaStore: ObservableObject {
             return merged.first
         }
         return nil
+    }
+
+    // MARK: - Watched Exclusion, Twice-Daily AI Recommendations & Post-Series Watch Next
+
+    func buildWatchedExclusionIndex() -> WatchedExclusionIndex {
+        WatchedExclusionIndex(
+            library: library,
+            watchHistory: watchHistory.sortedRecords
+        )
+    }
+
+    static func currentTwiceDailyWindowKey(for date: Date = Date()) -> String {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
+        let y = comps.year ?? 2026
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        let h = comps.hour ?? 0
+        let slot = h < 18 ? "AM" : "PM"
+        return String(format: "%04d-%02d-%02d-%@", y, m, d, slot)
+    }
+
+    var aiDailyRefreshSubtitle: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        return hour < 18 ? "Refreshes after 6:00 PM" : "Refreshes tomorrow morning"
+    }
+
+    var visibleAIPickedForYou: [AIDailyRecommendationItem] {
+        let exclusion = buildWatchedExclusionIndex()
+        return aiPickedForYou.filter { entry in
+            isAllowedByNSFW(entry.item) && !exclusion.isAlreadyWatched(entry.item)
+        }
+    }
+
+    var visibleAIWorthARewatch: [AIDailyRecommendationItem] {
+        aiWorthARewatch.filter { isAllowedByNSFW($0.item) }
+    }
+
+    private static var aiDailyPicksFileURL: URL {
+        let fm = FileManager.default
+        let dir = (try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+            ?? fm.temporaryDirectory
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("KomaAIDailyPicks.json", isDirectory: false)
+    }
+
+    private static func loadPersistedAIDailyPicks() -> PersistedAIDailyPicksPayload? {
+        let url = aiDailyPicksFileURL
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(PersistedAIDailyPicksPayload.self, from: data)
+    }
+
+    private static func savePersistedAIDailyPicks(_ payload: PersistedAIDailyPicksPayload) {
+        let url = aiDailyPicksFileURL
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(payload) else { return }
+        Task.detached(priority: .utility) {
+            try? data.write(to: url, options: [.atomic])
+        }
+    }
+
+    func loadTwiceDailyAIPicksIfNeeded(force: Bool = false) async {
+        let targetWindowKey = Self.currentTwiceDailyWindowKey()
+        if !force && aiDailyWindowKey == targetWindowKey && (!aiPickedForYou.isEmpty || !aiWorthARewatch.isEmpty) {
+            // Current 00:00-17:59 (AM) or 18:00-23:59 (PM) window already cached on disk — 0 AI tokens used!
+            return
+        }
+
+        guard aiConfig.isConfigured else { return }
+        let aniListItems = library.filter { $0.source == .anilist }
+        guard !aniListItems.isEmpty || !watchHistory.sortedRecords.isEmpty else { return }
+        guard !isLoadingAIDailyPicks else { return }
+
+        isLoadingAIDailyPicks = true
+        defer { isLoadingAIDailyPicks = false }
+
+        let ratings = allLocalRatings()
+        func effectiveScore(_ item: MediaItem) -> Int {
+            max(item.score, ratings[item.id] ?? 0)
+        }
+
+        let tasteSummary = KomaAIContextBuilder.buildTasteProfileSummary(
+            library: library,
+            watchHistory: watchHistory.sortedRecords,
+            localRatings: ratings,
+            preferDub: seanimePreferDub
+        )
+
+        let recentCutoff = Date().addingTimeInterval(-30 * 86_400)
+        let recentlyWatchedIds = Set(
+            watchHistory.sortedRecords
+                .filter { $0.lastWatchedAt > recentCutoff }
+                .map(\.anilistId)
+        )
+
+        let completedPool = aniListItems
+            .filter {
+                $0.category == .anime
+                    && $0.status == .completed
+                    && (effectiveScore($0) >= 75 || effectiveScore($0) == 0)
+                    && !recentlyWatchedIds.contains($0.anilistId ?? -1)
+            }
+            .sorted { (effectiveScore($0), -$0.updatedAt.timeIntervalSince1970) > (effectiveScore($1), -$1.updatedAt.timeIntervalSince1970) }
+
+        let rewatchCandidateLabels = completedPool.prefix(22).map { item -> String in
+            let s = effectiveScore(item)
+            let scoreTag = s > 0 ? String(format: " [%.1f/10]", Double(s) / 10.0) : ""
+            return "\(item.title)\(scoreTag)"
+        }
+
+        do {
+            let generated = try await aiService.generateTwiceDailyHomePicks(
+                config: aiConfig,
+                tasteSummary: tasteSummary,
+                rewatchCandidates: rewatchCandidateLabels
+            )
+
+            let exclusion = buildWatchedExclusionIndex()
+
+            // 1. Resolve & strictly hard-filter "Picked for You (AI)" so zero already-watched titles ever survive
+            let prefilteredNew = generated.pickedForYou.filter { !exclusion.isTitleStringAlreadyWatched($0.title) }
+            var resolvedNew: [AIDailyRecommendationItem] = []
+            var seenNewIds = Set<String>()
+
+            for candidate in prefilteredNew {
+                if let resolved = await resolveUnwatchedAnimeForAI(candidate.title, exclusion: exclusion),
+                   seenNewIds.insert(resolved.id).inserted {
+                    resolvedNew.append(
+                        AIDailyRecommendationItem(
+                            item: resolved,
+                            reason: candidate.reason,
+                            isRewatch: false
+                        )
+                    )
+                    if resolvedNew.count >= 8 { break }
+                }
+            }
+
+            // 2. Match "Worth a Rewatch" strictly against user's COMPLETED anime pool
+            var resolvedRewatch: [AIDailyRecommendationItem] = []
+            var seenRewatchIds = Set<String>()
+            for candidate in generated.worthARewatch {
+                let normTarget = WatchedExclusionIndex.normalizeTitle(candidate.title)
+                guard !normTarget.isEmpty else { continue }
+                if let matchedCompleted = completedPool.first(where: { item in
+                    WatchedExclusionIndex.allNames(for: item).contains {
+                        let norm = WatchedExclusionIndex.normalizeTitle($0)
+                        return norm == normTarget || norm.contains(normTarget) || normTarget.contains(norm)
+                    }
+                }), seenRewatchIds.insert(matchedCompleted.id).inserted {
+                    resolvedRewatch.append(
+                        AIDailyRecommendationItem(
+                            item: matchedCompleted,
+                            reason: candidate.reason,
+                            isRewatch: true
+                        )
+                    )
+                    if resolvedRewatch.count >= 5 { break }
+                }
+            }
+
+            if !resolvedNew.isEmpty || !resolvedRewatch.isEmpty {
+                aiPickedForYou = resolvedNew
+                aiWorthARewatch = resolvedRewatch
+                aiDailyWindowKey = targetWindowKey
+                Self.savePersistedAIDailyPicks(
+                    PersistedAIDailyPicksPayload(
+                        windowKey: targetWindowKey,
+                        generatedAt: Date(),
+                        pickedForYou: resolvedNew,
+                        worthARewatch: resolvedRewatch
+                    )
+                )
+            }
+        } catch {
+            // Silently keep previous cached picks on transient offline/AI failure
+        }
+    }
+
+    private func resolveUnwatchedAnimeForAI(_ title: String, exclusion: WatchedExclusionIndex) async -> MediaItem? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !exclusion.isTitleStringAlreadyWatched(trimmed) else { return nil }
+        guard let results = try? await aniList.search(query: trimmed, category: .anime, includeAdult: showNSFWContent) else {
+            return nil
+        }
+        let merged = mergeWithLibrary(results)
+        return merged.first { candidate in
+            candidate.category == .anime
+                && !exclusion.isAlreadyWatched(candidate)
+                && isAllowedByNSFW(candidate)
+        }
+    }
+
+    func fetchPostSeriesWatchNextRecommendations(for item: MediaItem) async -> (sequel: MediaItem?, recommendations: [MediaItem]) {
+        let exclusion = buildWatchedExclusionIndex()
+        let finishedAniListId = item.anilistId
+
+        // 1. Check for a SEQUEL in relations
+        var featuredSequel: MediaItem? = nil
+        if let sequelRel = item.relations.first(where: {
+            $0.category == .anime
+                && $0.relationType.uppercased() == "SEQUEL"
+                && !exclusion.excludedAniListIds.contains($0.id)
+        }) {
+            if let fullSequel = await fetchAniListItem(id: sequelRel.id),
+               isAllowedByNSFW(fullSequel),
+               !exclusion.isAlreadyWatched(fullSequel) {
+                featuredSequel = fullSequel
+            }
+        }
+
+        // 2. Fetch single-media AniList recommendations + merge taste picks
+        var directRecs: [MediaItem] = []
+        if let alId = finishedAniListId {
+            directRecs = await aniList.fetchSingleMediaRecommendations(
+                mediaId: alId,
+                excludingIds: exclusion.excludedAniListIds,
+                includeAdult: showNSFWContent
+            )
+        }
+
+        // 3. Also check non-sequel anime relations (spin-offs, side stories)
+        var relatedAnime: [MediaItem] = []
+        let sideRelations = item.relations.filter {
+            $0.category == .anime
+                && $0.relationType.uppercased() != "SEQUEL"
+                && $0.id != featuredSequel?.anilistId
+                && !exclusion.excludedAniListIds.contains($0.id)
+        }.prefix(3)
+        for rel in sideRelations {
+            if let fullRel = await fetchAniListItem(id: rel.id),
+               isAllowedByNSFW(fullRel),
+               !exclusion.isAlreadyWatched(fullRel) {
+                relatedAnime.append(fullRel)
+            }
+        }
+
+        let mergedCandidates = mergeWithLibrary(relatedAnime + directRecs)
+            + visibleAIPickedForYou.map(\.item)
+            + displayedAnimeRecommendations.map(\.item)
+            + displayedSeasonalAnime
+
+        var seenIds = Set<String>()
+        if let finishedId = finishedAniListId {
+            seenIds.insert("anilist-\(finishedId)")
+        }
+        seenIds.insert(item.id)
+        if let seq = featuredSequel {
+            seenIds.insert(seq.id)
+        }
+
+        var output: [MediaItem] = []
+        for candidate in mergedCandidates {
+            guard candidate.category == .anime,
+                  isAllowedByNSFW(candidate),
+                  !exclusion.isAlreadyWatched(candidate),
+                  seenIds.insert(candidate.id).inserted else {
+                continue
+            }
+            output.append(candidate)
+            if output.count >= 14 { break }
+        }
+
+        return (featuredSequel, output)
+    }
+
+    // MARK: - Episode Stream Resolver for Offline Downloads & Smart Pre-Cache
+
+    func makeEpisodeStreamResolver(
+        for item: MediaItem,
+        preferredProvider: String,
+        isDub: Bool,
+        directModule: DirectSourceModule? = nil
+    ) -> (@Sendable (Int) async throws -> ResolvedDownloadableStream) {
+        let seanimeCfg = seanimeConfig
+        let providersSnapshot = seanimeProviders
+        let fallbackProvider = preferredProvider.isEmpty ? seanimeDefaultProvider : preferredProvider
+        let allowNsfw = showNSFWContent
+        let priorityIds = sourceMappings.prioritySeanimeProviderIds
+        let excludedIds = sourceMappings.excludedSeanimeProviderIds
+        let seanimeSvc = seanime
+        let jsSvc = jsRuntime
+        let enabledDirectMods = directRepos.enabledModules(for: .anime, includeNsfw: showNSFWContent)
+        let chosenDirectMod = directModule ?? (!seanimeCfg.isConfigured ? enabledDirectMods.first : nil)
+        let itemTitle = item.title
+        let altTitle = item.romajiTitle
+        let anilistId = item.anilistId ?? 0
+
+        return { targetEpNum in
+            if let mod = chosenDirectMod {
+                var hits = (try? await jsSvc.search(module: mod, query: itemTitle)) ?? []
+                if hits.isEmpty, let altTitle, !altTitle.isEmpty {
+                    hits = (try? await jsSvc.search(module: mod, query: altTitle)) ?? []
+                }
+                guard let firstMatch = hits.first else {
+                    throw SeanimeError.noEpisodes
+                }
+                let jsEps = try await jsSvc.getEpisodes(module: mod, mediaId: firstMatch.id)
+                guard let targetEp = jsEps.first(where: { Int($0.number.rounded()) == targetEpNum })
+                        ?? (targetEpNum >= 1 && targetEpNum <= jsEps.count ? jsEps[targetEpNum - 1] : nil) else {
+                    throw SeanimeError.noSources
+                }
+                let audioMode = (isDub && targetEp.hasDub) ? "dub" : "sub"
+                let stream = try await jsSvc.getStream(module: mod, episodeId: targetEp.id, audioMode: audioMode)
+                let subs = stream.subtitles.enumerated().map { idx, s in
+                    SeanimeSubtitle(id: s.id, url: s.url, language: s.lang, isDefault: idx == 0)
+                }
+                return ResolvedDownloadableStream(
+                    streamURL: stream.url,
+                    headers: stream.headers,
+                    subtitles: subs,
+                    providerId: "direct:\(mod.id)",
+                    providerName: mod.name,
+                    episodeTitle: targetEp.title
+                )
+            }
+
+            var activeProviders = providersSnapshot
+            if activeProviders.isEmpty {
+                activeProviders = (try? await seanimeSvc.fetchProviders(config: seanimeCfg)) ?? []
+            }
+            let resolved = try await seanimeSvc.fetchSourcesWithFallback(
+                config: seanimeCfg,
+                anilistId: anilistId,
+                episodeNumber: targetEpNum,
+                preferredProvider: fallbackProvider,
+                allProviders: activeProviders,
+                dub: isDub,
+                includeNsfw: allowNsfw,
+                priorityProviderIds: priorityIds,
+                excludedProviderIds: excludedIds
+            )
+            guard let chosen = seanimeSvc.preferredVideoSource(from: resolved.sources.videoSources, dub: isDub) else {
+                throw SeanimeError.noSources
+            }
+            let epTitle = resolved.episodes.first(where: { $0.number == targetEpNum })?.title
+            return ResolvedDownloadableStream(
+                streamURL: chosen.url,
+                headers: chosen.headers ?? [:],
+                subtitles: chosen.subtitles ?? [],
+                providerId: resolved.providerId,
+                providerName: resolved.providerName,
+                episodeTitle: epTitle
+            )
+        }
     }
 
     // MARK: - Saved / Watch Later
@@ -2426,7 +2792,8 @@ final class KomaStore: ObservableObject {
             directRepoURLs: directRepos.savedRepoURLs(),
             enabledDirectModuleIds: Array(directRepos.enabledModuleIds).sorted(),
             sourceMappings: sourceMappings.snapshot(),
-            savedForLater: savedForLaterRecords
+            savedForLater: savedForLaterRecords,
+            watchTime: watchTime.exportSyncPayload()
         )
     }
 
@@ -2518,6 +2885,9 @@ final class KomaStore: ObservableObject {
                 savedForLaterRecords = Array(byId.values)
                 persistSavedForLater()
             }
+        }
+        if let remoteWatchTime = remote.watchTime {
+            _ = watchTime.mergeSyncPayload(remoteWatchTime)
         }
     }
 

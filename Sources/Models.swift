@@ -160,6 +160,7 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var nativeTitle: String? = nil
     var synonyms: [String]? = nil
     var tags: [String]? = nil
+    var studios: [String]? = nil
 
     var isNSFW: Bool {
         if isAdult == true { return true }
@@ -381,4 +382,18 @@ struct SavedMediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
             isAdult: isNSFW
         )
     }
+}
+
+struct AIDailyRecommendationItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String { item.id }
+    var item: MediaItem
+    var reason: String
+    var isRewatch: Bool
+}
+
+struct PersistedAIDailyPicksPayload: Codable, Sendable {
+    var windowKey: String
+    var generatedAt: Date
+    var pickedForYou: [AIDailyRecommendationItem]
+    var worthARewatch: [AIDailyRecommendationItem]
 }

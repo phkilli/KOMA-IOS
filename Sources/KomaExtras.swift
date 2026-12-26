@@ -765,6 +765,7 @@ struct StatsDashboardSheet: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
                         streakBanner
+                        activeTimeSpentCard
                         summaryGrid
                         categoryBreakdownCard
                         if !topGenres.isEmpty {
@@ -785,6 +786,56 @@ struct StatsDashboardSheet: View {
                 }
             }
         }
+    }
+
+    private var activeTimeSpentCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Active Time Spent", systemImage: "hourglass")
+                    .font(.headline.weight(.bold))
+                Spacer()
+                Text("Synced")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(store.selectedTheme.accentColor.opacity(0.16), in: Capsule())
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Anime Watched", systemImage: "play.tv.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(WatchTimeTracker.formatDuration(store.watchTime.totalAnimeSeconds))
+                        .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                    Text("Today \(WatchTimeTracker.formatDuration(store.watchTime.todayAnimeSeconds)) · Week \(WatchTimeTracker.formatDuration(store.watchTime.thisWeekAnimeSeconds))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Manga Read", systemImage: "book.pages.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(WatchTimeTracker.formatDuration(store.watchTime.totalMangaSeconds))
+                        .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                    Text("Today \(WatchTimeTracker.formatDuration(store.watchTime.todayMangaSeconds)) · Week \(WatchTimeTracker.formatDuration(store.watchTime.thisWeekMangaSeconds))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+        .padding(16)
+        .liquidGlass(cornerRadius: 22)
     }
 
     private var streakBanner: some View {

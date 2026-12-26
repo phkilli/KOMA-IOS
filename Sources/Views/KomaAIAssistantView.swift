@@ -31,6 +31,7 @@ struct KomaAIAssistantView: View {
             "Based on what I just watched",
             "Like my top-rated favorites",
             "Next Dubbed Binge",
+            "Worth a rewatch from my completed",
             "New Manhwa/Manga Pick"
         ]
     }
@@ -484,6 +485,8 @@ struct KomaAIAssistantView: View {
         isStreaming = true
 
         let configSnapshot = store.aiConfig
+        let allowsRewatch = focusedItem != nil || WatchedExclusionIndex.userPromptRequestsRewatch(text)
+        let exclusionSnapshot = store.buildWatchedExclusionIndex()
         let systemPrompt = KomaAIContextBuilder.buildSystemPrompt(
             library: store.library,
             watchHistory: store.watchHistory.sortedRecords,
@@ -514,17 +517,28 @@ struct KomaAIAssistantView: View {
                     }
                 )
 
+                let filteredTitles = allowsRewatch
+                    ? finalReply.recommendedTitles
+                    : finalReply.recommendedTitles.filter { !exclusionSnapshot.isTitleStringAlreadyWatched($0) }
+
                 if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
                     messages[idx] = KomaAIChatMessage(
                         id: placeholderId,
                         role: .assistant,
                         displayText: finalReply.displayText,
-                        recommendedTitles: finalReply.recommendedTitles,
+                        recommendedTitles: filteredTitles,
                         rawGeminiPartsJSON: finalReply.rawGeminiPartsJSON
                     )
                 }
-                if !finalReply.recommendedTitles.isEmpty {
-                    Task { await resolveRecommendedCards(for: finalReply.recommendedTitles) }
+                if !filteredTitles.isEmpty {
+                    Task {
+                        await resolveRecommendedCards(
+                            for: filteredTitles,
+                            messageId: placeholderId,
+                            allowsRewatch: allowsRewatch,
+                            exclusion: exclusionSnapshot
+                        )
+                    }
                 }
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
             } catch is CancellationError {
@@ -534,7 +548,9 @@ struct KomaAIAssistantView: View {
                     messages.remove(at: idx)
                 } else if let idx = messages.firstIndex(where: { $0.id == placeholderId }) {
                     let parsed = aiService.parseRecommendedTitles(from: messages[idx].displayText)
-                    messages[idx].recommendedTitles = parsed.titles
+                    messages[idx].recommendedTitles = allowsRewatch
+                        ? parsed.titles
+                        : parsed.titles.filter { !exclusionSnapshot.isTitleStringAlreadyWatched($0) }
                 }
             } catch {
                 if let idx = messages.firstIndex(where: { $0.id == placeholderId }),
@@ -547,12 +563,32 @@ struct KomaAIAssistantView: View {
         }
     }
 
-    private func resolveRecommendedCards(for titles: [String]) async {
-        for title in titles.prefix(6) {
-            if resolvedMediaByTitle[title] != nil { continue }
-            if let found = await store.findAniListTitleForAI(title) {
-                resolvedMediaByTitle[title] = found
+    private func resolveRecommendedCards(
+        for titles: [String],
+        messageId: UUID,
+        allowsRewatch: Bool,
+        exclusion: WatchedExclusionIndex
+    ) async {
+        for title in titles.prefix(8) {
+            if let cached = resolvedMediaByTitle[title] {
+                if !allowsRewatch && exclusion.isAlreadyWatched(cached) {
+                    removeExcludedTitleFromMessage(title, messageId: messageId)
+                }
+                continue
             }
+            if let found = await store.findAniListTitleForAI(title) {
+                if !allowsRewatch && exclusion.isAlreadyWatched(found) {
+                    removeExcludedTitleFromMessage(title, messageId: messageId)
+                } else {
+                    resolvedMediaByTitle[title] = found
+                }
+            }
+        }
+    }
+
+    private func removeExcludedTitleFromMessage(_ title: String, messageId: UUID) {
+        if let idx = messages.firstIndex(where: { $0.id == messageId }) {
+            messages[idx].recommendedTitles.removeAll { $0.caseInsensitiveCompare(title) == .orderedSame }
         }
     }
 

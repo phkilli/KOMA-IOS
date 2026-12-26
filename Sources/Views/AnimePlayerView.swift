@@ -48,6 +48,7 @@ struct AnimePlayerView: View {
 
     let context: AnimePlayerLaunchContext
 
+    @State private var activeItem: MediaItem
     @State private var episodes: [SeanimeEpisode]
     @State private var currentEpisodeNumber: Int
     @State private var selectedProvider: String
@@ -76,6 +77,7 @@ struct AnimePlayerView: View {
     @State private var showUnlockPill = false
     @State private var useFillGravity = false
     @State private var playbackRate: Float = 1.0
+    @State private var preBoostPlaybackRate: Float = 1.0
     @State private var isSpeedBoosted = false
     @State private var showSettingsSheet = false
 
@@ -107,11 +109,24 @@ struct AnimePlayerView: View {
     @State private var pipController: AVPictureInPictureController?
     @State private var externalAlertMessage: String?
 
-    // Up Next
+    // Up Next & Post-Series Watch Next
     @State private var showUpNext = false
     @State private var upNextDismissed = false
     @State private var upNextCountdown = 5
     @State private var upNextTimerTask: Task<Void, Never>?
+    @State private var showPostSeriesWatchNext = false
+    @State private var isLoadingPostSeriesRecs = false
+    @State private var hasLoadedPostSeriesRecs = false
+    @State private var postSeriesSequel: MediaItem? = nil
+    @State private var postSeriesRecommendations: [MediaItem] = []
+
+    // Offline Cache, Rolling Pre-Cache & Watch Time Tracking
+    @State private var isPlayingOfflineCache = false
+    @State private var didTriggerRollingPreCache = false
+    @State private var didTriggerPostWatchCleanup = false
+    @State private var cleanupPrompt: PendingCacheCleanupPrompt? = nil
+    @State private var watchTimeAccumulator: Double = 0
+    @State private var lastWatchTickWallClock: Date? = nil
 
     // Sync, Local Watch Memory & Observers
     @State private var syncedEpisodes: Set<Int> = []
@@ -138,6 +153,7 @@ struct AnimePlayerView: View {
 
     init(context: AnimePlayerLaunchContext) {
         self.context = context
+        _activeItem = State(initialValue: context.item)
         _episodes = State(initialValue: context.episodes)
         _currentEpisodeNumber = State(initialValue: context.initialEpisodeNumber)
         _selectedProvider = State(initialValue: context.initialProvider)
@@ -206,7 +222,7 @@ struct AnimePlayerView: View {
 
     private var hasNextEpisode: Bool {
         if let idx = currentEpisodeIndex { return idx + 1 < availableEpisodeNumbers.count }
-        if let total = context.item.totalCount { return currentEpisodeNumber < total }
+        if let total = activeItem.totalCount { return currentEpisodeNumber < total }
         return true
     }
 
@@ -232,8 +248,29 @@ struct AnimePlayerView: View {
         return skipIntervals.first(where: { t >= $0.startTime && t < ($0.endTime - 2.0) })
     }
 
-    private var loadTriggerKey: Int {
-        currentEpisodeNumber
+    private var cachedAheadCount: Int {
+        store.episodeCache.cachedAheadCount(
+            anilistId: activeItem.anilistId,
+            afterEpisode: currentEpisodeNumber,
+            isDub: activeAudioIsDub,
+            maxLookahead: max(store.episodeCache.episodesToCacheAhead, 3)
+        )
+    }
+
+    private var offlineHUDLabel: String? {
+        let ahead = cachedAheadCount
+        if isPlayingOfflineCache && ahead > 0 {
+            return "Offline Ready · Next \(ahead) Cached"
+        } else if isPlayingOfflineCache {
+            return "Offline Ready"
+        } else if ahead > 0 {
+            return "Next \(ahead) Cached"
+        }
+        return nil
+    }
+
+    private var loadTriggerKey: String {
+        "\(activeItem.id)-ep\(currentEpisodeNumber)"
     }
 
     var body: some View {
@@ -272,7 +309,7 @@ struct AnimePlayerView: View {
                 VStack {
                     HStack(spacing: 6) {
                         Image(systemName: "forward.fill")
-                        Text("2x Speed")
+                        Text("2x Speed >>")
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
@@ -308,15 +345,17 @@ struct AnimePlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            // Cumulative Double-Tap Seek Pill
-            if cumulativeSkipSeconds != 0 {
+            // Cumulative Double-Tap Seek Pill (Positioned DIRECTLY ABOVE Center Play/Pause Button)
+            if cumulativeSkipSeconds != 0 && !showPostSeriesWatchNext {
                 Text(cumulativeSkipSeconds > 0 ? "+\(cumulativeSkipSeconds)s" : "\(cumulativeSkipSeconds)s")
                     .font(.title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 9)
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.35), radius: 8)
+                    .offset(y: -70)
                     .transition(.scale.combined(with: .opacity))
                     .allowsHitTesting(false)
             }
@@ -471,10 +510,51 @@ struct AnimePlayerView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Up Next Card
-            if showUpNext && hasNextEpisode && !isLoading && errorMessage == nil {
+            // Up Next Card (Mid-Series) or Final-Episode Watch Next Pill
+            if showUpNext && hasNextEpisode && !isLoading && errorMessage == nil && !showPostSeriesWatchNext {
                 upNextCard
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if !hasNextEpisode && !showPostSeriesWatchNext && !isLoading && errorMessage == nil && duration > 30 && (duration - currentTime) <= 22 {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            openPostSeriesWatchNextScreen()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles.tv.fill")
+                                    .foregroundStyle(accentColor)
+                                Text("Series Finale · Watch Next")
+                                    .font(.caption.weight(.bold))
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(accentColor.opacity(0.75), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.4), radius: 10)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 18)
+                        .padding(.bottom, showHUD ? 124 : 26)
+                    }
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
+            // Non-Blocking Post-Watch Cache Cleanup Banner ("Ask Me" policy)
+            if let prompt = cleanupPrompt, !showPostSeriesWatchNext {
+                postWatchCleanupBanner(prompt)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Crunchyroll-Style Multi-Show "Watch Next" Post-Series End-Screen
+            if showPostSeriesWatchNext {
+                postSeriesWatchNextOverlay
+                    .transition(.opacity)
             }
         }
         .statusBarHidden(!showHUD || isScreenLocked)
@@ -488,7 +568,11 @@ struct AnimePlayerView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            endSpeedBoostIfNeeded()
             persistCurrentWatchPosition(force: true)
+            store.episodeCache.cancelAutoPreCache()
+            store.episodeCache.activePlaybackEpisodeId = nil
+            store.watchTime.flushNow()
             store.scheduleCloudSyncPush()
             streamLoadTask?.cancel()
             hudHideTask?.cancel()
@@ -496,6 +580,7 @@ struct AnimePlayerView: View {
             skipOverlayTask?.cancel()
             resumeToastTask?.cancel()
             cleanupPlayer()
+            store.episodeCache.flushDeferredAutoDeletes()
             OrientationManager.shared.lockPortrait()
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -503,7 +588,10 @@ struct AnimePlayerView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
             } else if newPhase == .background || newPhase == .inactive {
                 UIApplication.shared.isIdleTimerDisabled = false
+                endSpeedBoostIfNeeded()
+                lastWatchTickWallClock = nil
                 persistCurrentWatchPosition(force: true)
+                store.watchTime.flushNow()
             }
         }
         .task(id: loadTriggerKey) {
@@ -567,134 +655,120 @@ struct AnimePlayerView: View {
         }
     }
 
-    // MARK: - Gesture Layer
+    // MARK: - Gesture Layer (UIKit Recognizer Bridge — Guaranteed 2x Speed Release)
     private var gestureLayer: some View {
-        GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            let h = max(geo.size.height, 1)
-
-            ZStack {
-                if isScreenLocked {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showUnlockPill.toggle()
+        ZStack {
+            if showPostSeriesWatchNext {
+                EmptyView()
+            } else if isScreenLocked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showUnlockPill.toggle()
+                        }
+                    }
+            } else {
+                PlayerProGestureSurface(
+                    onSingleTap: {
+                        toggleHUD()
+                    },
+                    onDoubleTapSeek: { deltaSeconds in
+                        performCumulativeSeek(deltaSeconds)
+                    },
+                    onSpeedBoostChanged: { active in
+                        if active {
+                            beginSpeedBoost()
+                        } else {
+                            endSpeedBoostIfNeeded()
+                        }
+                    },
+                    onPanBegan: { startX, width, isHorizontal in
+                        if isSpeedBoosted { return }
+                        if isHorizontal {
+                            gestureDragMode = .seek
+                            dragStartTime = currentTime
+                            isScrubbing = true
+                            hudHideTask?.cancel()
+                        } else if startX < width * 0.5 {
+                            gestureDragMode = .brightness
+                            brightnessLevel = UIScreen.main.brightness
+                            showBrightnessHUD = true
+                        } else {
+                            gestureDragMode = .volume
+                            volumeLevel = AVAudioSession.sharedInstance().outputVolume
+                            showVolumeHUD = true
+                        }
+                    },
+                    onPanChanged: { translationX, translationY, width, height in
+                        guard !isSpeedBoosted else { return }
+                        let safeW = max(width, 1)
+                        let safeH = max(height, 1)
+                        switch gestureDragMode {
+                        case .seek:
+                            let delta = Double(translationX / safeW) * 180.0
+                            let target = min(max(0, dragStartTime + delta), max(duration, 1))
+                            horizontalSeekDelta = target - dragStartTime
+                            scrubTime = target
+                        case .brightness:
+                            let delta = -translationY / (safeH * 0.65)
+                            let next = min(max(0.05, brightnessLevel + delta * 0.12), 1.0)
+                            brightnessLevel = next
+                            UIScreen.main.brightness = next
+                        case .volume:
+                            let delta = Float(-translationY / (safeH * 0.65))
+                            let next = min(max(0.0, volumeLevel + delta * 0.12), 1.0)
+                            volumeLevel = next
+                            volumeSetTrigger = next
+                        case .none:
+                            break
+                        }
+                    },
+                    onPanEnded: {
+                        if gestureDragMode == .seek {
+                            isScrubbing = false
+                            seekTo(seconds: scrubTime)
+                            resetHUDTimer()
+                        }
+                        gestureDragMode = nil
+                        showBrightnessHUD = false
+                        showVolumeHUD = false
+                    },
+                    onPinchEnded: { scale in
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            if scale > 1.08 {
+                                useFillGravity = true
+                            } else if scale < 0.92 {
+                                useFillGravity = false
                             }
                         }
-                } else {
-                    HStack(spacing: 0) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(width: w * 0.32)
-                            .onTapGesture(count: 2) {
-                                performCumulativeSeek(-10)
-                            }
-                            .onTapGesture {
-                                toggleHUD()
-                            }
-
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(width: w * 0.36)
-                            .onTapGesture {
-                                toggleHUD()
-                            }
-
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(width: w * 0.32)
-                            .onTapGesture(count: 2) {
-                                performCumulativeSeek(10)
-                            }
-                            .onTapGesture {
-                                toggleHUD()
-                            }
                     }
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.35)
-                            .onEnded { _ in
-                                guard isPlaying else { return }
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    isSpeedBoosted = true
-                                }
-                                player?.rate = 2.0
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 14)
-                            .onChanged { value in
-                                if isSpeedBoosted { return }
-                                if gestureDragMode == nil {
-                                    let dx = abs(value.translation.width)
-                                    let dy = abs(value.translation.height)
-                                    if dx > dy {
-                                        gestureDragMode = .seek
-                                        dragStartTime = currentTime
-                                        isScrubbing = true
-                                        hudHideTask?.cancel()
-                                    } else if value.startLocation.x < w * 0.5 {
-                                        gestureDragMode = .brightness
-                                        brightnessLevel = UIScreen.main.brightness
-                                        showBrightnessHUD = true
-                                    } else {
-                                        gestureDragMode = .volume
-                                        volumeLevel = AVAudioSession.sharedInstance().outputVolume
-                                        showVolumeHUD = true
-                                    }
-                                }
-
-                                switch gestureDragMode {
-                                case .seek:
-                                    let delta = Double(value.translation.width / w) * 180.0
-                                    let target = min(max(0, dragStartTime + delta), max(duration, 1))
-                                    horizontalSeekDelta = target - dragStartTime
-                                    scrubTime = target
-                                case .brightness:
-                                    let delta = -value.translation.height / (h * 0.65)
-                                    let next = min(max(0.05, brightnessLevel + delta * 0.12), 1.0)
-                                    brightnessLevel = next
-                                    UIScreen.main.brightness = next
-                                case .volume:
-                                    let delta = Float(-value.translation.height / (h * 0.65))
-                                    let next = min(max(0.0, volumeLevel + delta * 0.12), 1.0)
-                                    volumeLevel = next
-                                    volumeSetTrigger = next
-                                case .none:
-                                    break
-                                }
-                            }
-                            .onEnded { _ in
-                                if isSpeedBoosted {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        isSpeedBoosted = false
-                                    }
-                                    if isPlaying {
-                                        player?.rate = playbackRate
-                                    }
-                                }
-                                if gestureDragMode == .seek {
-                                    isScrubbing = false
-                                    seekTo(seconds: scrubTime)
-                                    resetHUDTimer()
-                                }
-                                gestureDragMode = nil
-                                showBrightnessHUD = false
-                                showVolumeHUD = false
-                            }
-                    )
-                    .simultaneousGesture(
-                        MagnificationGesture()
-                            .onEnded { scale in
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                    useFillGravity = scale > 1.08
-                                }
-                            }
-                    )
-                }
+                )
             }
         }
         .ignoresSafeArea()
+    }
+
+    private func beginSpeedBoost() {
+        guard isPlaying, !isLoading, errorMessage == nil, !isScreenLocked else { return }
+        if !isSpeedBoosted {
+            preBoostPlaybackRate = playbackRate
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeInOut(duration: 0.14)) {
+            isSpeedBoosted = true
+        }
+        player?.rate = 2.0
+    }
+
+    private func endSpeedBoostIfNeeded() {
+        guard isSpeedBoosted else { return }
+        withAnimation(.easeInOut(duration: 0.14)) {
+            isSpeedBoosted = false
+        }
+        if isPlaying {
+            player?.rate = preBoostPlaybackRate
+        }
     }
 
     // MARK: - Frosted Cinema HUD
@@ -716,7 +790,7 @@ struct AnimePlayerView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(context.item.title)
+                    Text(activeItem.title)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -757,6 +831,21 @@ struct AnimePlayerView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(switchingBannerText != nil)
+
+                        if let offlineLabel = offlineHUDLabel {
+                            HStack(spacing: 3) {
+                                Image(systemName: isPlayingOfflineCache ? "checkmark.icloud.fill" : "arrow.down.circle.fill")
+                                    .font(.system(size: 8, weight: .bold))
+                                Text(offlineLabel)
+                                    .lineLimit(1)
+                            }
+                            .font(.system(size: 9, weight: .heavy))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.26), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.green.opacity(0.65), lineWidth: 0.6))
+                            .foregroundStyle(.white)
+                        }
                     }
                 }
 
@@ -796,6 +885,7 @@ struct AnimePlayerView: View {
 
                 // Screen Lock
                 Button {
+                    endSpeedBoostIfNeeded()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isScreenLocked = true
                         showUnlockPill = true
@@ -1237,16 +1327,22 @@ struct AnimePlayerView: View {
 
     private func loadSources() async {
         cleanupPlayer()
+        store.episodeCache.flushDeferredAutoDeletes()
         isLoading = true
         isBuffering = true
         errorMessage = nil
         showUpNext = false
         upNextDismissed = false
+        showPostSeriesWatchNext = false
+        isPlayingOfflineCache = false
+        didTriggerRollingPreCache = false
+        didTriggerPostWatchCleanup = false
+        cleanupPrompt = nil
         upNextTimerTask?.cancel()
         subtitleCues = []
         skipIntervals = []
 
-        if let malId = context.item.malId {
+        if let malId = activeItem.malId {
             let ep = currentEpisodeNumber
             Task {
                 let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
@@ -1254,6 +1350,47 @@ struct AnimePlayerView: View {
                     skipIntervals = fetched
                 }
             }
+        }
+
+        // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback even if internet/Tailscale is offline!
+        if let offline = store.episodeCache.prepareOfflinePlayback(
+            anilistId: activeItem.anilistId,
+            episodeNumber: currentEpisodeNumber,
+            preferredDub: isDub,
+            allowFallbackAudio: true
+        ) {
+            isPlayingOfflineCache = true
+            activeAudioIsDub = offline.record.isDub
+            isDub = offline.record.isDub
+            activeProviderName = offline.record.providerName.isEmpty ? "Offline" : offline.record.providerName
+            if !offline.record.providerId.isEmpty {
+                selectedProvider = offline.record.providerId
+            }
+
+            if episodes.isEmpty, let alId = activeItem.anilistId {
+                let cachedEps = store.episodeCache.records.values
+                    .filter { $0.anilistId == alId }
+                    .sorted { $0.episodeNumber < $1.episodeNumber }
+                    .map { rec in
+                        SeanimeEpisode(number: rec.episodeNumber, title: rec.episodeTitle, image: nil, description: nil)
+                    }
+                if !cachedEps.isEmpty {
+                    episodes = cachedEps
+                }
+            }
+
+            let localSource = SeanimeVideoSource(
+                server: offline.record.isPinnedDownload ? "Offline Download" : "Smart Cache",
+                url: offline.playbackURL.absoluteString,
+                quality: offline.record.formattedSize,
+                type: offline.record.isHLS ? "m3u8" : "mp4",
+                headers: nil,
+                subtitles: offline.subtitleTracks
+            )
+            sources = [localSource]
+            isLoading = false
+            selectSource(localSource)
+            return
         }
 
         if let directMod = activeDirectModule {
@@ -1264,11 +1401,11 @@ struct AnimePlayerView: View {
                 } else {
                     let hits = await store.searchDirectModules(
                         modules: [directMod],
-                        query: context.item.title,
-                        alternativeQueries: [context.item.subtitle].compactMap { $0 }
+                        query: activeItem.title,
+                        alternativeQueries: [activeItem.subtitle].compactMap { $0 }
                     )
                     guard let best = hits.first else {
-                        throw JSExtensionError.invalidReturnValue("No match found in \(directMod.name) for \"\(context.item.title)\".", logs: [])
+                        throw JSExtensionError.invalidReturnValue("No match found in \(directMod.name) for \"\(activeItem.title)\".", logs: [])
                     }
                     resolvedMediaId = best.result.id
                     activeDirectMediaId = resolvedMediaId
@@ -1324,7 +1461,7 @@ struct AnimePlayerView: View {
             return
         }
 
-        guard let mediaId = context.item.anilistId else {
+        guard let mediaId = activeItem.anilistId else {
             isLoading = false
             errorMessage = "Missing AniList ID for this anime."
             return
@@ -1391,7 +1528,7 @@ struct AnimePlayerView: View {
             let capturedTime = currentTime
             streamLoadTask?.cancel()
             isDub = targetDub
-            store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: directMod.id)
+            store.watchHistory.setPreferredAudio(item: activeItem, isDub: targetDub, provider: directMod.id)
             withAnimation(.easeInOut(duration: 0.2)) {
                 switchingBannerText = targetDub ? "Switching to Dub..." : "Switching to Sub..."
             }
@@ -1423,7 +1560,7 @@ struct AnimePlayerView: View {
                 } catch {
                     isDub = previousDub
                     activeAudioIsDub = previousDub
-                    store.watchHistory.setPreferredAudio(item: context.item, isDub: previousDub, provider: directMod.id)
+                    store.watchHistory.setPreferredAudio(item: activeItem, isDub: previousDub, provider: directMod.id)
                     withAnimation(.easeOut(duration: 0.2)) {
                         switchingBannerText = nil
                     }
@@ -1433,7 +1570,7 @@ struct AnimePlayerView: View {
             return
         }
 
-        guard let mediaId = context.item.anilistId else { return }
+        guard let mediaId = activeItem.anilistId else { return }
         let previousDub = activeAudioIsDub
         let previousProvider = selectedProvider
         let previousProviderName = activeProviderName
@@ -1441,7 +1578,7 @@ struct AnimePlayerView: View {
 
         streamLoadTask?.cancel()
         isDub = targetDub
-        store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: selectedProvider)
+        store.watchHistory.setPreferredAudio(item: activeItem, isDub: targetDub, provider: selectedProvider)
         withAnimation(.easeInOut(duration: 0.2)) {
             switchingBannerText = targetDub ? "Switching to Dub..." : "Switching to Sub..."
         }
@@ -1473,7 +1610,7 @@ struct AnimePlayerView: View {
                 activeProviderName = resolved.providerName
                 activeAudioIsDub = targetDub
                 sources = resolved.sources.videoSources
-                store.watchHistory.setPreferredAudio(item: context.item, isDub: targetDub, provider: resolved.providerId)
+                store.watchHistory.setPreferredAudio(item: activeItem, isDub: targetDub, provider: resolved.providerId)
 
                 selectSource(
                     preferred,
@@ -1496,7 +1633,7 @@ struct AnimePlayerView: View {
                 selectedProvider = previousProvider
                 activeProviderName = previousProviderName
                 activeAudioIsDub = previousDub
-                store.watchHistory.setPreferredAudio(item: context.item, isDub: previousDub, provider: previousProvider)
+                store.watchHistory.setPreferredAudio(item: activeItem, isDub: previousDub, provider: previousProvider)
                 withAnimation(.easeOut(duration: 0.2)) {
                     switchingBannerText = nil
                 }
@@ -1525,8 +1662,8 @@ struct AnimePlayerView: View {
                 do {
                     let hits = await store.searchDirectModules(
                         modules: [directMod],
-                        query: context.item.title,
-                        alternativeQueries: [context.item.subtitle].compactMap { $0 }
+                        query: activeItem.title,
+                        alternativeQueries: [activeItem.subtitle].compactMap { $0 }
                     )
                     guard let best = hits.first else {
                         throw JSExtensionError.invalidReturnValue("No match in \(directMod.name).", logs: [])
@@ -1556,7 +1693,7 @@ struct AnimePlayerView: View {
                     activeAudioIsDub = effectiveDub
                     isDub = effectiveDub
                     sources = mapped
-                    store.watchHistory.setPreferredAudio(item: context.item, isDub: effectiveDub, provider: directMod.id)
+                    store.watchHistory.setPreferredAudio(item: activeItem, isDub: effectiveDub, provider: directMod.id)
 
                     selectSource(
                         preferred,
@@ -1584,7 +1721,7 @@ struct AnimePlayerView: View {
             return
         }
 
-        guard let mediaId = context.item.anilistId else { return }
+        guard let mediaId = activeItem.anilistId else { return }
         let previousProvider = selectedProvider
         let previousProviderName = activeProviderName
         let previousDirectMod = activeDirectModule
@@ -1624,7 +1761,7 @@ struct AnimePlayerView: View {
                 selectedProvider = resolved.providerId
                 activeProviderName = resolved.providerName
                 sources = resolved.sources.videoSources
-                store.watchHistory.setPreferredAudio(item: context.item, isDub: activeAudioIsDub, provider: resolved.providerId)
+                store.watchHistory.setPreferredAudio(item: activeItem, isDub: activeAudioIsDub, provider: resolved.providerId)
 
                 selectSource(
                     preferred,
@@ -1692,7 +1829,7 @@ struct AnimePlayerView: View {
             suppressResumeToastOnce = true
         } else {
             pendingResumeSeconds = store.watchHistory
-                .record(for: context.item.anilistId)?
+                .record(for: activeItem.anilistId)?
                 .resumablePosition(for: currentEpisodeNumber)
             suppressResumeToastOnce = false
         }
@@ -1708,7 +1845,7 @@ struct AnimePlayerView: View {
 
         // Immediately record episode start locally (even if not on AniList or closed early)
         store.watchHistory.recordEpisodeStart(
-            item: context.item,
+            item: activeItem,
             episodeNumber: currentEpisodeNumber,
             episodeTitle: currentEpisodeTitle,
             isDub: activeAudioIsDub,
@@ -1724,7 +1861,7 @@ struct AnimePlayerView: View {
 
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 12
+        playerItem.preferredForwardBufferDuration = 120
 
         if isSeamlessSwitch, let existingPlayer = player {
             existingPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -1830,9 +1967,61 @@ struct AnimePlayerView: View {
                     }
                 }
                 persistCurrentWatchPosition(force: false)
+
+                // Active Anime Watch Time Tracking (only while actively playing, not paused/buffering/scrubbing)
+                let pipActive = pipController?.isPictureInPictureActive == true
+                let activelyPlaying = avPlayer.timeControlStatus == .playing
+                    && avPlayer.rate > 0
+                    && !isBuffering
+                    && !isScrubbing
+                    && (scenePhase == .active || pipActive)
+                if activelyPlaying {
+                    let now = Date()
+                    if let prev = lastWatchTickWallClock {
+                        let delta = now.timeIntervalSince(prev)
+                        if delta > 0 && delta <= 1.6 {
+                            watchTimeAccumulator += delta
+                            if watchTimeAccumulator >= 1.0 {
+                                let wholeSeconds = Int(watchTimeAccumulator)
+                                watchTimeAccumulator -= Double(wholeSeconds)
+                                store.watchTime.recordAnimeActiveSecond(count: wholeSeconds)
+                            }
+                        }
+                    }
+                    lastWatchTickWallClock = now
+                } else {
+                    lastWatchTickWallClock = nil
+                }
+
+                // Trigger rolling pre-cache ONLY after >= 30% watched of current episode
+                if !didTriggerRollingPreCache && duration > 30 && (currentTime / duration) >= 0.30 {
+                    didTriggerRollingPreCache = true
+                    let resolver = store.makeEpisodeStreamResolver(
+                        for: activeItem,
+                        preferredProvider: selectedProvider,
+                        isDub: activeAudioIsDub,
+                        directModule: activeDirectModule
+                    )
+                    store.episodeCache.triggerRollingPreCacheIfEligible(
+                        item: activeItem,
+                        currentEpisodeNumber: currentEpisodeNumber,
+                        availableEpisodeNumbers: availableEpisodeNumbers,
+                        isDub: activeAudioIsDub,
+                        streamResolver: resolver
+                    )
+                }
+
                 if duration > 10 && (currentTime / duration) >= 0.85 {
                     markCurrentEpisodeComplete()
+                    if !hasNextEpisode && !hasLoadedPostSeriesRecs && !isLoadingPostSeriesRecs {
+                        preloadPostSeriesRecommendations()
+                    }
                 }
+
+                if !didTriggerPostWatchCleanup && duration > 10 && (currentTime / duration) >= 0.90 {
+                    triggerPostWatchCleanupCheck()
+                }
+
                 if duration > 30 && (duration - currentTime) <= 30 && hasNextEpisode && !upNextDismissed && !showUpNext {
                     triggerUpNextCountdown()
                 }
@@ -1845,9 +2034,16 @@ struct AnimePlayerView: View {
             queue: .main
         ) { _ in
             Task { @MainActor in
+                endSpeedBoostIfNeeded()
+                lastWatchTickWallClock = nil
                 markCurrentEpisodeComplete()
+                if !didTriggerPostWatchCleanup {
+                    triggerPostWatchCleanupCheck()
+                }
                 if hasNextEpisode && !upNextDismissed {
                     triggerUpNextCountdown()
+                } else if !hasNextEpisode {
+                    openPostSeriesWatchNextScreen()
                 }
             }
         }
@@ -1869,6 +2065,8 @@ struct AnimePlayerView: View {
     }
 
     private func cleanupPlayer() {
+        endSpeedBoostIfNeeded()
+        lastWatchTickWallClock = nil
         persistCurrentWatchPosition(force: true)
         loadedPlayerEpisodeNumber = nil
         detachItemObservers()
@@ -1881,9 +2079,12 @@ struct AnimePlayerView: View {
     private func togglePlayPause() {
         guard let player else { return }
         if isPlaying {
+            endSpeedBoostIfNeeded()
             player.pause()
             isPlaying = false
+            lastWatchTickWallClock = nil
             persistCurrentWatchPosition(force: true)
+            store.watchTime.flushNow()
         } else {
             player.play()
             player.rate = isSpeedBoosted ? 2.0 : playbackRate
@@ -1896,13 +2097,13 @@ struct AnimePlayerView: View {
         let target = max(0, min(max(duration, currentTime + Double(delta)), currentTime + Double(delta)))
         seekTo(seconds: target)
         skipOverlayTask?.cancel()
-        withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
             cumulativeSkipSeconds += delta
         }
         skipOverlayTask = Task {
-            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            try? await Task.sleep(nanoseconds: 800_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(.easeOut(duration: 0.22)) {
                 cumulativeSkipSeconds = 0
             }
         }
@@ -1940,7 +2141,7 @@ struct AnimePlayerView: View {
         lastWatchSaveAt = now
         let epTitle = episodes.first(where: { $0.number == activeEp })?.title
         store.watchHistory.updatePlaybackPosition(
-            item: context.item,
+            item: activeItem,
             episodeNumber: activeEp,
             episodeTitle: epTitle,
             positionSeconds: currentTime,
@@ -1949,7 +2150,7 @@ struct AnimePlayerView: View {
             provider: selectedProvider
         )
         store.sourceMappings.updateAnimePlaybackProgress(
-            for: context.item,
+            for: activeItem,
             episodeNumber: activeEp,
             positionSeconds: currentTime
         )
@@ -1977,7 +2178,7 @@ struct AnimePlayerView: View {
         let cm = CMTime(seconds: 0, preferredTimescale: 600)
         player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = 0
-        if let alId = context.item.anilistId {
+        if let alId = activeItem.anilistId {
             store.watchHistory.resetTimestamp(anilistId: alId, episodeNumber: currentEpisodeNumber)
         }
     }
@@ -2082,7 +2283,7 @@ struct AnimePlayerView: View {
         )
         if opened {
             store.pendingExternalMark = ExternalPlaybackPendingMark(
-                item: context.item,
+                item: activeItem,
                 episodeNumber: currentEpisodeNumber,
                 playerName: target.rawValue
             )
@@ -2098,7 +2299,7 @@ struct AnimePlayerView: View {
         syncedEpisodes.insert(currentEpisodeNumber)
         let epNum = currentEpisodeNumber
         store.watchHistory.markEpisodeCompleted(
-            item: context.item,
+            item: activeItem,
             episodeNumber: epNum,
             episodeTitle: currentEpisodeTitle,
             durationSeconds: duration,
@@ -2106,8 +2307,433 @@ struct AnimePlayerView: View {
             provider: selectedProvider
         )
         Task {
-            await store.completeAnimeEpisode(item: context.item, episodeNumber: epNum)
+            await store.completeAnimeEpisode(item: activeItem, episodeNumber: epNum)
         }
+    }
+
+    private func triggerPostWatchCleanupCheck() {
+        didTriggerPostWatchCleanup = true
+        if let prompt = store.episodeCache.handleEpisodeWatchedThreshold(
+            anilistId: activeItem.anilistId,
+            episodeNumber: currentEpisodeNumber,
+            isDub: activeAudioIsDub
+        ) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                cleanupPrompt = prompt
+            }
+        }
+    }
+
+    private func postWatchCleanupBanner(_ prompt: PendingCacheCleanupPrompt) -> some View {
+        VStack {
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.badge.checkmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accentColor)
+
+                Text("Finished Ep \(prompt.record.episodeNumber) — Delete \(prompt.record.formattedSize)?")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Button("Delete") {
+                    let recId = prompt.record.id
+                    let epNum = prompt.record.episodeNumber
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        cleanupPrompt = nil
+                    }
+                    if isPlayingOfflineCache && loadedPlayerEpisodeNumber == epNum && isPlaying {
+                        cleanupPlayer()
+                    }
+                    store.episodeCache.deleteCachedEpisode(id: recId)
+                    store.showToast("Deleted cached Ep \(epNum)")
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.red.opacity(0.85), in: Capsule())
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+
+                Button("Keep") {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        cleanupPrompt = nil
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.18), in: Capsule())
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+            .shadow(color: .black.opacity(0.4), radius: 10)
+            .padding(.top, showHUD ? 68 : 20)
+
+            Spacer()
+        }
+    }
+
+    // MARK: - Post-Series Multi-Show "Watch Next" Screen
+
+    private func preloadPostSeriesRecommendations() {
+        guard !isLoadingPostSeriesRecs else { return }
+        isLoadingPostSeriesRecs = true
+        let finishedItem = activeItem
+        Task {
+            let result = await store.fetchPostSeriesWatchNextRecommendations(for: finishedItem)
+            if finishedItem.id == activeItem.id {
+                postSeriesSequel = result.sequel
+                postSeriesRecommendations = result.recommendations
+                hasLoadedPostSeriesRecs = true
+            }
+            isLoadingPostSeriesRecs = false
+        }
+    }
+
+    private func openPostSeriesWatchNextScreen() {
+        endSpeedBoostIfNeeded()
+        player?.pause()
+        isPlaying = false
+        lastWatchTickWallClock = nil
+        hudHideTask?.cancel()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+            showPostSeriesWatchNext = true
+        }
+        if !hasLoadedPostSeriesRecs && !isLoadingPostSeriesRecs {
+            preloadPostSeriesRecommendations()
+        }
+    }
+
+    private func startWatchingNewShow(_ target: MediaItem) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        cleanupPlayer()
+        store.episodeCache.cancelAutoPreCache()
+        store.episodeCache.flushDeferredAutoDeletes()
+
+        showPostSeriesWatchNext = false
+        hasLoadedPostSeriesRecs = false
+        postSeriesSequel = nil
+        postSeriesRecommendations = []
+        syncedEpisodes = []
+        episodes = []
+        directEpisodes = []
+        activeDirectMediaId = nil
+
+        if let pinned = store.sourceMappings.animeMapping(for: target) {
+            isDub = pinned.preferDub
+            activeAudioIsDub = pinned.preferDub
+            selectedProvider = pinned.providerId
+        } else if let saved = store.watchHistory.record(for: target.anilistId) {
+            isDub = saved.prefersDub
+            activeAudioIsDub = saved.prefersDub
+            if let prov = saved.preferredProvider, !prov.isEmpty {
+                selectedProvider = prov
+            }
+        }
+
+        activeItem = target
+        currentEpisodeNumber = 1
+    }
+
+    private var postSeriesWatchNextOverlay: some View {
+        GeometryReader { geo in
+            let isPad = KomaLayout.isPad
+            let minColWidth: CGFloat = isPad ? 176 : (geo.size.width > geo.size.height ? 156 : 150)
+            let columns = [GridItem(.adaptive(minimum: minColWidth, maximum: 235), spacing: 14)]
+
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Color.black.opacity(0.68))
+                    .ignoresSafeArea()
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        // Header Bar
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .foregroundStyle(accentColor)
+                                    Text("YOU FINISHED \(activeItem.title.uppercased())")
+                                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                                        .tracking(0.6)
+                                        .foregroundStyle(accentColor)
+                                        .lineLimit(1)
+                                }
+                                Text("More Like \(activeItem.title)")
+                                    .font(.system(size: isPad ? 28 : 22, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                            }
+
+                            Spacer()
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.22)) {
+                                        showPostSeriesWatchNext = false
+                                    }
+                                    seekTo(seconds: 0)
+                                    player?.play()
+                                    player?.rate = playbackRate
+                                    isPlaying = true
+                                } label: {
+                                    Label("Replay", systemImage: "arrow.counterclockwise")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
+                                        .background(Color.white.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    persistCurrentWatchPosition(force: true)
+                                    cleanupPlayer()
+                                    dismiss()
+                                } label: {
+                                    Label("Back to Details", systemImage: "xmark")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(Color.white.opacity(0.22), in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // Featured Sequel / Next Season Banner
+                        if let sequel = postSeriesSequel {
+                            featuredSequelCard(sequel)
+                        }
+
+                        // Multi-Show Recommendations Grid (8-12+ Unseen Anime)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("Watch Next")
+                                    .font(.title3.weight(.bold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Text("Excludes already-watched titles")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.6))
+                            }
+
+                            if isLoadingPostSeriesRecs && postSeriesRecommendations.isEmpty {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                        .tint(.white)
+                                    Text("Curating your next anime lineup...")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.78))
+                                }
+                                .padding(.vertical, 28)
+                                .frame(maxWidth: .infinity)
+                            } else if postSeriesRecommendations.isEmpty {
+                                Text("No additional recommendations available right now.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.7))
+                                    .padding(.vertical, 20)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 16) {
+                                    ForEach(postSeriesRecommendations) { rec in
+                                        watchNextRecommendationCard(rec)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, isPad ? 32 : 18)
+                    .padding(.top, isPad ? 28 : 18)
+                    .padding(.bottom, 40)
+                }
+            }
+        }
+    }
+
+    private func featuredSequelCard(_ sequel: MediaItem) -> some View {
+        let isBookmarked = store.isSaved(sequel)
+        let hasDub = store.hasEnglishDub(sequel)
+        return HStack(spacing: 16) {
+            PosterImage(urlString: sequel.coverURL, cornerRadius: 12)
+                .frame(width: 92, height: 130)
+                .clipped()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("UP NEXT · SEQUEL")
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accentColor, in: Capsule())
+                        .foregroundStyle(.white)
+
+                    if hasDub {
+                        Text("DUB")
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                Text(sequel.title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                HStack(spacing: 8) {
+                    if let avg = sequel.averageScore, avg > 0 {
+                        Label("\(avg)%", systemImage: "star.fill")
+                            .foregroundStyle(.yellow)
+                    }
+                    if let eps = sequel.totalCount, eps > 0 {
+                        Text("\(eps) eps")
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    if let yr = sequel.year {
+                        Text("\(yr)")
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                }
+                .font(.caption.weight(.semibold).monospacedDigit())
+
+                HStack(spacing: 10) {
+                    Button {
+                        startWatchingNewShow(sequel)
+                    } label: {
+                        Label("Start Watching E1", systemImage: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(store.selectedTheme.accentGradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleSaved(sequel)
+                    } label: {
+                        Label(isBookmarked ? "Saved" : "Watch Later", systemImage: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.16), in: Capsule())
+                            .foregroundStyle(isBookmarked ? accentColor : .white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.55), lineWidth: 1)
+        )
+    }
+
+    private func watchNextRecommendationCard(_ rec: MediaItem) -> some View {
+        let isBookmarked = store.isSaved(rec)
+        let hasDub = store.hasEnglishDub(rec)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .top) {
+                PosterImage(urlString: rec.coverURL, cornerRadius: 12)
+                    .frame(height: 205)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                HStack {
+                    Text(hasDub ? "SUB · DUB" : "SUB")
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .foregroundStyle(.white)
+
+                    Spacer()
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleSaved(rec)
+                    } label: {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 30, height: 30)
+                            .background(Color.black.opacity(0.72), in: Circle())
+                            .foregroundStyle(isBookmarked ? accentColor : .white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(8)
+            }
+
+            Text(rec.title)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .frame(height: 32, alignment: .topLeading)
+
+            HStack(spacing: 6) {
+                if let avg = rec.averageScore, avg > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.yellow)
+                        Text("\(avg)%")
+                    }
+                }
+                if let eps = rec.totalCount, eps > 0 {
+                    Text("· \(eps) eps")
+                } else {
+                    Text("· Anime")
+                }
+            }
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.72))
+            .lineLimit(1)
+
+            Button {
+                startWatchingNewShow(rec)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Start Watching E1")
+                        .font(.caption2.weight(.bold))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
+                )
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+        )
     }
 
     private func goToPreviousEpisode() {
@@ -2187,6 +2813,156 @@ private struct PlayerLayerView: UIViewRepresentable {
 
     final class Coordinator {
         var pipController: AVPictureInPictureController?
+    }
+}
+
+// MARK: - UIKit Pro Gesture Surface (Guaranteed Long-Press 2x Release on Ended/Cancelled/Failed)
+
+private struct PlayerProGestureSurface: UIViewRepresentable {
+    let onSingleTap: () -> Void
+    let onDoubleTapSeek: (Int) -> Void
+    let onSpeedBoostChanged: (Bool) -> Void
+    let onPanBegan: (_ startX: CGFloat, _ width: CGFloat, _ isHorizontal: Bool) -> Void
+    let onPanChanged: (_ translationX: CGFloat, _ translationY: CGFloat, _ width: CGFloat, _ height: CGFloat) -> Void
+    let onPanEnded: () -> Void
+    let onPinchEnded: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 28
+        longPress.cancelsTouchesInView = false
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = context.coordinator
+
+        context.coordinator.longPressRecognizer = longPress
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PlayerProGestureSurface
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        private var panStartX: CGFloat = 0
+        private var panLockedAxis = false
+
+        init(parent: PlayerProGestureSurface) {
+            self.parent = parent
+        }
+
+        @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            parent.onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended, let v = gr.view else { return }
+            let x = gr.location(in: v).x
+            let w = max(v.bounds.width, 1)
+            if x < w * 0.36 {
+                parent.onDoubleTapSeek(-10)
+            } else if x > w * 0.64 {
+                parent.onDoubleTapSeek(10)
+            } else {
+                parent.onSingleTap()
+            }
+        }
+
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            switch gr.state {
+            case .began:
+                parent.onSpeedBoostChanged(true)
+            case .ended, .cancelled, .failed:
+                parent.onSpeedBoostChanged(false)
+            default:
+                break
+            }
+        }
+
+        @objc func handlePan(_ gr: UIPanGestureRecognizer) {
+            guard let v = gr.view else { return }
+            let w = max(v.bounds.width, 1)
+            let h = max(v.bounds.height, 1)
+            let t = gr.translation(in: v)
+
+            switch gr.state {
+            case .began:
+                panStartX = gr.location(in: v).x
+                panLockedAxis = false
+            case .changed:
+                if let lp = longPressRecognizer, (lp.state == .began || lp.state == .changed) {
+                    return
+                }
+                if !panLockedAxis {
+                    if hypot(t.x, t.y) < 12 { return }
+                    panLockedAxis = true
+                    let isHorizontal = abs(t.x) > abs(t.y)
+                    parent.onPanBegan(panStartX, w, isHorizontal)
+                }
+                parent.onPanChanged(t.x, t.y, w, h)
+            case .ended, .cancelled, .failed:
+                if panLockedAxis {
+                    parent.onPanEnded()
+                }
+                panLockedAxis = false
+            default:
+                break
+            }
+        }
+
+        @objc func handlePinch(_ gr: UIPinchGestureRecognizer) {
+            if gr.state == .ended {
+                parent.onPinchEnded(gr.scale)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer is UIPanGestureRecognizer,
+               let lp = longPressRecognizer,
+               (lp.state == .began || lp.state == .changed) {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            if (gestureRecognizer is UILongPressGestureRecognizer && otherGestureRecognizer is UITapGestureRecognizer)
+                || (gestureRecognizer is UITapGestureRecognizer && otherGestureRecognizer is UILongPressGestureRecognizer) {
+                return false
+            }
+            return true
+        }
     }
 }
 

@@ -20,6 +20,7 @@ struct KomaSyncPayload: Codable, Sendable {
     var enabledDirectModuleIds: [String]? = nil
     var sourceMappings: SourceMappingsSnapshot? = nil
     var savedForLater: [SavedMediaItem]? = nil
+    var watchTime: WatchTimeSyncPayload? = nil
 }
 
 enum CloudSyncError: LocalizedError {
