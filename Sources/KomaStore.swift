@@ -2572,7 +2572,7 @@ final class KomaStore: ObservableObject {
         let excludedIds = sourceMappings.excludedSeanimeProviderIds
         let seanimeSvc = seanime
         let jsSvc = jsRuntime
-        let enabledDirectMods = directRepos.enabledModules(for: .anime, includeNsfw: showNSFWContent)
+        let enabledDirectMods = directRepos.enabledAnimeModules.filter { showNSFWContent || !$0.isNsfw }
         let chosenDirectMod = directModule ?? (!seanimeCfg.isConfigured ? enabledDirectMods.first : nil)
         let itemTitle = item.title
         let altTitle = item.romajiTitle
@@ -2588,14 +2588,18 @@ final class KomaStore: ObservableObject {
                     throw SeanimeError.noEpisodes
                 }
                 let jsEps = try await jsSvc.getEpisodes(module: mod, mediaId: firstMatch.id)
-                guard let targetEp = jsEps.first(where: { Int($0.number.rounded()) == targetEpNum })
+                guard let targetEp = jsEps.first(where: { $0.number == targetEpNum })
                         ?? (targetEpNum >= 1 && targetEpNum <= jsEps.count ? jsEps[targetEpNum - 1] : nil) else {
                     throw SeanimeError.noSources
                 }
                 let audioMode = (isDub && targetEp.hasDub) ? "dub" : "sub"
                 let stream = try await jsSvc.getStream(module: mod, episodeId: targetEp.id, audioMode: audioMode)
                 let subs = stream.subtitles.enumerated().map { idx, s in
-                    SeanimeSubtitle(id: s.id, url: s.url, language: s.lang, isDefault: idx == 0)
+                    SeanimeSubtitle(
+                        url: s.url,
+                        language: s.label.isEmpty ? s.lang : s.label,
+                        isDefault: idx == 0
+                    )
                 }
                 return ResolvedDownloadableStream(
                     streamURL: stream.url,

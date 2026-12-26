@@ -190,7 +190,7 @@ final class WatchTimeTracker {
 
     // MARK: - Formatting
 
-    static func formatDuration(_ totalSeconds: Int) -> String {
+    nonisolated static func formatDuration(_ totalSeconds: Int) -> String {
         guard totalSeconds > 0 else { return "0m" }
         if totalSeconds < 60 {
             return "\(totalSeconds)s"

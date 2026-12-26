@@ -607,7 +607,7 @@ final class EpisodeCacheManager {
 
     // MARK: - Key & Lookup Helpers
 
-    static func episodeKey(anilistId: Int, episodeNumber: Int, isDub: Bool) -> String {
+    nonisolated static func episodeKey(anilistId: Int, episodeNumber: Int, isDub: Bool) -> String {
         "\(anilistId)-ep\(episodeNumber)-\(isDub ? "dub" : "sub")"
     }
 
@@ -703,7 +703,7 @@ final class EpisodeCacheManager {
         Self.formatBytes(manualDownloadsBytes)
     }
 
-    static func formatBytes(_ bytes: Int64) -> String {
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "0 MB" }
         let mb = Double(bytes) / 1_048_576.0
         if mb >= 1024 {
@@ -758,7 +758,6 @@ final class EpisodeCacheManager {
                 filename: sub.filename
             ) ?? subFile
             return SeanimeSubtitle(
-                id: sub.id,
                 url: subURL.absoluteString,
                 language: sub.language,
                 isDefault: sub.isDefault
