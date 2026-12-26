@@ -747,9 +747,11 @@ struct SearchView: View {
         }
         let canSearchSources = !trimmed.isEmpty && searchSuwayomiSources && (store.selectedCategory == .all || store.selectedCategory == .manga)
         if canSearchSources {
+            let useSuwayomi = store.canUseSuwayomi
+            let useDirect = store.canUseDirectRepos && !store.directRepos.enabledMangaModules.isEmpty
             async let trackerTask: Void = store.search(query: trimmed, recordHistory: recordHistory)
-            async let suwayomiTask: Void = (store.canUseSuwayomi) ? store.searchAllSuwayomiSources(query: trimmed) : ()
-            async let directTask: Void = (store.canUseDirectRepos && !store.directRepos.enabledMangaModules.isEmpty) ? store.searchAllDirectMangaSources(query: trimmed) : ()
+            async let suwayomiTask: Void = useSuwayomi ? store.searchAllSuwayomiSources(query: trimmed) : ()
+            async let directTask: Void = useDirect ? store.searchAllDirectMangaSources(query: trimmed) : ()
             _ = await (trackerTask, suwayomiTask, directTask)
         } else {
             await store.search(query: trimmed, recordHistory: recordHistory)

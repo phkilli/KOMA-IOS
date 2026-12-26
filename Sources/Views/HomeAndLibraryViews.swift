@@ -336,12 +336,12 @@ struct HomeView: View {
 
     @ViewBuilder
     private var offlineDownloadedHomeContent: some View {
-        let offlineAnime = store.offlineDownloadedAnimeItems.filter {
-            store.selectedCategory == .all || store.selectedCategory == .anime
-        }
-        let offlineManga = store.offlineDownloadedMangaItems.filter {
-            store.selectedCategory == .all || store.selectedCategory == .manga
-        }
+        let offlineAnime = (store.selectedCategory == .all || store.selectedCategory == .anime)
+            ? store.offlineDownloadedAnimeItems
+            : []
+        let offlineManga = (store.selectedCategory == .all || store.selectedCategory == .manga)
+            ? store.offlineDownloadedMangaItems
+            : []
 
         if offlineAnime.isEmpty && offlineManga.isEmpty {
             VStack(spacing: 12) {
