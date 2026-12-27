@@ -196,6 +196,60 @@ private final class JSLogBuffer: @unchecked Sendable {
     }
 }
 
+private final class JSTimeoutController: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private let timeoutSeconds: TimeInterval
+    private let onTimeout: @Sendable () -> Void
+    private var workItem: DispatchWorkItem?
+    private var activeVerifications = 0
+    private var isInvalidated = false
+
+    init(queue: DispatchQueue, timeoutSeconds: TimeInterval = 30, onTimeout: @escaping @Sendable () -> Void) {
+        self.queue = queue
+        self.timeoutSeconds = timeoutSeconds
+        self.onTimeout = onTimeout
+    }
+
+    func schedule() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isInvalidated, activeVerifications == 0 else { return }
+        workItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.onTimeout()
+        }
+        workItem = item
+        queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+    }
+
+    func pauseForVerification() {
+        lock.lock()
+        defer { lock.unlock() }
+        activeVerifications += 1
+        workItem?.cancel()
+        workItem = nil
+    }
+
+    func resumeAfterVerification() {
+        lock.lock()
+        activeVerifications = max(0, activeVerifications - 1)
+        let shouldReschedule = !isInvalidated && activeVerifications == 0
+        lock.unlock()
+        if shouldReschedule {
+            schedule()
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        isInvalidated = true
+        workItem?.cancel()
+        workItem = nil
+    }
+}
+
 private final class OneShotContinuation<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Error>?
@@ -321,7 +375,9 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 var vmHolder: JSVirtualMachine? = JSVirtualMachine()
                 var contextHolder: JSContext? = JSContext(virtualMachine: vmHolder!)
 
+                var timeoutController: JSTimeoutController?
                 let oneShot = OneShotContinuation(continuation) {
+                    timeoutController?.invalidate()
                     jsQueue.async {
                         contextHolder = nil
                         vmHolder = nil
@@ -329,9 +385,11 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 }
                 guardRef = oneShot
 
-                jsQueue.asyncAfter(deadline: .now() + 30) {
+                let controller = JSTimeoutController(queue: jsQueue, timeoutSeconds: 30) {
                     oneShot.resume(with: .failure(JSExtensionError.timeout(functionName, logs: logBuffer.snapshot())))
                 }
+                timeoutController = controller
+                controller.schedule()
 
                 jsQueue.async {
                     guard let context = contextHolder else { return }
@@ -374,72 +432,24 @@ final class JSExtensionRuntime: @unchecked Sendable {
                             return
                         }
 
-                        var request = URLRequest(url: url)
-                        request.timeoutInterval = 20
-                        request.httpMethod = "GET"
-
-                        if let optData = optionsJSON.data(using: .utf8),
-                           let opts = try? JSONSerialization.jsonObject(with: optData) as? [String: Any] {
-                            if let method = opts["method"] as? String, !method.isEmpty {
-                                request.httpMethod = method.uppercased()
-                            }
-                            if let headers = opts["headers"] as? [String: Any] {
-                                for (k, v) in headers {
-                                    request.setValue(String(describing: v), forHTTPHeaderField: k)
-                                }
-                            }
-                            if let bodyStr = opts["body"] as? String {
-                                request.httpBody = bodyStr.data(using: .utf8)
-                            }
-                        }
-
-                        let task = URLSession.shared.dataTask(with: request) { data, response, error in
-                            if let error {
-                                jsQueue.async {
+                        Task.detached {
+                            let result = await Self.performNativeFetch(
+                                url: url,
+                                urlStr: urlStr,
+                                optionsJSON: optionsJSON,
+                                allowInteractiveVerification: true,
+                                onVerificationStart: { controller.pauseForVerification() },
+                                onVerificationEnd: { controller.resumeAfterVerification() }
+                            )
+                            jsQueue.async {
+                                switch result {
+                                case .success(let jsonStr):
+                                    _ = resolveFn?.call(withArguments: [jsonStr])
+                                case .failure(let error):
                                     _ = rejectFn?.call(withArguments: [error.localizedDescription])
                                 }
-                                return
-                            }
-
-                            let http = response as? HTTPURLResponse
-                            let status = http?.statusCode ?? 0
-                            let ok = (200...299).contains(status)
-                            var respHeaders: [String: String] = [:]
-                            if let allFields = http?.allHeaderFields {
-                                for (k, v) in allFields {
-                                    respHeaders[String(describing: k).lowercased()] = String(describing: v)
-                                }
-                            }
-
-                            let bodyString: String
-                            if let data {
-                                bodyString = String(data: data, encoding: .utf8)
-                                    ?? String(data: data, encoding: .isoLatin1)
-                                    ?? ""
-                            } else {
-                                bodyString = ""
-                            }
-
-                            let payload: [String: Any] = [
-                                "status": status,
-                                "ok": ok,
-                                "headers": respHeaders,
-                                "body": bodyString,
-                                "finalUrl": response?.url?.absoluteString ?? urlStr
-                            ]
-
-                            if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-                               let jsonStr = String(data: jsonData, encoding: .utf8) {
-                                jsQueue.async {
-                                    _ = resolveFn?.call(withArguments: [jsonStr])
-                                }
-                            } else {
-                                jsQueue.async {
-                                    _ = rejectFn?.call(withArguments: ["Failed to serialize HTTP response."])
-                                }
                             }
                         }
-                        task.resume()
                     }
                     context.setObject(unsafeBitCast(fetchBlock, to: AnyObject.self), forKeyedSubscript: "__komaNativeFetch" as NSString)
 
@@ -720,6 +730,114 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 subtitles: subtitles,
                 quality: quality.isEmpty ? "auto" : quality
             )
+        }
+    }
+
+    private static func performNativeFetch(
+        url: URL,
+        urlStr: String,
+        optionsJSON: String,
+        allowInteractiveVerification: Bool,
+        overrideUserAgent: String? = nil,
+        onVerificationStart: @escaping @Sendable () -> Void,
+        onVerificationEnd: @escaping @Sendable () -> Void
+    ) async -> Result<String, Error> {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = true
+
+        var hasCustomUserAgent = false
+
+        if let optData = optionsJSON.data(using: .utf8),
+           let opts = try? JSONSerialization.jsonObject(with: optData) as? [String: Any] {
+            if let method = opts["method"] as? String, !method.isEmpty {
+                request.httpMethod = method.uppercased()
+            }
+            if let headers = opts["headers"] as? [String: Any] {
+                for (k, v) in headers {
+                    if k.caseInsensitiveCompare("User-Agent") == .orderedSame {
+                        hasCustomUserAgent = true
+                    }
+                    request.setValue(String(describing: v), forHTTPHeaderField: k)
+                }
+            }
+            if let bodyStr = opts["body"] as? String {
+                request.httpBody = bodyStr.data(using: .utf8)
+            }
+        }
+
+        if let overrideUserAgent, !overrideUserAgent.isEmpty {
+            request.setValue(overrideUserAgent, forHTTPHeaderField: "User-Agent")
+        } else if !hasCustomUserAgent,
+                  let cachedUA = await WebVerificationManager.shared.userAgent(for: url),
+                  !cachedUA.isEmpty {
+            request.setValue(cachedUA, forHTTPHeaderField: "User-Agent")
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let ok = (200...299).contains(status)
+            var respHeaders: [String: String] = [:]
+            if let allFields = http?.allHeaderFields {
+                for (k, v) in allFields {
+                    respHeaders[String(describing: k).lowercased()] = String(describing: v)
+                }
+            }
+
+            let bodyString = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+                ?? ""
+
+            if allowInteractiveVerification,
+               WebVerificationManager.requiresInteractiveVerification(
+                   statusCode: status,
+                   headers: respHeaders,
+                   body: bodyString
+               ) {
+                onVerificationStart()
+                let targetURL = response.url ?? url
+                let requestedUA = request.value(forHTTPHeaderField: "User-Agent")
+                let outcome = await WebVerificationManager.shared.requestVerification(
+                    for: targetURL,
+                    userAgent: requestedUA
+                )
+                onVerificationEnd()
+
+                if case .completed(let verifiedUA) = outcome {
+                    return await performNativeFetch(
+                        url: url,
+                        urlStr: urlStr,
+                        optionsJSON: optionsJSON,
+                        allowInteractiveVerification: false,
+                        overrideUserAgent: verifiedUA,
+                        onVerificationStart: onVerificationStart,
+                        onVerificationEnd: onVerificationEnd
+                    )
+                }
+            }
+
+            let payload: [String: Any] = [
+                "status": status,
+                "ok": ok,
+                "headers": respHeaders,
+                "body": bodyString,
+                "finalUrl": response.url?.absoluteString ?? urlStr
+            ]
+
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+                  let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                return .failure(NSError(
+                    domain: "JSExtensionRuntime",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to serialize HTTP response."]
+                ))
+            }
+            return .success(jsonStr)
+        } catch {
+            return .failure(error)
         }
     }
 }

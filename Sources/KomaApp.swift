@@ -97,6 +97,7 @@ struct KomaApp: App {
     @UIApplicationDelegateAdaptor(KomaAppDelegate.self) private var appDelegate
     @StateObject private var store = KomaStore()
     @State private var launchCoordinator = AppLaunchCoordinator()
+    @State private var verificationManager = WebVerificationManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some Scene {
@@ -115,6 +116,9 @@ struct KomaApp: App {
                 }
             }
             .preferredColorScheme(store.themeMode.colorScheme)
+            .sheet(item: $verificationManager.activeRequest) { request in
+                WebVerificationSheet(request: request, manager: verificationManager)
+            }
             .onAppear {
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
             }
