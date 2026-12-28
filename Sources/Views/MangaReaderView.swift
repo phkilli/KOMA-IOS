@@ -779,6 +779,27 @@ struct MangaReaderView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    // MARK: - AirPods & Loading
+    private func configureAirPodsController() {
+        airPodsController.onToggleAutoScroll = { [self] in
+            guard self.readerMode == .webtoon else { return }
+            self.autoScrollPausedByDrag = false
+            self.isAutoScrolling.toggle()
+            self.store.showToast(self.isAutoScrolling ? "Auto-Scroll On" : "Auto-Scroll Paused")
+        }
+        airPodsController.onIncreaseSpeed = { [self] in
+            let next = min(4.0, (self.autoScrollSpeed + 0.5).roundedToQuarter())
+            self.autoScrollSpeed = next
+            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
+        }
+        airPodsController.onDecreaseSpeed = { [self] in
+            let next = max(0.25, (self.autoScrollSpeed - 0.5).roundedToQuarter())
+            self.autoScrollSpeed = next
+            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
+        }
+        airPodsController.activate(mode: selectedAirPodsMode)
+    }
+
     // MARK: - Loading & Syncing
     private func loadActiveChapter() async {
         guard let chapter = activeChapter else {
@@ -1419,26 +1440,6 @@ struct DownloadsSheet: View {
             chapters: ascending,
             initialIndex: startIndex
         )
-    }
-
-    private func configureAirPodsController() {
-        airPodsController.onToggleAutoScroll = { [self] in
-            guard self.readerMode == .webtoon else { return }
-            self.autoScrollPausedByDrag = false
-            self.isAutoScrolling.toggle()
-            self.store.showToast(self.isAutoScrolling ? "Auto-Scroll On" : "Auto-Scroll Paused")
-        }
-        airPodsController.onIncreaseSpeed = { [self] in
-            let next = min(4.0, (self.autoScrollSpeed + 0.5).roundedToQuarter())
-            self.autoScrollSpeed = next
-            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
-        }
-        airPodsController.onDecreaseSpeed = { [self] in
-            let next = max(0.25, (self.autoScrollSpeed - 0.5).roundedToQuarter())
-            self.autoScrollSpeed = next
-            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
-        }
-        airPodsController.activate(mode: selectedAirPodsMode)
     }
 
     private func fallbackMediaItem(from record: DownloadedChapterRecord) -> MediaItem {

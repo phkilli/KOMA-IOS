@@ -114,6 +114,7 @@ struct AnimePlayerView: View {
 
     // PiP & External Alerts
     @State private var pipController: AVPictureInPictureController?
+    @State private var isPiPActive = false
     @State private var externalAlertMessage: String?
 
     // Up Next & Post-Series Watch Next
@@ -298,7 +299,7 @@ struct AnimePlayerView: View {
                         pipController = controller
                     },
                     onPiPStateChanged: { active in
-                        pipActive = active
+                        isPiPActive = active
                     },
                     onRestoreUI: {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -2072,7 +2073,7 @@ struct AnimePlayerView: View {
                 persistCurrentWatchPosition(force: false)
 
                 // Active Anime Watch Time Tracking (only while actively playing, not paused/buffering/scrubbing)
-                let pipActive = pipController?.isPictureInPictureActive == true
+                let pipActive = isPiPActive || pipController?.isPictureInPictureActive == true
                 let activelyPlaying = avPlayer.timeControlStatus == .playing
                     && avPlayer.rate > 0
                     && !isBuffering
