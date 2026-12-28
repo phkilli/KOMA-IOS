@@ -101,9 +101,11 @@ struct AnimePlayerView: View {
     @State private var didRefetchAniSkipWithDuration = false
 
     // Heart Rate Tracking
+    @AppStorage("koma_hr_auto_import_shortcuts") private var autoImportHROnEnd: Bool = true
     @State private var lastEpisodeHRSummary: EpisodeHeartRateSummary? = nil
     @State private var showHRGraphSheet = false
     @State private var episodeStartDate: Date? = nil
+    @State private var didAutoImportHRForEpisode = false
 
     // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
@@ -1421,6 +1423,7 @@ struct AnimePlayerView: View {
         didRefetchAniSkipWithDuration = false
         lastEpisodeHRSummary = nil
         episodeStartDate = nil
+        didAutoImportHRForEpisode = false
 
         // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback before any network calls!
         if !skipOfflineCache,
@@ -2183,14 +2186,19 @@ struct AnimePlayerView: View {
                     lastEpisodeHRSummary = hrSummary
                 }
                 if let alId = activeItem.anilistId, let startDate = episodeStartDate {
+                    let endDate = Date()
                     HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
                         anilistId: alId,
                         episodeNumber: currentEpisodeNumber,
                         animeTitle: activeItem.title,
                         startDate: startDate,
-                        endDate: Date(),
+                        endDate: endDate,
                         durationSeconds: duration
                     )
+                    if autoImportHROnEnd && !didAutoImportHRForEpisode {
+                        didAutoImportHRForEpisode = true
+                        HeartRateSessionManager.shared.launchShortcutImport()
+                    }
                 }
                 markCurrentEpisodeComplete()
                 store.scheduleCloudSyncPush()
@@ -2225,14 +2233,20 @@ struct AnimePlayerView: View {
         endSpeedBoostIfNeeded()
         lastWatchTickWallClock = nil
         if let alId = activeItem.anilistId, let startDate = episodeStartDate {
+            let endDate = Date()
+            let elapsedWallSeconds = endDate.timeIntervalSince(startDate)
             HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
                 anilistId: alId,
                 episodeNumber: currentEpisodeNumber,
                 animeTitle: activeItem.title,
                 startDate: startDate,
-                endDate: Date(),
+                endDate: endDate,
                 durationSeconds: duration
             )
+            if autoImportHROnEnd && !didAutoImportHRForEpisode && max(currentTime, elapsedWallSeconds) >= 120 {
+                didAutoImportHRForEpisode = true
+                HeartRateSessionManager.shared.launchShortcutImport()
+            }
         }
         if HeartRateSessionManager.shared.isRecording {
             if duration > 30 && (currentTime / duration) >= 0.85 {

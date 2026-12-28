@@ -1314,6 +1314,7 @@ struct SettingsView: View {
     @State private var showStorageManager = false
     @State private var showShortcutHRGuide = false
     @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
+    @AppStorage("koma_hr_auto_import_shortcuts") private var autoImportHROnEnd = true
     @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
     @State private var showImportSyncSheet = false
@@ -2212,6 +2213,8 @@ struct SettingsView: View {
             } label: {
                 Label("Import via Apple Shortcuts (Free)", systemImage: "waveform.path.ecg")
             }
+
+            Toggle("Auto-Import Heart Rate on Episode End", isOn: $autoImportHROnEnd)
 
             Button {
                 showShortcutHRGuide = true
