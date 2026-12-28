@@ -1281,7 +1281,13 @@ struct AnimePlayerView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(accentColor)
 
-                if isDub {
+                if isPlayingOfflineCache && !store.isEffectivelyOffline {
+                    Button("Stream Online") {
+                        Task { await loadSources(skipOfflineCache: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                } else if isDub {
                     Button("Switch to Sub") {
                         isDub = false
                     }
@@ -1325,7 +1331,7 @@ struct AnimePlayerView: View {
         }
     }
 
-    private func loadSources() async {
+    private func loadSources(skipOfflineCache: Bool = false) async {
         cleanupPlayer()
         store.episodeCache.flushDeferredAutoDeletes()
         isLoading = true
@@ -1342,18 +1348,9 @@ struct AnimePlayerView: View {
         subtitleCues = []
         skipIntervals = []
 
-        if let malId = activeItem.malId {
-            let ep = currentEpisodeNumber
-            Task {
-                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
-                if currentEpisodeNumber == ep {
-                    skipIntervals = fetched
-                }
-            }
-        }
-
-        // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback even if internet/Tailscale is offline!
-        if let offline = store.episodeCache.prepareOfflinePlayback(
+        // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback before any network calls!
+        if !skipOfflineCache,
+           let offline = await store.episodeCache.prepareOfflinePlayback(
             anilistId: activeItem.anilistId,
             episodeNumber: currentEpisodeNumber,
             preferredDub: isDub,
@@ -1390,7 +1387,27 @@ struct AnimePlayerView: View {
             sources = [localSource]
             isLoading = false
             selectSource(localSource)
+
+            if !store.isEffectivelyOffline, let malId = activeItem.malId {
+                let ep = currentEpisodeNumber
+                Task {
+                    let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
+                    if currentEpisodeNumber == ep {
+                        skipIntervals = fetched
+                    }
+                }
+            }
             return
+        }
+
+        if !store.isEffectivelyOffline, let malId = activeItem.malId {
+            let ep = currentEpisodeNumber
+            Task {
+                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
+                if currentEpisodeNumber == ep {
+                    skipIntervals = fetched
+                }
+            }
         }
 
         if let directMod = activeDirectModule {
@@ -1935,7 +1952,21 @@ struct AnimePlayerView: View {
                     }
                 case .failed:
                     isBuffering = false
-                    errorMessage = observedItem.error?.localizedDescription ?? "Stream playback failed."
+                    let itemErr = observedItem.error as NSError?
+                    let underlying = itemErr?.userInfo[NSUnderlyingErrorKey] as? NSError
+                    let primary = underlying ?? itemErr
+                    let domain = primary?.domain ?? "UnknownDomain"
+                    let code = primary?.code ?? -1
+                    let reason = primary?.localizedDescription ?? observedItem.error?.localizedDescription ?? "Stream playback failed."
+                    let sourceURLDesc = selectedSource?.url ?? "nil"
+                    print("[AnimePlayerView] AVPlayerItem failed (offline=\(isPlayingOfflineCache), url=\(sourceURLDesc), domain=\(domain), code=\(code)): \(reason)")
+                    if isPlayingOfflineCache {
+                        let isLoopback = sourceURLDesc.hasPrefix("http://127.0.0.1")
+                        let prefix = isLoopback ? "Cached HLS local server error" : "Cached file playback error"
+                        errorMessage = "\(prefix) (\(domain) \(code)): \(reason)"
+                    } else {
+                        errorMessage = "Remote stream error (\(domain) \(code)): \(reason)"
+                    }
                 default:
                     break
                 }
@@ -2234,15 +2265,21 @@ struct AnimePlayerView: View {
             return
         }
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        if let headers = selectedSource?.headers {
-            for (k, v) in headers {
-                req.setValue(v, forHTTPHeaderField: k)
+        let data: Data?
+        if url.isFileURL {
+            data = try? Data(contentsOf: url)
+        } else {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 15
+            if let headers = selectedSource?.headers {
+                for (k, v) in headers {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
             }
+            data = (try? await URLSession.shared.data(for: req))?.0
         }
 
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let data,
               let raw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             subtitleCues = []
             return

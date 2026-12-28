@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import UIKit
 
 // MARK: - Models & Policies
 
@@ -110,80 +111,174 @@ private final class LocalVideoLoopbackServer: @unchecked Sendable {
     private let downloadsRoot: URL
     private let queue = DispatchQueue(label: "com.koma.video.loopback", qos: .userInitiated)
     private var listener: NWListener?
-    private(set) var port: UInt16 = 0
-    private let portLock = NSLock()
+    private var port: UInt16 = 0
+    private var isReady: Bool = false
+    private var isStarting: Bool = false
+    private var readyWaiters: [CheckedContinuation<UInt16?, Never>] = []
 
     init(autoCacheRoot: URL, downloadsRoot: URL) {
         self.autoCacheRoot = autoCacheRoot
         self.downloadsRoot = downloadsRoot
-        startListener()
-    }
-
-    var activePort: UInt16 {
-        portLock.lock()
-        defer { portLock.unlock() }
-        return port
-    }
-
-    func ensureRunning() {
-        if activePort == 0 {
-            startListener()
+        queue.async { [weak self] in
+            self?.startListenerLocked(forceRestart: false)
         }
     }
 
-    private func startListener() {
+    func restartIfNeededOnForeground() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.listener != nil && self.activePort > 0 { return }
-            self.listener?.cancel()
-
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            guard let nwListener = try? NWListener(using: params, on: .any) else { return }
-
-            nwListener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    if let assigned = nwListener.port?.rawValue {
-                        self.portLock.lock()
-                        self.port = assigned
-                        self.portLock.unlock()
-                    }
-                case .failed, .cancelled:
-                    self.portLock.lock()
-                    self.port = 0
-                    self.portLock.unlock()
-                default:
-                    break
-                }
+            if !self.isReady || self.port == 0 || self.listener == nil {
+                self.startListenerLocked(forceRestart: true)
             }
-
-            nwListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
-            }
-
-            self.listener = nwListener
-            nwListener.start(queue: self.queue)
         }
     }
 
-    func urlForCachedFile(isPinned: Bool, episodeId: String, filename: String) -> URL? {
-        ensureRunning()
-        var currentPort = activePort
-        if currentPort == 0 {
-            // Brief spin up to 150ms if listener just initialized
-            for _ in 0..<15 {
-                Thread.sleep(forTimeInterval: 0.01)
-                currentPort = activePort
-                if currentPort > 0 { break }
+    func ensureReadyPort(forceRestart: Bool = false) async -> UInt16? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if !forceRestart, self.listener != nil, self.isReady, self.port > 0 {
+                    continuation.resume(returning: self.port)
+                    return
+                }
+
+                self.readyWaiters.append(continuation)
+                if forceRestart || !self.isStarting {
+                    self.startListenerLocked(forceRestart: forceRestart)
+                }
+
+                // Failsafe timeout so callers never hang if NWListener cannot bind
+                self.queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self, !self.readyWaiters.isEmpty else { return }
+                    let currentPort = (self.isReady && self.port > 0) ? self.port : nil
+                    self.resolveWaitersLocked(with: currentPort)
+                }
             }
         }
-        guard currentPort > 0 else { return nil }
+    }
+
+    private func resolveWaitersLocked(with portValue: UInt16?) {
+        guard !readyWaiters.isEmpty else { return }
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: portValue)
+        }
+    }
+
+    private func startListenerLocked(forceRestart: Bool) {
+        if !forceRestart, listener != nil, isReady, port > 0 {
+            resolveWaitersLocked(with: port)
+            return
+        }
+
+        if let existing = listener {
+            existing.stateUpdateHandler = nil
+            existing.newConnectionHandler = nil
+            existing.cancel()
+            listener = nil
+        }
+
+        isReady = false
+        port = 0
+        isStarting = true
+
+        let nwListener: NWListener?
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ipOptions.version = .v4
+            }
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+            nwListener = try NWListener(using: params)
+        } catch {
+            print("[LocalVideoLoopbackServer] Primary IPv4 loopback bind failed (\(error.localizedDescription)); trying fallback.")
+            let fallbackParams = NWParameters.tcp
+            fallbackParams.allowLocalEndpointReuse = true
+            if let ipOptions = fallbackParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ipOptions.version = .v4
+            }
+            nwListener = try? NWListener(using: fallbackParams, on: .any)
+        }
+
+        guard let nwListener else {
+            isStarting = false
+            print("[LocalVideoLoopbackServer] Failed to initialize NWListener.")
+            resolveWaitersLocked(with: nil)
+            return
+        }
+
+        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
+            guard let self, let nwListener, self.listener === nwListener else { return }
+            switch state {
+            case .ready:
+                let assigned = nwListener.port?.rawValue ?? 0
+                if assigned > 0 {
+                    self.port = assigned
+                    self.isReady = true
+                    self.isStarting = false
+                    self.resolveWaitersLocked(with: assigned)
+                } else {
+                    self.isReady = false
+                    self.port = 0
+                    self.isStarting = false
+                    self.resolveWaitersLocked(with: nil)
+                }
+            case .waiting(let err):
+                print("[LocalVideoLoopbackServer] Listener waiting (\(err.localizedDescription)); resetting for clean restart.")
+                self.isReady = false
+                self.port = 0
+                self.isStarting = false
+                nwListener.stateUpdateHandler = nil
+                nwListener.newConnectionHandler = nil
+                nwListener.cancel()
+                self.listener = nil
+                self.resolveWaitersLocked(with: nil)
+            case .failed(let err):
+                print("[LocalVideoLoopbackServer] Listener failed: \(err.localizedDescription)")
+                self.isReady = false
+                self.port = 0
+                self.isStarting = false
+                nwListener.stateUpdateHandler = nil
+                nwListener.newConnectionHandler = nil
+                self.listener = nil
+                self.resolveWaitersLocked(with: nil)
+            case .cancelled:
+                self.isReady = false
+                self.port = 0
+                self.isStarting = false
+                self.listener = nil
+                self.resolveWaitersLocked(with: nil)
+            default:
+                break
+            }
+        }
+
+        nwListener.newConnectionHandler = { [weak self] connection in
+            self?.handleConnection(connection)
+        }
+
+        self.listener = nwListener
+        nwListener.start(queue: self.queue)
+    }
+
+    func urlForCachedFile(isPinned: Bool, episodeId: String, filename: String) async -> URL? {
+        var currentPort = await ensureReadyPort(forceRestart: false)
+        if currentPort == nil || currentPort == 0 {
+            currentPort = await ensureReadyPort(forceRestart: true)
+        }
+        guard let activePort = currentPort, activePort > 0 else {
+            print("[LocalVideoLoopbackServer] Could not obtain ready loopback port for \(episodeId)/\(filename).")
+            return nil
+        }
         let bucket = isPinned ? "pinned" : "auto"
         let encodedId = episodeId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? episodeId
         let encodedFile = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? filename
-        return URL(string: "http://127.0.0.1:\(currentPort)/cached/\(bucket)/\(encodedId)/\(encodedFile)")
+        return URL(string: "http://127.0.0.1:\(activePort)/cached/\(bucket)/\(encodedId)/\(encodedFile)")
     }
 
     private func handleConnection(_ connection: NWConnection) {
@@ -603,6 +698,16 @@ final class EpisodeCacheManager {
 
         loadManifestsFromDisk()
         startNetworkMonitor()
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.loopbackServer.restartIfNeededOnForeground()
+            }
+        }
     }
 
     // MARK: - Key & Lookup Helpers
@@ -614,8 +719,11 @@ final class EpisodeCacheManager {
     func record(anilistId: Int?, episodeNumber: Int, isDub: Bool) -> CachedEpisodeRecord? {
         guard let anilistId else { return nil }
         let key = Self.episodeKey(anilistId: anilistId, episodeNumber: episodeNumber, isDub: isDub)
-        if let exact = records[key], verifyFilesExist(for: exact) {
-            return exact
+        if let exact = records[key] {
+            if verifyFilesExist(for: exact) {
+                return exact
+            }
+            purgeCorruptRecord(exact)
         }
         return nil
     }
@@ -624,7 +732,25 @@ final class EpisodeCacheManager {
         if let preferred = record(anilistId: anilistId, episodeNumber: episodeNumber, isDub: preferredDub) {
             return preferred
         }
-        return record(anilistId: anilistId, episodeNumber: episodeNumber, isDub: !preferredDub)
+        if let alternate = record(anilistId: anilistId, episodeNumber: episodeNumber, isDub: !preferredDub) {
+            return alternate
+        }
+        guard let anilistId else { return nil }
+        let candidates = records.values
+            .filter { $0.anilistId == anilistId && $0.episodeNumber == episodeNumber }
+            .sorted { a, b in
+                if a.isPinnedDownload != b.isPinnedDownload {
+                    return a.isPinnedDownload && !b.isPinnedDownload
+                }
+                return a.lastAccessedAt > b.lastAccessedAt
+            }
+        for candidate in candidates {
+            if verifyFilesExist(for: candidate) {
+                return candidate
+            }
+            purgeCorruptRecord(candidate)
+        }
+        return nil
     }
 
     func downloadProgress(anilistId: Int?, episodeNumber: Int, isDub: Bool) -> EpisodeDownloadProgress? {
@@ -754,8 +880,8 @@ final class EpisodeCacheManager {
         anilistId: Int?,
         episodeNumber: Int,
         preferredDub: Bool,
-        allowFallbackAudio: Bool = false
-    ) -> OfflinePlaybackDescriptor? {
+        allowFallbackAudio: Bool = true
+    ) async -> OfflinePlaybackDescriptor? {
         let matched = allowFallbackAudio
             ? anyAudioRecord(anilistId: anilistId, episodeNumber: episodeNumber, preferredDub: preferredDub)
             : record(anilistId: anilistId, episodeNumber: episodeNumber, isDub: preferredDub)
@@ -763,35 +889,32 @@ final class EpisodeCacheManager {
         guard var rec = matched else { return nil }
         let dir = directoryURL(for: rec)
         let mainFileURL = dir.appendingPathComponent(rec.mainFilename, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: mainFileURL.path) else {
-            records.removeValue(forKey: rec.id)
+        guard verifyFilesExist(for: rec) else {
+            purgeCorruptRecord(rec)
             return nil
         }
 
         let playbackURL: URL
         if rec.isHLS {
-            guard let hlsURL = loopbackServer.urlForCachedFile(
+            guard let hlsURL = await loopbackServer.urlForCachedFile(
                 isPinned: rec.isPinnedDownload,
                 episodeId: rec.id,
                 filename: rec.mainFilename
             ) else {
+                print("[EpisodeCacheManager] Failed to obtain active loopback URL for cached HLS episode \(rec.id).")
                 return nil
             }
             playbackURL = hlsURL
         } else {
+            // Direct .mp4 files always play straight from local file:// URL
             playbackURL = mainFileURL
         }
 
         let subTracks: [SeanimeSubtitle] = rec.subtitles.compactMap { sub in
             let subFile = dir.appendingPathComponent(sub.filename, isDirectory: false)
             guard FileManager.default.fileExists(atPath: subFile.path) else { return nil }
-            let subURL = loopbackServer.urlForCachedFile(
-                isPinned: rec.isPinnedDownload,
-                episodeId: rec.id,
-                filename: sub.filename
-            ) ?? subFile
             return SeanimeSubtitle(
-                url: subURL.absoluteString,
+                url: subFile.absoluteString,
                 language: sub.language,
                 isDefault: sub.isDefault
             )
@@ -1680,8 +1803,44 @@ final class EpisodeCacheManager {
     }
 
     private func verifyFilesExist(for record: CachedEpisodeRecord) -> Bool {
-        let mainFile = directoryURL(for: record).appendingPathComponent(record.mainFilename, isDirectory: false)
-        return FileManager.default.fileExists(atPath: mainFile.path)
+        let dir = directoryURL(for: record)
+        let mainFile = dir.appendingPathComponent(record.mainFilename, isDirectory: false)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: mainFile.path),
+              let attrs = try? fm.attributesOfItem(atPath: mainFile.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize > 0 else {
+            return false
+        }
+
+        if record.isHLS {
+            guard let playlist = try? String(contentsOf: mainFile, encoding: .utf8),
+                  playlist.contains("#EXTM3U") else {
+                return false
+            }
+            let firstSegment = playlist
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && !$0.hasPrefix("#") }
+            guard let segName = firstSegment else {
+                return false
+            }
+            let segURL = dir.appendingPathComponent(segName, isDirectory: false)
+            guard fm.fileExists(atPath: segURL.path),
+                  let segAttrs = try? fm.attributesOfItem(atPath: segURL.path),
+                  let segSize = (segAttrs[.size] as? NSNumber)?.int64Value,
+                  segSize > 0 else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func purgeCorruptRecord(_ record: CachedEpisodeRecord) {
+        print("[EpisodeCacheManager] Removing stale/corrupt cached episode \(record.id) from disk.")
+        records.removeValue(forKey: record.id)
+        removeDirectoriesForKey(record.id)
     }
 
     private func promoteAutoCacheToPinned(_ existing: CachedEpisodeRecord) {
