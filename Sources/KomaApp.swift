@@ -99,6 +99,7 @@ struct KomaApp: App {
     @State private var launchCoordinator = AppLaunchCoordinator()
     @State private var verificationManager = WebVerificationManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -121,6 +122,13 @@ struct KomaApp: App {
             }
             .onAppear {
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    Task { await store.autoPullCloudSyncIfNeeded(minInterval: 10) }
+                } else if newPhase == .background {
+                    Task { await store.pushCloudSyncImmediately() }
+                }
             }
         }
     }

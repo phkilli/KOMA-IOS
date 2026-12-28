@@ -3129,11 +3129,19 @@ final class KomaStore: ObservableObject {
         }
     }
 
-    func autoPullCloudSyncIfNeeded() async {
+    func autoPullCloudSyncIfNeeded(minInterval: TimeInterval = 45) async {
         let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
-        if Date().timeIntervalSince(lastAutoPullAt) < 45 { return }
+        if Date().timeIntervalSince(lastAutoPullAt) < minInterval { return }
         lastAutoPullAt = Date()
+        await syncWithGitHubGist(manual: false)
+    }
+
+    func pushCloudSyncImmediately() async {
+        let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        cloudPushTask?.cancel()
+        cloudPushTask = nil
         await syncWithGitHubGist(manual: false)
     }
 

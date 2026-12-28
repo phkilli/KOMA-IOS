@@ -95,7 +95,14 @@ struct AnimePlayerView: View {
     @State private var skipOverlayTask: Task<Void, Never>?
 
     // AniSkip
+    @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
     @State private var skipIntervals: [AniSkipInterval] = []
+    @State private var autoSkippedIntervalIds: Set<String> = []
+    @State private var didRefetchAniSkipWithDuration = false
+
+    // Heart Rate Tracking
+    @State private var lastEpisodeHRSummary: EpisodeHeartRateSummary? = nil
+    @State private var showHRGraphSheet = false
 
     // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
@@ -289,6 +296,15 @@ struct AnimePlayerView: View {
                     videoGravity: useFillGravity ? .resizeAspectFill : .resizeAspect,
                     onPiPReady: { controller in
                         pipController = controller
+                    },
+                    onPiPStateChanged: { active in
+                        pipActive = active
+                    },
+                    onRestoreUI: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showHUD = true
+                        }
+                        resetHUDTimer()
                     }
                 )
                 .ignoresSafeArea()
@@ -615,6 +631,19 @@ struct AnimePlayerView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(externalAlertMessage ?? "")
+        }
+        .sheet(isPresented: $showHRGraphSheet) {
+            if let summary = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
+                EpisodeHeartRateGraphView(summary: summary) { timestamp in
+                    showHRGraphSheet = false
+                    showUpNext = false
+                    showPostSeriesWatchNext = false
+                    seekTo(seconds: timestamp)
+                    player?.play()
+                    player?.rate = playbackRate
+                    isPlaying = true
+                }
+            }
         }
         .sheet(isPresented: $showSettingsSheet) {
             PlayerSettingsSheet(
@@ -1227,6 +1256,21 @@ struct AnimePlayerView: View {
                         .foregroundStyle(.white)
 
                     HStack(spacing: 10) {
+                        if let _ = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
+                            Button {
+                                upNextTimerTask?.cancel()
+                                showHRGraphSheet = true
+                            } label: {
+                                Image(systemName: "waveform.path.ecg")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.pink.opacity(0.26), in: Capsule())
+                                    .foregroundStyle(.pink)
+                            }
+                            .accessibilityLabel("Episode Pulse Graph")
+                        }
+
                         Button("Cancel") {
                             upNextTimerTask?.cancel()
                             withAnimation {
@@ -1347,6 +1391,9 @@ struct AnimePlayerView: View {
         upNextTimerTask?.cancel()
         subtitleCues = []
         skipIntervals = []
+        autoSkippedIntervalIds = []
+        didRefetchAniSkipWithDuration = false
+        lastEpisodeHRSummary = nil
 
         // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback before any network calls!
         if !skipOfflineCache,
@@ -1388,11 +1435,13 @@ struct AnimePlayerView: View {
             isLoading = false
             selectSource(localSource)
 
-            if !store.isEffectivelyOffline, let malId = activeItem.malId {
+            if !store.isEffectivelyOffline, (activeItem.malId != nil || activeItem.anilistId != nil) {
                 let ep = currentEpisodeNumber
+                let malId = activeItem.malId
+                let alId = activeItem.anilistId
                 Task {
-                    let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
-                    if currentEpisodeNumber == ep {
+                    let fetched = await AniSkipService.fetchSkipTimes(malId: malId, anilistId: alId, episodeNumber: ep, episodeLength: duration)
+                    if currentEpisodeNumber == ep && !fetched.isEmpty {
                         skipIntervals = fetched
                     }
                 }
@@ -1400,11 +1449,13 @@ struct AnimePlayerView: View {
             return
         }
 
-        if !store.isEffectivelyOffline, let malId = activeItem.malId {
+        if !store.isEffectivelyOffline, (activeItem.malId != nil || activeItem.anilistId != nil) {
             let ep = currentEpisodeNumber
+            let malId = activeItem.malId
+            let alId = activeItem.anilistId
             Task {
-                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, episodeNumber: ep)
-                if currentEpisodeNumber == ep {
+                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, anilistId: alId, episodeNumber: ep, episodeLength: duration)
+                if currentEpisodeNumber == ep && !fetched.isEmpty {
                     skipIntervals = fetched
                 }
             }
@@ -1930,6 +1981,27 @@ struct AnimePlayerView: View {
                     let dur = observedItem.duration.seconds
                     if dur.isFinite && dur > 0 {
                         duration = dur
+                        if skipIntervals.isEmpty && !didRefetchAniSkipWithDuration && !store.isEffectivelyOffline {
+                            didRefetchAniSkipWithDuration = true
+                            let ep = currentEpisodeNumber
+                            let malId = activeItem.malId
+                            let alId = activeItem.anilistId
+                            Task {
+                                let fetched = await AniSkipService.fetchSkipTimes(malId: malId, anilistId: alId, episodeNumber: ep, episodeLength: dur)
+                                if currentEpisodeNumber == ep && !fetched.isEmpty {
+                                    skipIntervals = fetched
+                                }
+                            }
+                        }
+                    }
+                    if let alId = activeItem.anilistId, HeartRateSessionManager.shared.isEnabled && !HeartRateSessionManager.shared.isRecording {
+                        HeartRateSessionManager.shared.startEpisodeSession(
+                            anilistId: alId,
+                            episodeNumber: currentEpisodeNumber,
+                            animeTitle: activeItem.title
+                        ) { [self] in
+                            self.currentTime
+                        }
                     }
                     await applyHLSAudioTrack(to: observedItem, preferDub: activeAudioIsDub)
                     if let resumeOffset = pendingResumeSeconds {
@@ -2024,6 +2096,16 @@ struct AnimePlayerView: View {
                     lastWatchTickWallClock = nil
                 }
 
+                // Auto-Skip OP/ED when enabled in Settings
+                if autoSkipOPED,
+                   !isScrubbing,
+                   let skip = activeSkipInterval,
+                   !autoSkippedIntervalIds.contains(skip.id) {
+                    autoSkippedIntervalIds.insert(skip.id)
+                    seekTo(seconds: skip.endTime)
+                    showSkipIndicator(skip.skippedToast)
+                }
+
                 // Trigger rolling pre-cache ONLY after >= 30% watched of current episode
                 if !didTriggerRollingPreCache && duration > 30 && (currentTime / duration) >= 0.30 {
                     didTriggerRollingPreCache = true
@@ -2067,7 +2149,11 @@ struct AnimePlayerView: View {
             Task { @MainActor in
                 endSpeedBoostIfNeeded()
                 lastWatchTickWallClock = nil
+                if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
+                    lastEpisodeHRSummary = hrSummary
+                }
                 markCurrentEpisodeComplete()
+                store.scheduleCloudSyncPush()
                 if !didTriggerPostWatchCleanup {
                     triggerPostWatchCleanupCheck()
                 }
@@ -2098,6 +2184,15 @@ struct AnimePlayerView: View {
     private func cleanupPlayer() {
         endSpeedBoostIfNeeded()
         lastWatchTickWallClock = nil
+        if HeartRateSessionManager.shared.isRecording {
+            if duration > 30 && (currentTime / duration) >= 0.85 {
+                if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
+                    lastEpisodeHRSummary = hrSummary
+                }
+            } else {
+                HeartRateSessionManager.shared.discardCurrentSession()
+            }
+        }
         persistCurrentWatchPosition(force: true)
         loadedPlayerEpisodeNumber = nil
         detachItemObservers()
@@ -2116,6 +2211,7 @@ struct AnimePlayerView: View {
             lastWatchTickWallClock = nil
             persistCurrentWatchPosition(force: true)
             store.watchTime.flushNow()
+            store.scheduleCloudSyncPush()
         } else {
             player.play()
             player.rate = isSpeedBoosted ? 2.0 : playbackRate
@@ -2513,6 +2609,20 @@ struct AnimePlayerView: View {
                             Spacer()
 
                             HStack(spacing: 10) {
+                                if let _ = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
+                                    Button {
+                                        showHRGraphSheet = true
+                                    } label: {
+                                        Label("Pulse Graph", systemImage: "waveform.path.ecg")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(Color.pink.opacity(0.24), in: Capsule())
+                                            .foregroundStyle(.pink)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Button {
                                     withAnimation(.easeOut(duration: 0.22)) {
                                         showPostSeriesWatchNext = false
@@ -2817,9 +2927,11 @@ private struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
     let onPiPReady: (AVPictureInPictureController?) -> Void
+    let onPiPStateChanged: (Bool) -> Void
+    let onRestoreUI: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onPiPStateChanged: onPiPStateChanged, onRestoreUI: onRestoreUI)
     }
 
     func makeUIView(context: Context) -> PlayerSurfaceUIView {
@@ -2831,6 +2943,7 @@ private struct PlayerLayerView: UIViewRepresentable {
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
             pip?.canStartPictureInPictureAutomaticallyFromInline = true
+            pip?.delegate = context.coordinator
             context.coordinator.pipController = pip
             DispatchQueue.main.async {
                 onPiPReady(pip)
@@ -2840,6 +2953,8 @@ private struct PlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerSurfaceUIView, context: Context) {
+        context.coordinator.onPiPStateChanged = onPiPStateChanged
+        context.coordinator.onRestoreUI = onRestoreUI
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
@@ -2848,8 +2963,38 @@ private struct PlayerLayerView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
         var pipController: AVPictureInPictureController?
+        var onPiPStateChanged: (Bool) -> Void
+        var onRestoreUI: () -> Void
+
+        init(onPiPStateChanged: @escaping (Bool) -> Void, onRestoreUI: @escaping () -> Void) {
+            self.onPiPStateChanged = onPiPStateChanged
+            self.onRestoreUI = onRestoreUI
+        }
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            DispatchQueue.main.async {
+                self.onPiPStateChanged(true)
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            DispatchQueue.main.async {
+                self.onPiPStateChanged(false)
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            DispatchQueue.main.async {
+                self.onPiPStateChanged(false)
+                self.onRestoreUI()
+                completionHandler(true)
+            }
+        }
     }
 }
 

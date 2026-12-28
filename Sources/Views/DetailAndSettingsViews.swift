@@ -1311,6 +1311,8 @@ struct SettingsView: View {
     @State private var suwayomiTestSuccess = false
     @State private var showDownloads = false
     @State private var showEpisodeDownloads = false
+    @State private var showStorageManager = false
+    @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
     @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
     @State private var showImportSyncSheet = false
@@ -1821,6 +1823,10 @@ struct SettingsView: View {
             EpisodeDownloadsManagerSheet()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $showStorageManager) {
+            StorageManagerView()
+                .environmentObject(store)
+        }
         .sheet(isPresented: $showSuwayomiRepos) {
             SuwayomiReposAndExtensionsSheet()
                 .environmentObject(store)
@@ -2170,6 +2176,51 @@ struct SettingsView: View {
 
     private var storageAndHealthSection: some View {
         Section {
+            Toggle("Auto-Skip OP/ED", isOn: $autoSkipOPED)
+
+            Toggle(
+                "Episode Heart Rate Graph (AirPods)",
+                isOn: Binding(
+                    get: { HeartRateSessionManager.shared.isEnabled },
+                    set: { enabled in
+                        if enabled {
+                            Task {
+                                let granted = await HeartRateSessionManager.shared.requestAuthorizationIfNeeded()
+                                await MainActor.run {
+                                    HeartRateSessionManager.shared.isEnabled = granted
+                                }
+                            }
+                        } else {
+                            HeartRateSessionManager.shared.isEnabled = false
+                        }
+                    }
+                )
+            )
+
+            if let hrNote = HeartRateSessionManager.shared.statusNote {
+                Label(hrNote, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                showStorageManager = true
+            } label: {
+                HStack {
+                    Label("Storage & Cache", systemImage: "externaldrive.fill")
+                    Spacer()
+                    Text(
+                        EpisodeCacheManager.formatBytes(
+                            store.episodeCache.autoCacheBytes
+                                + store.episodeCache.manualDownloadsBytes
+                                + store.offlineChapters.totalStorageBytes
+                        )
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+            }
+
             Toggle(
                 "Smart Episode Pre-Cache",
                 isOn: Binding(
@@ -2218,10 +2269,10 @@ struct SettingsView: View {
                     set: { store.episodeCache.maxAutoCacheGB = $0 }
                 )
             ) {
+                Text("Off").tag(0)
                 Text("2 GB").tag(2)
-                Text("4 GB").tag(4)
-                Text("8 GB").tag(8)
-                Text("16 GB").tag(16)
+                Text("5 GB").tag(5)
+                Text("10 GB").tag(10)
             }
 
             HStack {
@@ -2395,6 +2446,7 @@ private struct SeanimeAnimeSection: View {
     @State private var activeDirectModule: DirectSourceModule?
     @State private var activeDirectMediaId: String?
     @State private var directEpisodes: [DirectEpisode] = []
+    @State private var activeHRGraphSummary: EpisodeHeartRateSummary? = nil
 
     private var currentProgress: Int {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
@@ -2734,6 +2786,9 @@ private struct SeanimeAnimeSection: View {
                 await loadEpisodes()
             }
         }
+        .sheet(item: $activeHRGraphSummary) { summary in
+            EpisodeHeartRateGraphView(summary: summary)
+        }
         .sheet(isPresented: $showProviderSearch) {
             SeanimeProviderSearchSheet(item: item, initialDub: isDub) { match in
                 selectedProvider = match.providerId
@@ -2921,6 +2976,20 @@ private struct SeanimeAnimeSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let hrSummary = HeartRateSessionManager.shared.summary(anilistId: item.anilistId, episodeNumber: ep.number) {
+                Button {
+                    activeHRGraphSummary = hrSummary
+                } label: {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.pink)
+                        .padding(6)
+                        .background(Color.pink.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("View Episode Pulse Graph")
+            }
 
             episodeDownloadControl(for: ep, title: epTitle)
 

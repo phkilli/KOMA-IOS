@@ -100,6 +100,25 @@ final class OfflineChapterStore: ObservableObject {
         downloadedChapters.reduce(0) { $0 + $1.totalBytes }
     }
 
+    func groupedDownloadedSeries() -> [(mediaItemId: String, title: String, chapters: [DownloadedChapterRecord], totalBytes: Int64)] {
+        let grouped = Dictionary(grouping: downloadedChapters, by: \.mediaItemId)
+        return grouped.map { (itemId, list) in
+            let sorted = list.sorted { $0.chapterNumber < $1.chapterNumber }
+            let total = sorted.reduce(Int64(0)) { $0 + $1.totalBytes }
+            return (
+                mediaItemId: itemId,
+                title: sorted.first?.mangaTitle ?? "Manga",
+                chapters: sorted,
+                totalBytes: total
+            )
+        }
+        .sorted { $0.totalBytes > $1.totalBytes }
+    }
+
+    func deleteAllChapters(for mediaItemId: String) {
+        deleteAllForManga(mediaItemId: mediaItemId)
+    }
+
     var formattedTotalSize: String {
         ByteCountFormatter.string(fromByteCount: totalStorageBytes, countStyle: .file)
     }

@@ -58,6 +58,19 @@ struct MangaReaderView: View {
     @State private var isLandscapePad = false
     @State private var lastReaderInteractionAt: Date = Date()
 
+    @AppStorage("koma_webtoon_seamless") private var seamlessWebtoonEnabled: Bool = true
+    @AppStorage("koma_reader_autoscroll_speed") private var autoScrollSpeed: Double = 1.0
+    @AppStorage("koma_airpods_reader_mode") private var airPodsModeRaw: String = AirPodsControlMode.off.rawValue
+    @State private var isAutoScrolling = false
+    @State private var autoScrollPausedByDrag = false
+    @State private var airPodsController = AirPodsReaderController()
+    @State private var showReaderSettingsSheet = false
+    @State private var autoAdvanceTriggeredForChapterId: Int? = nil
+
+    private var selectedAirPodsMode: AirPodsControlMode {
+        AirPodsControlMode(rawValue: airPodsModeRaw) ?? .off
+    }
+
     init(context: ReaderLaunchContext) {
         self.context = context
         let clamped = min(max(0, context.initialIndex), max(0, context.chapters.count - 1))
@@ -148,6 +161,28 @@ struct MangaReaderView: View {
                     hudOverlay
                         .transition(.opacity)
                 }
+
+                if readerMode == .webtoon && autoScrollPausedByDrag && !isAutoScrolling {
+                    VStack {
+                        Spacer()
+                        Button {
+                            autoScrollPausedByDrag = false
+                            isAutoScrolling = true
+                        } label: {
+                            Label("Resume Auto-Scroll", systemImage: "play.fill")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(store.selectedTheme.accentColor.opacity(0.75), lineWidth: 1))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.35), radius: 10)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, showHUD ? 148 : 34)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .onAppear {
                 isLandscapePad = landscapePad
@@ -181,12 +216,18 @@ struct MangaReaderView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             noteReaderInteraction()
+            configureAirPodsController()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            isAutoScrolling = false
+            airPodsController.deactivate()
             saveCurrentReadingProgress()
             store.watchTime.flushNow()
             store.scheduleCloudSyncPush()
+        }
+        .onChange(of: airPodsModeRaw) { _, _ in
+            configureAirPodsController()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
@@ -194,9 +235,20 @@ struct MangaReaderView: View {
                 noteReaderInteraction()
             } else if newPhase == .background || newPhase == .inactive {
                 UIApplication.shared.isIdleTimerDisabled = false
+                isAutoScrolling = false
                 saveCurrentReadingProgress()
                 store.watchTime.flushNow()
+                store.scheduleCloudSyncPush()
             }
+        }
+        .sheet(isPresented: $showReaderSettingsSheet) {
+            ReaderSettingsSheet(
+                seamlessWebtoonEnabled: $seamlessWebtoonEnabled,
+                autoScrollSpeed: $autoScrollSpeed,
+                airPodsModeRaw: $airPodsModeRaw,
+                isHeadMotionAvailable: airPodsController.isHeadMotionAvailable,
+                accentColor: store.selectedTheme.accentColor
+            )
         }
         .task {
             while !Task.isCancelled {
@@ -259,6 +311,29 @@ struct MangaReaderView: View {
         if readerMode == .webtoon {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) {
+                    WebtoonAutoScrollBridge(
+                        isScrolling: isAutoScrolling,
+                        speedMultiplier: autoScrollSpeed,
+                        onUserDrag: {
+                            if isAutoScrolling {
+                                isAutoScrolling = false
+                                autoScrollPausedByDrag = true
+                            }
+                            noteReaderInteraction()
+                        },
+                        onReachedBottom: {
+                            if seamlessWebtoonEnabled,
+                               hasNextChapter,
+                               let ch = activeChapter,
+                               autoAdvanceTriggeredForChapterId != ch.id {
+                                autoAdvanceTriggeredForChapterId = ch.id
+                                markCurrentChapterComplete()
+                                currentChapterIndex += 1
+                            }
+                        }
+                    )
+                    .frame(height: 0)
+
                     ForEach(0..<pageCount, id: \.self) { index in
                         webtoonPageView(index: index)
                             .onAppear {
@@ -266,6 +341,9 @@ struct MangaReaderView: View {
                                 currentPage = index
                                 ensurePageLoaded(index: index)
                                 prefetchAround(index: index)
+                                if index >= max(0, pageCount - 3) {
+                                    prefetchNextChapterMetadataIfNeeded()
+                                }
                                 if index >= pageCount - 1 {
                                     markCurrentChapterComplete()
                                 }
@@ -279,6 +357,10 @@ struct MangaReaderView: View {
                 DragGesture(minimumDistance: 6)
                     .onChanged { _ in
                         noteReaderInteraction()
+                        if isAutoScrolling {
+                            isAutoScrolling = false
+                            autoScrollPausedByDrag = true
+                        }
                     }
             )
             .contentShape(Rectangle())
@@ -555,6 +637,12 @@ struct MangaReaderView: View {
                             )
                         }
                     }
+                    Divider()
+                    Button {
+                        showReaderSettingsSheet = true
+                    } label: {
+                        Label("Reader & AirPods Settings", systemImage: "airpodspro")
+                    }
                 } label: {
                     Image(systemName: readerMode.icon)
                         .font(.subheadline.weight(.semibold))
@@ -580,6 +668,49 @@ struct MangaReaderView: View {
             // Bottom Bar
             if pageCount > 0 {
                 VStack(spacing: 10) {
+                    if readerMode == .webtoon {
+                        HStack(spacing: 10) {
+                            Button {
+                                autoScrollPausedByDrag = false
+                                isAutoScrolling.toggle()
+                            } label: {
+                                Label(
+                                    isAutoScrolling ? "Pause" : "Auto-Scroll",
+                                    systemImage: isAutoScrolling ? "pause.fill" : "play.fill"
+                                )
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isAutoScrolling ? store.selectedTheme.accentColor : Color.white.opacity(0.16),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(value: $autoScrollSpeed, in: 0.25...4.0, step: 0.25)
+                                .tint(store.selectedTheme.accentColor)
+
+                            Text(String(format: "%.2gx", autoScrollSpeed))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(width: 36, alignment: .trailing)
+
+                            Button {
+                                showReaderSettingsSheet = true
+                            } label: {
+                                Image(systemName: selectedAirPodsMode == .off ? "airpodspro" : "airpodspro.chargingcase.wireless.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(selectedAirPodsMode == .off ? .white.opacity(0.75) : store.selectedTheme.accentColor)
+                                    .frame(width: 30, height: 30)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("AirPods Reader Controls")
+                        }
+                    }
+
                     if pageCount > 1 {
                         Slider(
                             value: Binding(
@@ -1290,6 +1421,26 @@ struct DownloadsSheet: View {
         )
     }
 
+    private func configureAirPodsController() {
+        airPodsController.onToggleAutoScroll = { [self] in
+            guard self.readerMode == .webtoon else { return }
+            self.autoScrollPausedByDrag = false
+            self.isAutoScrolling.toggle()
+            self.store.showToast(self.isAutoScrolling ? "Auto-Scroll On" : "Auto-Scroll Paused")
+        }
+        airPodsController.onIncreaseSpeed = { [self] in
+            let next = min(4.0, (self.autoScrollSpeed + 0.5).roundedToQuarter())
+            self.autoScrollSpeed = next
+            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
+        }
+        airPodsController.onDecreaseSpeed = { [self] in
+            let next = max(0.25, (self.autoScrollSpeed - 0.5).roundedToQuarter())
+            self.autoScrollSpeed = next
+            self.store.showToast(String(format: "Scroll Speed %.2gx", next))
+        }
+        airPodsController.activate(mode: selectedAirPodsMode)
+    }
+
     private func fallbackMediaItem(from record: DownloadedChapterRecord) -> MediaItem {
         let subType = MangaSubFilter(rawValue: record.mangaSubTypeRaw)
         let country: String?
@@ -1338,5 +1489,186 @@ struct DownloadsSheet: View {
             nextAiringAt: nil,
             relations: []
         )
+    }
+}
+
+private extension Double {
+    func roundedToQuarter() -> Double {
+        (self * 4.0).rounded() / 4.0
+    }
+}
+
+// MARK: - CADisplayLink Webtoon Auto-Scroll Bridge
+
+private struct WebtoonAutoScrollBridge: UIViewRepresentable {
+    let isScrolling: Bool
+    let speedMultiplier: Double
+    let onUserDrag: () -> Void
+    let onReachedBottom: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        context.coordinator.anchorView = view
+        context.coordinator.updateRunning(isScrolling: isScrolling)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.anchorView = uiView
+        context.coordinator.updateRunning(isScrolling: isScrolling)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    final class Coordinator: NSObject {
+        var parent: WebtoonAutoScrollBridge
+        weak var anchorView: UIView?
+        private var displayLink: CADisplayLink?
+        private var lastTimestamp: CFTimeInterval = 0
+
+        init(parent: WebtoonAutoScrollBridge) {
+            self.parent = parent
+        }
+
+        func updateRunning(isScrolling: Bool) {
+            if isScrolling {
+                if displayLink == nil {
+                    lastTimestamp = 0
+                    let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+                    link.add(to: .main, forMode: .common)
+                    displayLink = link
+                }
+            } else {
+                stop()
+            }
+        }
+
+        func stop() {
+            displayLink?.invalidate()
+            displayLink = nil
+            lastTimestamp = 0
+        }
+
+        @objc private func step(_ link: CADisplayLink) {
+            if lastTimestamp == 0 {
+                lastTimestamp = link.timestamp
+                return
+            }
+            let dt = min(max(link.timestamp - lastTimestamp, 0), 0.1)
+            lastTimestamp = link.timestamp
+
+            guard let scrollView = findEnclosingScrollView(from: anchorView) else { return }
+
+            if scrollView.isTracking || scrollView.isDragging {
+                DispatchQueue.main.async {
+                    self.parent.onUserDrag()
+                }
+                return
+            }
+
+            let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+            guard maxOffsetY > 0 else { return }
+
+            let pointsPerSecond = max(0.25, parent.speedMultiplier) * 90.0
+            let nextY = scrollView.contentOffset.y + CGFloat(pointsPerSecond * dt)
+
+            if nextY >= maxOffsetY - 2 {
+                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: maxOffsetY), animated: false)
+                DispatchQueue.main.async {
+                    self.parent.onReachedBottom()
+                }
+            } else {
+                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: nextY), animated: false)
+            }
+        }
+
+        private func findEnclosingScrollView(from view: UIView?) -> UIScrollView? {
+            var current = view?.superview
+            while let candidate = current {
+                if let sv = candidate as? UIScrollView {
+                    return sv
+                }
+                current = candidate.superview
+            }
+            return nil
+        }
+    }
+}
+
+// MARK: - Reader & AirPods Settings Sheet
+
+private struct ReaderSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @Binding var seamlessWebtoonEnabled: Bool
+    @Binding var autoScrollSpeed: Double
+    @Binding var airPodsModeRaw: String
+    let isHeadMotionAvailable: Bool
+    let accentColor: Color
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Webtoon Reader") {
+                    Toggle("Seamless Chapter Transition", isOn: $seamlessWebtoonEnabled)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Auto-Scroll Speed")
+                            Spacer()
+                            Text(String(format: "%.2gx", autoScrollSpeed))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $autoScrollSpeed, in: 0.25...4.0, step: 0.25)
+                            .tint(accentColor)
+                    }
+                }
+
+                Section {
+                    Picker("AirPods Controls", selection: $airPodsModeRaw) {
+                        ForEach(AirPodsControlMode.allCases) { mode in
+                            VStack(alignment: .leading) {
+                                Text(mode.rawValue)
+                            }
+                            .tag(mode.rawValue)
+                        }
+                    }
+
+                    if let selected = AirPodsControlMode(rawValue: airPodsModeRaw) {
+                        Text(selected.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if airPodsModeRaw == AirPodsControlMode.headMotion.rawValue && !isHeadMotionAvailable {
+                        Label("Connect AirPods Pro/Max for head motion control.", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("AirPods Hands-Free")
+                } footer: {
+                    Text("Stem Squeeze uses a silent audio loop to capture single/double/triple squeezes. Head Motion keeps your music playing while detecting a quick nod to toggle auto-scroll.")
+                }
+            }
+            .navigationTitle("Reader Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
     }
 }

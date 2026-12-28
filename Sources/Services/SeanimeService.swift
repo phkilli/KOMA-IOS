@@ -788,66 +788,6 @@ enum ExternalPlayerLauncher {
     }
 }
 
-// MARK: - AniSkip API (Opening / Ending Skip Timestamps)
-struct AniSkipInterval: Hashable, Sendable, Identifiable {
-    var id: String { "\(skipType)-\(startTime)-\(endTime)" }
-    let skipType: String
-    let startTime: Double
-    let endTime: Double
-
-    var label: String {
-        switch skipType.lowercased() {
-        case "op", "mixed-op": return "Skip Intro"
-        case "ed", "mixed-ed": return "Skip Outro"
-        case "recap": return "Skip Recap"
-        default: return "Skip"
-        }
-    }
-}
-
-enum AniSkipService {
-    static func fetchSkipTimes(malId: Int, episodeNumber: Int) async -> [AniSkipInterval] {
-        guard malId > 0, episodeNumber > 0,
-              let url = URL(string: "https://api.aniskip.com/v2/skip-times/\(malId)/\(episodeNumber)?types=op&types=ed&episodeLength=0") else {
-            return []
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 8
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(AniSkipResponse.self, from: data),
-              decoded.found == true else {
-            return []
-        }
-
-        return (decoded.results ?? []).compactMap { item in
-            guard let interval = item.interval,
-                  interval.endTime > interval.startTime else { return nil }
-            return AniSkipInterval(
-                skipType: item.skipType ?? "op",
-                startTime: interval.startTime,
-                endTime: interval.endTime
-            )
-        }
-    }
-}
-
-private struct AniSkipResponse: Decodable {
-    let found: Bool?
-    let results: [AniSkipResult]?
-}
-
-private struct AniSkipResult: Decodable {
-    let interval: AniSkipIntervalDTO?
-    let skipType: String?
-}
-
-private struct AniSkipIntervalDTO: Decodable {
-    let startTime: Double
-    let endTime: Double
-}
-
 // MARK: - AniZip Rich Episode Metadata (16:9 Stills, Titles, Runtime, Summaries)
 struct RichEpisodeMetadata: Hashable, Sendable {
     let number: Int

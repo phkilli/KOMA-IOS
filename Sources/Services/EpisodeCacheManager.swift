@@ -672,8 +672,11 @@ final class EpisodeCacheManager {
         let rawPolicy = defaults.string(forKey: "koma_ep_post_watch_policy") ?? PostWatchCleanupPolicy.autoDelete.rawValue
         self.postWatchPolicy = PostWatchCleanupPolicy(rawValue: rawPolicy) ?? .autoDelete
 
-        let savedGB = defaults.integer(forKey: "koma_ep_max_autocache_gb")
-        self.maxAutoCacheGB = savedGB > 0 ? savedGB : 4
+        if defaults.object(forKey: "koma_ep_max_autocache_gb") == nil {
+            self.maxAutoCacheGB = 5
+        } else {
+            self.maxAutoCacheGB = max(0, defaults.integer(forKey: "koma_ep_max_autocache_gb"))
+        }
 
         let fm = FileManager.default
         let cachesBase = (try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
@@ -1253,8 +1256,29 @@ final class EpisodeCacheManager {
         }
     }
 
+    func deleteAllCachedEpisodes(for anilistId: Int) {
+        deleteAllForAnime(anilistId: anilistId, pinnedOnly: false)
+    }
+
+    @discardableResult
+    func clearWatchedEpisodes(watchHistory: LocalWatchHistoryStore) -> Int {
+        let watchedIds = records.values.filter { rec in
+            guard let epProg = watchHistory.record(for: rec.anilistId)?.episodes[rec.episodeNumber] else {
+                return false
+            }
+            if epProg.isCompleted { return true }
+            return epProg.durationSeconds > 10 && (epProg.positionSeconds / epProg.durationSeconds) >= 0.85
+        }.map(\.id)
+
+        for id in watchedIds {
+            deleteCachedEpisode(id: id)
+        }
+        return watchedIds.count
+    }
+
     private func enforceAutoCacheLRULimit(protectedEpisodeId: String?) {
-        let maxBytes = Int64(max(1, maxAutoCacheGB)) * 1_073_741_824
+        guard maxAutoCacheGB > 0 else { return }
+        let maxBytes = Int64(maxAutoCacheGB) * 1_073_741_824
         var currentBytes = autoCacheBytes
         guard currentBytes > maxBytes else { return }
 

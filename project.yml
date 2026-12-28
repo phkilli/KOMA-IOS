@@ -51,6 +51,9 @@ targets:
           NSAllowsLocalNetworking: true
         UIBackgroundModes:
           - audio
+        NSMotionUsageDescription: "Koma uses AirPods head motion to toggle hands-free manga auto-scroll while reading."
+        NSHealthShareUsageDescription: "Koma reads your heart rate from AirPods during anime episodes to build an Episode Pulse Graph."
+        NSHealthUpdateUsageDescription: "Koma starts a temporary local session during episodes to read live AirPods heart rate and discards it immediately without saving workouts."
         LSApplicationQueriesSchemes:
           - vlc-x-callback
           - vlc
