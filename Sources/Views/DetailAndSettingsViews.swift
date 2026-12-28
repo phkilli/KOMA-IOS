@@ -1312,6 +1312,7 @@ struct SettingsView: View {
     @State private var showDownloads = false
     @State private var showEpisodeDownloads = false
     @State private var showStorageManager = false
+    @State private var showShortcutHRGuide = false
     @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
     @State private var showSuwayomiRepos = false
     @State private var showClearHistoryConfirm = false
@@ -1827,6 +1828,9 @@ struct SettingsView: View {
             StorageManagerView()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $showShortcutHRGuide) {
+            ShortcutHeartRateGuideSheet()
+        }
         .sheet(isPresented: $showSuwayomiRepos) {
             SuwayomiReposAndExtensionsSheet()
                 .environmentObject(store)
@@ -2201,6 +2205,18 @@ struct SettingsView: View {
                 Label(hrNote, systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Button {
+                HeartRateSessionManager.shared.launchShortcutImport()
+            } label: {
+                Label("Import via Apple Shortcuts (Free)", systemImage: "waveform.path.ecg")
+            }
+
+            Button {
+                showShortcutHRGuide = true
+            } label: {
+                Label("Apple Shortcuts Setup Guide", systemImage: "questionmark.circle")
             }
 
             Button {
@@ -4732,6 +4748,73 @@ struct EpisodeDownloadsManagerSheet: View {
             .fullScreenCover(item: $playerContext) { ctx in
                 AnimePlayerView(context: ctx)
                     .environmentObject(store)
+            }
+        }
+    }
+}
+
+private struct ShortcutHeartRateGuideSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private let steps: [(number: Int, title: String, detail: String)] = [
+        (1, "Split Shortcut Input by |", "Add the \"Split Text\" action on Shortcut Input using Custom separator `|`."),
+        (2, "Find Health Samples", "Add \"Find Health Samples\" where Type is Heart Rate, and Start Date is between Item 1 and Item 2 of the split text."),
+        (3, "Format each sample", "Repeat with each sample and format it as `timestamp,bpm` (ISO 8601 date or epoch seconds), then combine the lines with `;`."),
+        (4, "Open URL in Koma", "Add \"Open URL\" with `koma://heartrate?data=<formattedSamples>` (URL-encode the formatted samples first).")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("Create one free Shortcut named **KomaHeartRate** in the Apple Shortcuts app. Koma passes the episode's start and end time automatically and draws the Pulse Graph when Shortcuts opens Koma back up.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("4-Action Shortcut Setup") {
+                    ForEach(steps, id: \.number) { step in
+                        HStack(alignment: .top, spacing: 12) {
+                            Text("\(step.number)")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 24, height: 24)
+                                .background(Color.pink, in: Circle())
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(step.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(step.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Shortcut Name & Input") {
+                    LabeledContent("Exact Name", value: "KomaHeartRate")
+                    LabeledContent("Input Format", value: "<startISO>|<endISO>")
+                    LabeledContent("Callback URL", value: "koma://heartrate?data=...")
+                }
+
+                Section {
+                    Button {
+                        HeartRateSessionManager.shared.launchShortcutImport()
+                    } label: {
+                        Label("Test Shortcut Import Now", systemImage: "play.circle.fill")
+                            .fontWeight(.semibold)
+                    }
+                }
+            }
+            .navigationTitle("Heart Rate Shortcut Guide")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
             }
         }
     }

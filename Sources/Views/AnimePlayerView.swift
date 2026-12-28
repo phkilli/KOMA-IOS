@@ -103,6 +103,7 @@ struct AnimePlayerView: View {
     // Heart Rate Tracking
     @State private var lastEpisodeHRSummary: EpisodeHeartRateSummary? = nil
     @State private var showHRGraphSheet = false
+    @State private var episodeStartDate: Date? = nil
 
     // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
@@ -1270,6 +1271,30 @@ struct AnimePlayerView: View {
                                     .foregroundStyle(.pink)
                             }
                             .accessibilityLabel("Episode Pulse Graph")
+                        } else {
+                            Button {
+                                upNextTimerTask?.cancel()
+                                if let alId = activeItem.anilistId {
+                                    let start = episodeStartDate ?? Date().addingTimeInterval(-max(60, duration))
+                                    HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
+                                        anilistId: alId,
+                                        episodeNumber: currentEpisodeNumber,
+                                        animeTitle: activeItem.title,
+                                        startDate: start,
+                                        endDate: Date(),
+                                        durationSeconds: duration
+                                    )
+                                }
+                                HeartRateSessionManager.shared.launchShortcutImport()
+                            } label: {
+                                Image(systemName: "heart.text.square.fill")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.pink.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(.pink)
+                            }
+                            .accessibilityLabel("Import via Apple Shortcuts (Free)")
                         }
 
                         Button("Cancel") {
@@ -1395,6 +1420,7 @@ struct AnimePlayerView: View {
         autoSkippedIntervalIds = []
         didRefetchAniSkipWithDuration = false
         lastEpisodeHRSummary = nil
+        episodeStartDate = nil
 
         // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback before any network calls!
         if !skipOfflineCache,
@@ -1995,6 +2021,9 @@ struct AnimePlayerView: View {
                             }
                         }
                     }
+                    if episodeStartDate == nil {
+                        episodeStartDate = Date()
+                    }
                     if let alId = activeItem.anilistId, HeartRateSessionManager.shared.isEnabled && !HeartRateSessionManager.shared.isRecording {
                         HeartRateSessionManager.shared.startEpisodeSession(
                             anilistId: alId,
@@ -2153,6 +2182,16 @@ struct AnimePlayerView: View {
                 if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
                     lastEpisodeHRSummary = hrSummary
                 }
+                if let alId = activeItem.anilistId, let startDate = episodeStartDate {
+                    HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
+                        anilistId: alId,
+                        episodeNumber: currentEpisodeNumber,
+                        animeTitle: activeItem.title,
+                        startDate: startDate,
+                        endDate: Date(),
+                        durationSeconds: duration
+                    )
+                }
                 markCurrentEpisodeComplete()
                 store.scheduleCloudSyncPush()
                 if !didTriggerPostWatchCleanup {
@@ -2185,6 +2224,16 @@ struct AnimePlayerView: View {
     private func cleanupPlayer() {
         endSpeedBoostIfNeeded()
         lastWatchTickWallClock = nil
+        if let alId = activeItem.anilistId, let startDate = episodeStartDate {
+            HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
+                anilistId: alId,
+                episodeNumber: currentEpisodeNumber,
+                animeTitle: activeItem.title,
+                startDate: startDate,
+                endDate: Date(),
+                durationSeconds: duration
+            )
+        }
         if HeartRateSessionManager.shared.isRecording {
             if duration > 30 && (currentTime / duration) >= 0.85 {
                 if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
@@ -2615,6 +2664,29 @@ struct AnimePlayerView: View {
                                         showHRGraphSheet = true
                                     } label: {
                                         Label("Pulse Graph", systemImage: "waveform.path.ecg")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(Color.pink.opacity(0.24), in: Capsule())
+                                            .foregroundStyle(.pink)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Button {
+                                        if let alId = activeItem.anilistId {
+                                            let start = episodeStartDate ?? Date().addingTimeInterval(-max(60, duration))
+                                            HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
+                                                anilistId: alId,
+                                                episodeNumber: currentEpisodeNumber,
+                                                animeTitle: activeItem.title,
+                                                startDate: start,
+                                                endDate: Date(),
+                                                durationSeconds: duration
+                                            )
+                                        }
+                                        HeartRateSessionManager.shared.launchShortcutImport()
+                                    } label: {
+                                        Label("Import via Apple Shortcuts (Free)", systemImage: "waveform.path.ecg")
                                             .font(.caption.weight(.bold))
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 9)
