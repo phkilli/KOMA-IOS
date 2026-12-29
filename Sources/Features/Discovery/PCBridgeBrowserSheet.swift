@@ -323,7 +323,18 @@ struct PCBridgeBrowserSheet: View {
             relations: []
         )
         let mappedChs = chapters.enumerated().map { idx, ch in
-            SuwayomiChapter(id: idx + 1, name: ch.name, chapterNumber: ch.chapterNumber, isRead: false, pageCount: 0, scanlator: nil, uploadDate: nil)
+            SuwayomiChapter(
+                id: idx + 1,
+                mangaId: 0,
+                name: ch.name,
+                chapterNumber: ch.chapterNumber,
+                isRead: false,
+                isDownloaded: false,
+                pageCount: 0,
+                scanlator: nil,
+                uploadDate: nil,
+                lastPageRead: 0
+            )
         }
         selectedMedia = nil
         readerContext = ReaderLaunchContext(

@@ -71,7 +71,7 @@ final class KomaPCBridgeService {
             if bridgePIN.isEmpty {
                 KeychainHelper.delete(for: "koma_pc_bridge_pin")
             } else {
-                KeychainHelper.save(bridgePIN, forKey: "koma_pc_bridge_pin")
+                KeychainHelper.save(bridgePIN, for: "koma_pc_bridge_pin")
             }
         }
     }
@@ -128,7 +128,7 @@ final class KomaPCBridgeService {
         conn.start(queue: resolveQueue)
     }
 
-    private static func cleanHostString(_ host: NWEndpoint.Host) -> String {
+    nonisolated private static func cleanHostString(_ host: NWEndpoint.Host) -> String {
         switch host {
         case .ipv4(let addr):
             return "\(addr)".split(separator: "%").first.map(String.init) ?? ""
@@ -189,7 +189,8 @@ final class KomaPCBridgeService {
     }
 
     func search(sourceId: String, query: String, page: Int = 1) async throws -> [PCBridgeMediaItem] {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/search")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/search")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "query", value: query),
@@ -199,7 +200,8 @@ final class KomaPCBridgeService {
     }
 
     func fetchDetails(sourceId: String, url mediaURL: String) async throws -> PCBridgeMediaDetail {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/details")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/details")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "url", value: mediaURL)
@@ -208,7 +210,8 @@ final class KomaPCBridgeService {
     }
 
     func fetchEpisodes(sourceId: String, url mediaURL: String) async throws -> [PCBridgeEpisode] {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/episodes")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/episodes")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "url", value: mediaURL)
@@ -217,7 +220,8 @@ final class KomaPCBridgeService {
     }
 
     func fetchVideos(sourceId: String, url episodeURL: String) async throws -> [PCBridgeVideo] {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/videos")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/videos")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "url", value: episodeURL)
@@ -226,7 +230,8 @@ final class KomaPCBridgeService {
     }
 
     func fetchChapters(sourceId: String, url mediaURL: String) async throws -> [PCBridgeChapter] {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/chapters")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/chapters")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "url", value: mediaURL)
@@ -235,7 +240,8 @@ final class KomaPCBridgeService {
     }
 
     func fetchPages(sourceId: String, url chapterURL: String) async throws -> [PCBridgePage] {
-        var comps = URLComponents(string: "\(requireBaseURL())/api/v1/pages")!
+        let base = try requireBaseURL()
+        var comps = URLComponents(string: "\(base)/api/v1/pages")!
         comps.queryItems = [
             URLQueryItem(name: "sourceId", value: sourceId),
             URLQueryItem(name: "url", value: chapterURL)
