@@ -681,6 +681,8 @@ private struct AIProfileEditorSheet: View {
     @State private var apiKeyInput = ""
     @State private var isDiscovering = false
     @State private var discoveredModels: [String] = []
+    @State private var isTestingConnection = false
+    @State private var connectionTestResult: KomaAIConnectionTestResult? = nil
 
     var body: some View {
         NavigationStack {
@@ -692,9 +694,12 @@ private struct AIProfileEditorSheet: View {
                             Text(p.rawValue).tag(p)
                         }
                     }
-                    .onChange(of: profile.provider) { _, newProvider in
-                        if profile.baseURL.isEmpty { profile.baseURL = newProvider.defaultBaseURL }
+                    .onChange(of: profile.provider) { oldProvider, newProvider in
+                        if profile.baseURL.isEmpty || profile.baseURL == oldProvider.defaultBaseURL {
+                            profile.baseURL = newProvider.defaultBaseURL
+                        }
                         profile.modelName = newProvider.defaultModel
+                        connectionTestResult = nil
                     }
                 }
 
@@ -735,6 +740,53 @@ private struct AIProfileEditorSheet: View {
                              : "Apple On-Device Foundation Models require iOS 26+ on an Apple Intelligence-eligible device.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Diagnostics") {
+                    Button {
+                        isTestingConnection = true
+                        connectionTestResult = nil
+                        let draftProfile = profile
+                        let draftKey = apiKeyInput
+                        Task {
+                            let result = await KomaAIEngine.shared.testProfileConnection(
+                                draftProfile,
+                                apiKeyOverride: draftKey
+                            )
+                            connectionTestResult = result
+                            isTestingConnection = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Test Connection", systemImage: "bolt.horizontal.circle.fill")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if isTestingConnection {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isTestingConnection)
+
+                    if let result = connectionTestResult {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .foregroundStyle(result.ok ? .green : .red)
+                                Text(result.summary)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(result.ok ? .green : .red)
+                            }
+                            if let detail = result.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
                 }
             }

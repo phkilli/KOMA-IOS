@@ -164,14 +164,14 @@ final class KomaAIService: @unchecked Sendable {
 
     init() {
         let chatCfg = URLSessionConfiguration.ephemeral
-        chatCfg.timeoutIntervalForRequest = 25
-        chatCfg.timeoutIntervalForResource = 75
+        chatCfg.timeoutIntervalForRequest = 60
+        chatCfg.timeoutIntervalForResource = 120
         chatCfg.waitsForConnectivity = false
         self.chatSession = URLSession(configuration: chatCfg)
 
         let testCfg = URLSessionConfiguration.ephemeral
-        testCfg.timeoutIntervalForRequest = 15
-        testCfg.timeoutIntervalForResource = 25
+        testCfg.timeoutIntervalForRequest = 60
+        testCfg.timeoutIntervalForResource = 120
         testCfg.waitsForConnectivity = false
         self.testSession = URLSession(configuration: testCfg)
     }
@@ -209,9 +209,9 @@ final class KomaAIService: @unchecked Sendable {
             let text = try await executeGeminiSingleShotWith503Retry(
                 apiKey: apiKey,
                 model: primaryModel,
-                thinkingLevel: KomaAIThinkingLevel.minimal,
+                thinkingLevel: KomaAIThinkingLevel.low,
                 prompt: "Reply OK",
-                maxOutputTokens: 64,
+                maxOutputTokens: 512,
                 session: testSession
             )
             return "\(text) (\(primaryModel))"
@@ -220,9 +220,9 @@ final class KomaAIService: @unchecked Sendable {
                 let fallbackText = try await executeGeminiSingleShotWith503Retry(
                     apiKey: apiKey,
                     model: KomaAIConfig.defaultGeminiModel,
-                    thinkingLevel: .minimal,
+                    thinkingLevel: .low,
                     prompt: "Reply OK",
-                    maxOutputTokens: 64,
+                    maxOutputTokens: 512,
                     session: testSession,
                     maxRetries: 1
                 )
@@ -254,7 +254,7 @@ final class KomaAIService: @unchecked Sendable {
                 contents: [["role": "user", "parts": [["text": prompt]]]],
                 thinkingLevel: thinkingLevel,
                 maxOutputTokens: maxOutputTokens,
-                timeout: 15
+                timeout: 60
             )
 
             let data: Data
@@ -480,7 +480,7 @@ final class KomaAIService: @unchecked Sendable {
                 contents: contents,
                 thinkingLevel: thinkingLevel,
                 maxOutputTokens: 4096,
-                timeout: 25
+                timeout: 60
             )
 
             let bytes: URLSession.AsyncBytes

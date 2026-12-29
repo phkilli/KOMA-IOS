@@ -83,6 +83,14 @@ struct KomaLoreChatMessage: Codable, Identifiable, Hashable, Sendable {
     let timestamp: Date
 }
 
+struct KomaAIConnectionTestResult: Sendable {
+    let ok: Bool
+    let latencyMs: Int
+    let httpStatus: Int?
+    let summary: String
+    let detail: String?
+}
+
 enum KomaAIEngineError: LocalizedError {
     case noProfileConfigured
     case missingAPIKey(String)
@@ -282,18 +290,22 @@ final class KomaAIEngine {
         saveLoreChats()
     }
 
-    // MARK: - Core Streaming Completion with 2.5s Wi-Fi->Away Auto-Fallback
+    // MARK: - Core Streaming Completion with 2.5s Wi-Fi->Away Auto-Fallback (LAN Only)
+
+    static let minimumMaxOutputTokens: Int = 4096
 
     func streamResponse(
         systemPrompt: String,
         userPrompt: String,
         imageJPEGData: Data? = nil,
+        maxOutputTokens: Int = KomaAIEngine.minimumMaxOutputTokens,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> (fullText: String, engineBadge: String) {
         guard let primary = primaryProfile else {
             throw KomaAIEngineError.noProfileConfigured
         }
 
+        let effectiveMaxTokens = max(maxOutputTokens, Self.minimumMaxOutputTokens)
         let combinedSystem = """
         \(systemPrompt)
         Style instruction: \(persona.instructionPrompt)
@@ -301,14 +313,16 @@ final class KomaAIEngine {
 
         let start = Date()
         do {
-            // Fast 2.5s connection timeout for LAN endpoints so away-from-home seamlessly falls back!
-            let connectTimeout: TimeInterval = (primary.provider == .lanOpenAICompatible && fallbackProfile != nil) ? 2.5 : 18.0
+            // Keep the 2.5s fast-fail timeout STRICTLY for LAN profiles when a fallback is active.
+            // Cloud profiles (Google Gemini & Cloud OpenAI) always get a full 60s request / 120s resource budget.
+            let requestTimeout: TimeInterval = (primary.provider == .lanOpenAICompatible && fallbackProfile != nil) ? 2.5 : 60.0
             let text = try await executeProfile(
                 primary,
                 systemPrompt: combinedSystem,
                 userPrompt: userPrompt,
                 imageJPEGData: imageJPEGData,
-                connectTimeout: connectTimeout,
+                maxOutputTokens: effectiveMaxTokens,
+                requestTimeout: requestTimeout,
                 onToken: onToken
             )
             let badge = "\(primary.name) · \(primary.provider.rawValue)"
@@ -321,7 +335,8 @@ final class KomaAIEngine {
                     systemPrompt: combinedSystem,
                     userPrompt: userPrompt,
                     imageJPEGData: imageJPEGData,
-                    connectTimeout: 20.0,
+                    maxOutputTokens: effectiveMaxTokens,
+                    requestTimeout: 60.0,
                     onToken: onToken
                 )
                 let badge = "Fallback: \(fallback.name)"
@@ -329,6 +344,204 @@ final class KomaAIEngine {
                 return (text, badge)
             }
             throw error
+        }
+    }
+
+    // MARK: - Live Profile Connection Tester
+
+    func testProfileConnection(
+        _ profile: KomaAIProfile,
+        apiKeyOverride: String? = nil
+    ) async -> KomaAIConnectionTestResult {
+        let start = Date()
+        let elapsedMs: () -> Int = {
+            max(1, Int((Date().timeIntervalSince(start) * 1000).rounded()))
+        }
+
+        let rawKey = apiKeyOverride ?? apiKey(for: profile)
+        let sanitizedKey = rawKey.components(separatedBy: .whitespacesAndNewlines).joined()
+
+        switch profile.provider {
+        case .appleOnDevice:
+            if isAppleFoundationModelAvailable {
+                return KomaAIConnectionTestResult(
+                    ok: true,
+                    latencyMs: elapsedMs(),
+                    httpStatus: nil,
+                    summary: "Apple On-Device Ready (\(elapsedMs()) ms)",
+                    detail: "SystemLanguageModel is available on this device."
+                )
+            } else {
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: elapsedMs(),
+                    httpStatus: nil,
+                    summary: "Unavailable (\(elapsedMs()) ms)",
+                    detail: "Apple Foundation Models require iOS 26+ on an Apple Intelligence-eligible device."
+                )
+            }
+
+        case .googleGemini:
+            guard !sanitizedKey.isEmpty else {
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: 0,
+                    httpStatus: nil,
+                    summary: "Missing API Key",
+                    detail: "Paste a Google AI Studio API key before testing."
+                )
+            }
+            let modelId = normalizedGeminiModelId(profile.modelName)
+            let cleanBase = normalizedGeminiBaseURL(profile.baseURL)
+            let encodedModel = modelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelId
+            guard let url = URL(string: "\(cleanBase)/models/\(encodedModel):generateContent") else {
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: elapsedMs(),
+                    httpStatus: nil,
+                    summary: "Invalid Endpoint",
+                    detail: "\(cleanBase)/models/\(encodedModel):generateContent"
+                )
+            }
+
+            // Use 512 tokens for test so thinking models (gemini-helium / gemini-4-*) have room for thinking + "OK".
+            let body: [String: Any] = [
+                "contents": [["role": "user", "parts": [["text": "Reply with OK"]]]],
+                "generationConfig": geminiGenerationConfig(for: modelId, maxOutputTokens: 512)
+            ]
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 60
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(sanitizedKey, forHTTPHeaderField: "x-goog-api-key")
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+                return KomaAIConnectionTestResult(ok: false, latencyMs: elapsedMs(), httpStatus: nil, summary: "Encoding Error", detail: "Could not encode request body.")
+            }
+            req.httpBody = bodyData
+
+            let session = makeSession(requestTimeout: 60, resourceTimeout: 120)
+            defer { session.invalidateAndCancel() }
+
+            do {
+                let (data, response) = try await session.data(for: req)
+                let ms = elapsedMs()
+                let status = (response as? HTTPURLResponse)?.statusCode
+                if let status, (200...299).contains(status) {
+                    let preview = extractGeminiVisibleText(from: data)
+                    let detail = preview.isEmpty ? "Model \(modelId) responded cleanly." : "Reply: \(preview.prefix(160))"
+                    return KomaAIConnectionTestResult(
+                        ok: true,
+                        latencyMs: ms,
+                        httpStatus: status,
+                        summary: "Connected · HTTP \(status) · \(ms) ms",
+                        detail: detail
+                    )
+                } else {
+                    let rawBody = formatErrorBody(data)
+                    return KomaAIConnectionTestResult(
+                        ok: false,
+                        latencyMs: ms,
+                        httpStatus: status,
+                        summary: "Failed · HTTP \(status.map(String.init) ?? "?") · \(ms) ms",
+                        detail: rawBody
+                    )
+                }
+            } catch {
+                let ms = elapsedMs()
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: ms,
+                    httpStatus: nil,
+                    summary: "Network Error · \(ms) ms",
+                    detail: error.localizedDescription
+                )
+            }
+
+        case .lanOpenAICompatible, .cloudOpenAICompatible:
+            if profile.provider == .cloudOpenAICompatible && sanitizedKey.isEmpty {
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: 0,
+                    httpStatus: nil,
+                    summary: "Missing API Key",
+                    detail: "Paste an API key for this cloud provider before testing."
+                )
+            }
+            let cleanBase = normalizedBaseURL(profile.baseURL, defaultURL: profile.provider.defaultBaseURL)
+            guard let url = URL(string: "\(cleanBase)/chat/completions") else {
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: elapsedMs(),
+                    httpStatus: nil,
+                    summary: "Invalid Endpoint",
+                    detail: profile.baseURL
+                )
+            }
+
+            let modelId = profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body: [String: Any] = [
+                "model": modelId.isEmpty ? "local-model" : modelId,
+                "stream": false,
+                "max_tokens": 64,
+                "messages": [
+                    ["role": "user", "content": "Reply with OK"]
+                ]
+            ]
+
+            let reqTimeout: TimeInterval = profile.provider == .cloudOpenAICompatible ? 60 : 15
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = reqTimeout
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !sanitizedKey.isEmpty {
+                req.setValue("Bearer \(sanitizedKey)", forHTTPHeaderField: "Authorization")
+            }
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+                return KomaAIConnectionTestResult(ok: false, latencyMs: elapsedMs(), httpStatus: nil, summary: "Encoding Error", detail: "Could not encode request body.")
+            }
+            req.httpBody = bodyData
+
+            let session = makeSession(
+                requestTimeout: reqTimeout,
+                resourceTimeout: profile.provider == .cloudOpenAICompatible ? 120 : 30
+            )
+            defer { session.invalidateAndCancel() }
+
+            do {
+                let (data, response) = try await session.data(for: req)
+                let ms = elapsedMs()
+                let status = (response as? HTTPURLResponse)?.statusCode
+                if let status, (200...299).contains(status) {
+                    let preview = extractOpenAIVisibleText(from: data)
+                    let detail = preview.isEmpty ? "Endpoint responded cleanly." : "Reply: \(preview.prefix(160))"
+                    return KomaAIConnectionTestResult(
+                        ok: true,
+                        latencyMs: ms,
+                        httpStatus: status,
+                        summary: "Connected · HTTP \(status) · \(ms) ms",
+                        detail: detail
+                    )
+                } else {
+                    let rawBody = formatErrorBody(data)
+                    return KomaAIConnectionTestResult(
+                        ok: false,
+                        latencyMs: ms,
+                        httpStatus: status,
+                        summary: "Failed · HTTP \(status.map(String.init) ?? "?") · \(ms) ms",
+                        detail: rawBody
+                    )
+                }
+            } catch {
+                let ms = elapsedMs()
+                return KomaAIConnectionTestResult(
+                    ok: false,
+                    latencyMs: ms,
+                    httpStatus: nil,
+                    summary: "Network Error · \(ms) ms",
+                    detail: error.localizedDescription
+                )
+            }
         }
     }
 
@@ -340,34 +553,123 @@ final class KomaAIEngine {
         activeEngineBadge = badge
     }
 
+    private func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }
+
+    private func normalizedBaseURL(_ raw: String, defaultURL: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.isEmpty ? defaultURL : trimmed
+        return candidate.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    private func normalizedGeminiBaseURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let otherDefaults = [
+            KomaAIProviderType.lanOpenAICompatible.defaultBaseURL,
+            KomaAIProviderType.cloudOpenAICompatible.defaultBaseURL
+        ]
+        if trimmed.isEmpty || otherDefaults.contains(trimmed) || trimmed.hasSuffix("/v1") {
+            return KomaAIProviderType.googleGemini.defaultBaseURL
+        }
+        return trimmed
+    }
+
+    private func normalizedGeminiModelId(_ raw: String) -> String {
+        var cleaned = raw.components(separatedBy: .whitespacesAndNewlines).joined()
+        if cleaned.hasPrefix("models/") {
+            cleaned = String(cleaned.dropFirst("models/".count))
+        }
+        return cleaned.isEmpty ? "gemini-2.5-flash" : cleaned
+    }
+
+    private func geminiGenerationConfig(for modelId: String, maxOutputTokens: Int) -> [String: Any] {
+        var config: [String: Any] = [
+            "temperature": temperature,
+            "maxOutputTokens": maxOutputTokens
+        ]
+        let lower = modelId.lowercased()
+        // For gemini-helium and gemini-4-* models, set thinkingLevel = "low"
+        // (avoids MINIMAL thought-signature requirements in multi-turn chat and works cleanly on helium & gemini-4-hydrogen).
+        if lower.contains("gemini-helium") || lower.hasPrefix("gemini-4") || lower.contains("gemini-4-") {
+            config["thinkingConfig"] = [
+                "thinkingLevel": "low"
+            ]
+        }
+        return config
+    }
+
+    private func extractGeminiVisibleText(from data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = obj["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            return ""
+        }
+        return parts.compactMap { part -> String? in
+            if let isThought = part["thought"] as? Bool, isThought { return nil }
+            return part["text"] as? String
+        }
+        .joined()
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func extractOpenAIVisibleText(from data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            return ""
+        }
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func formatErrorBody(_ data: Data) -> String {
+        guard !data.isEmpty else { return "Empty error response body." }
+        let text = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if text.isEmpty { return "Non-UTF8 error response (\(data.count) bytes)." }
+        if text.count > 500 {
+            return String(text.prefix(500)) + "…"
+        }
+        return text
+    }
+
     private func executeProfile(
         _ profile: KomaAIProfile,
         systemPrompt: String,
         userPrompt: String,
         imageJPEGData: Data?,
-        connectTimeout: TimeInterval,
+        maxOutputTokens: Int,
+        requestTimeout: TimeInterval,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         switch profile.provider {
         case .appleOnDevice:
             return try await runAppleOnDevice(systemPrompt: systemPrompt, userPrompt: userPrompt, onToken: onToken)
         case .googleGemini:
-            let key = apiKey(for: profile)
+            let key = apiKey(for: profile).components(separatedBy: .whitespacesAndNewlines).joined()
             guard !key.isEmpty else { throw KomaAIEngineError.missingAPIKey(profile.name) }
             return try await runGeminiSSE(
+                baseURL: profile.baseURL,
                 model: profile.modelName,
                 apiKey: key,
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 imageJPEGData: imageJPEGData,
-                timeout: connectTimeout,
+                maxOutputTokens: maxOutputTokens,
                 onToken: onToken
             )
         case .lanOpenAICompatible, .cloudOpenAICompatible:
-            let key = apiKey(for: profile)
+            let key = apiKey(for: profile).components(separatedBy: .whitespacesAndNewlines).joined()
             if profile.provider == .cloudOpenAICompatible && key.isEmpty {
                 throw KomaAIEngineError.missingAPIKey(profile.name)
             }
+            let effectiveRequestTimeout: TimeInterval = profile.provider == .cloudOpenAICompatible ? 60.0 : requestTimeout
             return try await runOpenAICompatibleSSE(
                 baseURL: profile.baseURL,
                 model: profile.modelName,
@@ -375,7 +677,8 @@ final class KomaAIEngine {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 imageJPEGData: imageJPEGData,
-                connectTimeout: connectTimeout,
+                maxOutputTokens: maxOutputTokens,
+                requestTimeout: effectiveRequestTimeout,
                 onToken: onToken
             )
         }
@@ -415,10 +718,11 @@ final class KomaAIEngine {
         systemPrompt: String,
         userPrompt: String,
         imageJPEGData: Data?,
-        connectTimeout: TimeInterval,
+        maxOutputTokens: Int,
+        requestTimeout: TimeInterval,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
-        let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanBase = normalizedBaseURL(baseURL, defaultURL: KomaAIProviderType.cloudOpenAICompatible.defaultBaseURL)
         guard let url = URL(string: "\(cleanBase)/chat/completions") else {
             throw KomaAIEngineError.invalidEndpoint(baseURL)
         }
@@ -438,6 +742,7 @@ final class KomaAIEngine {
             "model": model.isEmpty ? "local-model" : model,
             "stream": true,
             "temperature": temperature,
+            "max_tokens": maxOutputTokens,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userMessageContent]
@@ -446,28 +751,34 @@ final class KomaAIEngine {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = connectTimeout
+        req.timeoutInterval = requestTimeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = connectTimeout
-        config.timeoutIntervalForResource = 90
-        let session = URLSession(configuration: config)
+        let session = makeSession(requestTimeout: requestTimeout, resourceTimeout: 120)
         defer { session.invalidateAndCancel() }
 
         let (bytes, response) = try await session.bytes(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw KomaAIEngineError.serverError("AI server returned HTTP \(http.statusCode)")
+            var errorData = Data()
+            do {
+                for try await b in bytes {
+                    errorData.append(b)
+                    if errorData.count >= 8192 { break }
+                }
+            } catch {}
+            let detail = formatErrorBody(errorData)
+            throw KomaAIEngineError.serverError("AI server returned HTTP \(http.statusCode): \(detail)")
         }
 
         var full = ""
         for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -483,16 +794,19 @@ final class KomaAIEngine {
     }
 
     private func runGeminiSSE(
+        baseURL: String,
         model: String,
         apiKey: String,
         systemPrompt: String,
         userPrompt: String,
         imageJPEGData: Data?,
-        timeout: TimeInterval,
+        maxOutputTokens: Int,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
-        let modelId = model.isEmpty ? "gemini-2.5-flash" : model
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(modelId):streamGenerateContent?alt=sse&key=\(apiKey)") else {
+        let modelId = normalizedGeminiModelId(model)
+        let cleanBase = normalizedGeminiBaseURL(baseURL)
+        let encodedModel = modelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelId
+        guard let url = URL(string: "\(cleanBase)/models/\(encodedModel):streamGenerateContent?alt=sse") else {
             throw KomaAIEngineError.invalidEndpoint(modelId)
         }
 
@@ -509,25 +823,41 @@ final class KomaAIEngine {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": systemPrompt]]],
             "contents": [["role": "user", "parts": parts]],
-            "generationConfig": ["temperature": temperature]
+            "generationConfig": geminiGenerationConfig(for: modelId, maxOutputTokens: maxOutputTokens)
         ]
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = timeout
+        req.timeoutInterval = 60
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        // Dedicated Cloud URLSessionConfiguration (60s request / 120s resource) for Gemini thinking models.
+        let session = makeSession(requestTimeout: 60, resourceTimeout: 120)
+        defer { session.invalidateAndCancel() }
+
+        let (bytes, response) = try await session.bytes(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw KomaAIEngineError.serverError("Gemini API returned HTTP \(http.statusCode)")
+            var errorData = Data()
+            do {
+                for try await b in bytes {
+                    errorData.append(b)
+                    if errorData.count >= 8192 { break }
+                }
+            } catch {}
+            let detail = formatErrorBody(errorData)
+            throw KomaAIEngineError.serverError("Gemini API returned HTTP \(http.statusCode): \(detail)")
         }
 
         var full = ""
         for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            guard let data = payload.data(using: .utf8),
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            guard !payload.isEmpty, payload != "[DONE]",
+                  let data = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let candidates = obj["candidates"] as? [[String: Any]],
                   let content = candidates.first?["content"] as? [String: Any],
@@ -535,6 +865,7 @@ final class KomaAIEngine {
                 continue
             }
             for p in resParts {
+                if let isThought = p["thought"] as? Bool, isThought { continue }
                 if let token = p["text"] as? String, !token.isEmpty {
                     full += token
                     onToken(token)

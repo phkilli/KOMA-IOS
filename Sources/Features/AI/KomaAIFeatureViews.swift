@@ -1,6 +1,43 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Shared Clean Markdown & [[Title]] Bracket Stripper
+
+private func komaRenderCleanAIMarkdown(_ raw: String) -> AttributedString {
+    // Strip raw [[ and ]] brackets from visible prose while preserving inline markdown and newlines.
+    let stripped = raw
+        .replacingOccurrences(of: "[[", with: "")
+        .replacingOccurrences(of: "]]", with: "")
+
+    let normalized = stripped
+        .components(separatedBy: "\n")
+        .map { line -> String in
+            let trimmedLeading = line.drop(while: { $0 == " " || $0 == "\t" })
+            let indent = String(line.prefix(line.count - trimmedLeading.count))
+            if trimmedLeading.hasPrefix("* ") {
+                return indent + "• " + String(trimmedLeading.dropFirst(2))
+            } else if trimmedLeading.hasPrefix("- ") {
+                return indent + "• " + String(trimmedLeading.dropFirst(2))
+            } else if trimmedLeading.hasPrefix("### ") {
+                return "**" + String(trimmedLeading.dropFirst(4)) + "**"
+            } else if trimmedLeading.hasPrefix("## ") {
+                return "**" + String(trimmedLeading.dropFirst(3)) + "**"
+            } else if trimmedLeading.hasPrefix("# ") {
+                return "**" + String(trimmedLeading.dropFirst(2)) + "**"
+            }
+            return line
+        }
+        .joined(separator: "\n")
+
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let parsed = try? AttributedString(markdown: normalized, options: options) {
+        return parsed
+    }
+    return AttributedString(normalized)
+}
+
 // MARK: - 1. Spoiler-Safe "Catch Me Up" Lore Companion Detent Sheet
 
 struct SpoilerSafeLoreCompanionSheet: View {
@@ -134,9 +171,10 @@ struct SpoilerSafeLoreCompanionSheet: View {
         HStack {
             if isUser { Spacer(minLength: 40) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(text)
+                Text(isUser ? AttributedString(text) : komaRenderCleanAIMarkdown(text))
                     .font(.subheadline)
                     .foregroundStyle(isUser ? .white : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 if !isUser, let badge, !badge.isEmpty {
                     Text(badge)
@@ -246,8 +284,9 @@ struct AskAIAboutFrameSheet: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(accentColor)
                             }
-                            Text(answerText)
+                            Text(komaRenderCleanAIMarkdown(answerText))
                                 .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                         }
                         .padding(14)
@@ -313,6 +352,7 @@ struct AITasteConciergeSheet: View {
 
     @State private var prompt = ""
     @State private var responseText = ""
+    @State private var engineBadge = ""
     @State private var isLoading = false
     @State private var errorMessage: String? = nil
     @State private var matchedItems: [MediaItem] = []
@@ -370,8 +410,14 @@ struct AITasteConciergeSheet: View {
 
                     if !responseText.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(responseText)
+                            if !engineBadge.isEmpty {
+                                Text(engineBadge)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                            }
+                            Text(komaRenderCleanAIMarkdown(responseText))
                                 .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                         }
                         .padding(14)
@@ -446,6 +492,7 @@ struct AITasteConciergeSheet: View {
         guard !q.isEmpty else { return }
         isLoading = true
         responseText = ""
+        engineBadge = ""
         matchedItems = []
         errorMessage = nil
 
@@ -456,16 +503,35 @@ struct AITasteConciergeSheet: View {
         Recommend 4–5 strong matches. Wrap every title name in double brackets like [[Title Name]] and add a brief "Why you'll like it:" line for each.
         """
 
+        let loweredQuery = q.lowercased()
+        let prefersManga = loweredQuery.contains("manga")
+            || loweredQuery.contains("manhwa")
+            || loweredQuery.contains("manhua")
+            || loweredQuery.contains("webtoon")
+            || loweredQuery.contains("novel")
+
         Task {
             do {
-                let res = try await KomaAIEngine.shared.streamResponse(systemPrompt: sys, userPrompt: q) { delta in
+                let res = try await KomaAIEngine.shared.streamResponse(
+                    systemPrompt: sys,
+                    userPrompt: q,
+                    maxOutputTokens: 4096
+                ) { delta in
                     responseText += delta
                 }
+                engineBadge = res.engineBadge
                 let extractedTitles = extractBracketTitles(from: res.fullText)
                 var resolved: [MediaItem] = []
-                for title in extractedTitles.prefix(4) {
-                    if let hit = (try? await store.aniList.search(query: title, category: .anime, includeAdult: store.showNSFWContent))?.first {
-                        resolved.append(hit)
+                var seenIds = Set<String>()
+                let searchOrder: [MediaCategory] = prefersManga ? [.manga, .anime] : [.anime, .manga]
+                for title in extractedTitles {
+                    for category in searchOrder {
+                        if let hit = (try? await store.aniList.search(query: title, category: category, includeAdult: store.showNSFWContent))?.first {
+                            if seenIds.insert(hit.id).inserted {
+                                resolved.append(hit)
+                            }
+                            break
+                        }
                     }
                 }
                 matchedItems = resolved
@@ -480,9 +546,18 @@ struct AITasteConciergeSheet: View {
     private func extractBracketTitles(from text: String) -> [String] {
         guard let regex = try? NSRegularExpression(pattern: "\\[\\[([^\\]]+)\\]\\]") else { return [] }
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        return matches.compactMap { m in
-            Range(m.range(at: 1), in: text).map { String(text[$0]).trimmingCharacters(in: .whitespacesAndNewlines) }
+        var seen = Set<String>()
+        var titles: [String] = []
+        for m in matches {
+            guard let range = Range(m.range(at: 1), in: text) else { continue }
+            let clean = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            if seen.insert(key).inserted {
+                titles.append(clean)
+            }
         }
+        return titles
     }
 }
 
@@ -533,8 +608,9 @@ struct WelcomeBackRecapCard: View {
                 if isLoading && recapText.isEmpty {
                     ProgressView().tint(accentColor)
                 } else {
-                    Text(recapText)
+                    Text(komaRenderCleanAIMarkdown(recapText))
                         .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -606,8 +682,9 @@ struct SubtitleSlangExplainerSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else if !explanation.isEmpty {
-                        Text(explanation)
+                        Text(komaRenderCleanAIMarkdown(explanation))
                             .font(.subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
 
