@@ -51,7 +51,7 @@ struct WatchPartySheet: View {
                                     .font(.caption.monospaced())
                             }
                             if !syncService.activeRoomPIN.isEmpty {
-                                LabeledContent("4-Digit Room PIN", value: syncService.activeRoomPIN)
+                                LabeledContent("Room PIN", value: syncService.activeRoomPIN)
                                     .font(.caption.weight(.bold).monospacedDigit())
                             }
                             Button {
@@ -153,7 +153,7 @@ struct WatchPartySheet: View {
                 } header: {
                     Text("Nearby Koma Devices")
                 } footer: {
-                    Text("Zero-server local sync over Bonjour (_komasync._tcp) with RTT drift compensation.")
+                    Text("Local network sync over Bonjour with automatic drift correction.")
                 }
 
                 Section {
@@ -162,7 +162,7 @@ struct WatchPartySheet: View {
                         .autocorrectionDisabled()
                     TextField("Port (shown on Host)", text: $manualPortText)
                         .keyboardType(.numberPad)
-                    TextField("4-Digit Room PIN", text: $manualPIN)
+                    TextField("Room PIN (4 digits)", text: $manualPIN)
                         .keyboardType(.numberPad)
 
                     Button {
@@ -173,7 +173,7 @@ struct WatchPartySheet: View {
                             manualJoinError = "Enter a valid IPv4 address and port."
                         }
                     } label: {
-                        Label("Join by IP + PIN", systemImage: "network")
+                        Label("Join by IP & PIN", systemImage: "network")
                             .fontWeight(.semibold)
                             .foregroundStyle(accentColor)
                     }
@@ -184,12 +184,12 @@ struct WatchPartySheet: View {
                             .foregroundStyle(.orange)
                     }
                 } header: {
-                    Text("Strict-Router Manual Fallback")
+                    Text("Manual IP Connection")
                 } footer: {
-                    Text("Use this if your dorm or shared Wi-Fi blocks Bonjour multicast discovery.")
+                    Text("Use this if shared Wi-Fi blocks Bonjour device discovery.")
                 }
             }
-            .navigationTitle("LAN Watch Party")
+            .navigationTitle("Watch Party")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

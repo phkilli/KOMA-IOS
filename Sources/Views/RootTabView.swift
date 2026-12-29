@@ -556,53 +556,6 @@ struct RootTabView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                HStack(spacing: 8) {
-                    Button {
-                        overlayCoordinator.showCommandPalette = true
-                    } label: {
-                        Label("Quick Jump", systemImage: "command")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .komaLiquidGlass(.floatingPill, tint: store.selectedTheme.accentColor)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        overlayCoordinator.showWatchPartyHub = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "person.2.wave.2.fill")
-                                    .font(.caption2.weight(.bold))
-                                if localSync.hasLiveNearbyHost {
-                                    Circle()
-                                        .fill(Color.green)
-                                        .frame(width: 6, height: 6)
-                                        .offset(x: 2, y: -2)
-                                }
-                            }
-                            Text("Party")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .komaLiquidGlass(.floatingPill, tint: localSync.hasLiveNearbyHost ? .green : nil)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        overlayCoordinator.showAIConcierge = true
-                    } label: {
-                        Label("AI", systemImage: "sparkles")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .komaLiquidGlass(.floatingPill, tint: .purple)
-                    }
-                    .buttonStyle(.plain)
-                }
-
                 floatingStatusPills(showQuickTrack: true)
                 floatingGlassTabBar
             }
@@ -611,27 +564,66 @@ struct RootTabView: View {
     }
 
     private var globalHeaderUtilityCluster: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Button {
-                overlayCoordinator.showWatchPartyHub = true
+                overlayCoordinator.showAIConcierge = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .accessibilityLabel("Koma AI")
+
+            Menu {
+                Button {
+                    overlayCoordinator.showCommandPalette = true
+                } label: {
+                    Label("Quick Jump", systemImage: "command")
+                }
+
+                Button {
+                    overlayCoordinator.showWatchPartyHub = true
+                } label: {
+                    Label(
+                        localSync.hasLiveNearbyHost ? "Watch Party (Live Nearby)" : "Watch Party",
+                        systemImage: "person.2.wave.2.fill"
+                    )
+                }
+
+                Divider()
+
+                Button {
+                    overlayCoordinator.showWrapped = true
+                } label: {
+                    Label("Koma Wrapped", systemImage: "chart.bar.xaxis")
+                }
+
+                Button {
+                    overlayCoordinator.showScrapbook = true
+                } label: {
+                    Label("Panel Scrapbook", systemImage: "photo.on.rectangle.angled")
+                }
+
+                Button {
+                    overlayCoordinator.showSceneFinder = true
+                } label: {
+                    Label("Scene Finder", systemImage: "viewfinder.circle.fill")
+                }
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "person.2.wave.2.fill")
+                    Image(systemName: "ellipsis.circle")
                     if localSync.hasLiveNearbyHost {
                         Circle().fill(Color.green).frame(width: 7, height: 7).offset(x: 2, y: -2)
                     }
                 }
             }
-            Button {
-                overlayCoordinator.showCommandPalette = true
-            } label: {
-                Image(systemName: "command")
-            }
+            .accessibilityLabel("More Actions")
+
             Button {
                 showSettings = true
             } label: {
                 Image(systemName: "gearshape.fill")
             }
+            .accessibilityLabel("Settings")
         }
     }
 
@@ -839,6 +831,52 @@ struct RootTabView: View {
             Spacer()
 
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Button {
+                        showPortraitDrawer = false
+                        overlayCoordinator.showCommandPalette = true
+                    } label: {
+                        Image(systemName: "command")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quick Jump")
+
+                    Button {
+                        showPortraitDrawer = false
+                        overlayCoordinator.showWatchPartyHub = true
+                    } label: {
+                        Image(systemName: "person.2.wave.2.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                localSync.hasLiveNearbyHost ? Color.green.opacity(0.20) : Color.primary.opacity(0.07),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .foregroundStyle(localSync.hasLiveNearbyHost ? .green : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Watch Party")
+
+                    Button {
+                        showPortraitDrawer = false
+                        overlayCoordinator.showAIConcierge = true
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(store.selectedTheme.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Koma AI")
+                }
+
                 HStack(spacing: 8) {
                     Circle()
                         .fill(serverHealthColor)
@@ -1117,7 +1155,7 @@ struct RootTabView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(store.selectedTheme.accentColor)
 
-            Text("Offline Mode — Showing Downloaded Content")
+            Text("Offline Mode · Showing downloads")
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .foregroundStyle(.primary)
@@ -1149,7 +1187,7 @@ struct RootTabView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.orange)
 
-            Text("\(serverNames) unreachable — check Tailscale")
+            Text("\(serverNames) unreachable · Check Tailscale")
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .foregroundStyle(.primary)

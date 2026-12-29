@@ -240,30 +240,122 @@ struct HomeView: View {
     }
 
     private func headerRow(title: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 34, weight: .bold, design: .rounded))
-            Spacer()
-            if store.isLoading && !store.isEffectivelyOffline {
-                ProgressView()
-                    .scaleEffect(0.85)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+
+                if store.isLoading && !store.isEffectivelyOffline {
+                    ProgressView()
+                        .controlSize(.small)
+                }
             }
-            headerCircleButton(icon: "bookmark.fill", tint: store.visibleSavedForLater.isEmpty ? .primary : store.selectedTheme.accentColor) {
-                showSavedSheet = true
+            .layoutPriority(1)
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 10) {
+                headerCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) {
+                    overlayCoordinator.showAIConcierge = true
+                }
+                .accessibilityLabel("Koma AI")
+
+                Menu {
+                    Button {
+                        overlayCoordinator.showCommandPalette = true
+                    } label: {
+                        Label("Quick Jump", systemImage: "command")
+                    }
+
+                    Button {
+                        overlayCoordinator.showWatchPartyHub = true
+                    } label: {
+                        Label(
+                            localSync.hasLiveNearbyHost ? "Watch Party (Live Nearby)" : "Watch Party",
+                            systemImage: "person.2.wave.2.fill"
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        showSavedSheet = true
+                    } label: {
+                        Label(
+                            store.visibleSavedForLater.isEmpty
+                                ? "Saved Titles"
+                                : "Saved Titles (\(store.visibleSavedForLater.count))",
+                            systemImage: "bookmark.fill"
+                        )
+                    }
+
+                    Button {
+                        overlayCoordinator.showWrapped = true
+                    } label: {
+                        Label("Koma Wrapped", systemImage: "chart.bar.xaxis")
+                    }
+
+                    Button {
+                        showStats = true
+                    } label: {
+                        Label("Your Stats", systemImage: "chart.bar.fill")
+                    }
+
+                    Button {
+                        showStudio = true
+                    } label: {
+                        Label("Themes & Tools", systemImage: "paintpalette.fill")
+                    }
+
+                    Button {
+                        showAlerts = true
+                    } label: {
+                        Label(
+                            "Alerts & Reminders",
+                            systemImage: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill"
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        overlayCoordinator.showRoulette = true
+                    } label: {
+                        Label("Pick For Me", systemImage: "dice.fill")
+                    }
+
+                    Button {
+                        overlayCoordinator.showSceneFinder = true
+                    } label: {
+                        Label("Scene Finder", systemImage: "viewfinder.circle.fill")
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.bold))
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                            .foregroundStyle(.primary)
+
+                        if localSync.hasLiveNearbyHost {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 8, height: 8)
+                                .offset(x: -1, y: 1)
+                        }
+                    }
+                }
+                .accessibilityLabel("More Actions")
+
+                headerCircleButton(icon: "gearshape.fill", tint: .primary) {
+                    showSettings = true
+                }
+                .accessibilityLabel("Settings")
             }
-            headerCircleButton(
-                icon: localSync.hasLiveNearbyHost ? "person.2.wave.2.fill" : "person.2.fill",
-                tint: localSync.hasLiveNearbyHost ? store.selectedTheme.accentColor : .primary
-            ) {
-                overlayCoordinator.showWatchPartyHub = true
-            }
-            headerCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
-            headerCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
-            headerCircleButton(
-                icon: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill",
-                tint: store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary
-            ) { showAlerts = true }
-            headerCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -397,7 +489,7 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Label("Welcome to Koma", systemImage: "sparkles")
                     .font(.title3.weight(.bold))
-                Text("Connect AniList for Anime, Manga, Manhwa & Light Novels, and Trakt + TMDB for TV Shows & Movies—with zero overlap.")
+                Text("Connect AniList for Anime, Manga, Manhwa & Light Novels, and Trakt + TMDB for TV Shows & Movies.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Button {
@@ -435,6 +527,7 @@ struct LibraryView: View {
     @State private var savedSort: SavedSortOption = .recentlyAdded
     @State private var startedSavedDestination: MediaItem? = nil
     @State private var containerWidth: CGFloat = 390
+    @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
 
     private var gridColumns: [GridItem] {
         KomaLayout.adaptivePosterColumns(for: containerWidth)
@@ -507,61 +600,93 @@ struct LibraryView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text("Library")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
-            Spacer()
-            if store.selectedLibraryStatus == .planning {
-                Button { showPickForMe = true } label: {
-                    Image(systemName: "shuffle")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 10) {
+                if store.selectedLibraryStatus == .planning {
+                    Button { showPickForMe = true } label: {
+                        Image(systemName: "shuffle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 36, height: 36)
+                            .background(store.selectedTheme.accentGradient, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Pick For Me")
+                }
+
+                Menu {
+                    Button {
+                        overlayCoordinator.showCommandPalette = true
+                    } label: {
+                        Label("Quick Jump", systemImage: "command")
+                    }
+
+                    Button {
+                        overlayCoordinator.showAIConcierge = true
+                    } label: {
+                        Label("Koma AI", systemImage: "sparkles")
+                    }
+
+                    Button {
+                        overlayCoordinator.showWatchPartyHub = true
+                    } label: {
+                        Label("Watch Party", systemImage: "person.2.wave.2.fill")
+                    }
+
+                    Divider()
+
+                    Button {
+                        showDownloads = true
+                    } label: {
+                        Label("Offline Manga Chapters", systemImage: "arrow.down.circle.fill")
+                    }
+
+                    Button {
+                        showStats = true
+                    } label: {
+                        Label("Your Stats", systemImage: "chart.bar.fill")
+                    }
+
+                    Button {
+                        overlayCoordinator.showWrapped = true
+                    } label: {
+                        Label("Koma Wrapped", systemImage: "chart.bar.xaxis")
+                    }
+
+                    Button {
+                        showStudio = true
+                    } label: {
+                        Label("Themes & Tools", systemImage: "paintpalette.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("More Actions")
+
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(width: 36, height: 36)
-                        .background(store.selectedTheme.accentGradient, in: Circle())
-                        .foregroundStyle(.white)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
             }
-            Button { showDownloads = true } label: {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(
-                        (!store.offlineChapters.downloadedChapters.isEmpty || store.offlineChapters.pendingSyncCount > 0)
-                        ? store.selectedTheme.accentColor
-                        : .primary
-                    )
-            }
-            .buttonStyle(.plain)
-
-            Button { showStats = true } label: {
-                Image(systemName: "chart.bar.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-            }
-            .foregroundStyle(.primary)
-
-            Button { showStudio = true } label: {
-                Image(systemName: "paintpalette.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.selectedTheme.accentColor)
-            }
-            .buttonStyle(.plain)
-
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-            }
-            .foregroundStyle(.primary)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)

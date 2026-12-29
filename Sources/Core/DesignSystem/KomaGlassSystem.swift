@@ -4,17 +4,43 @@ import SwiftUI
 
 enum KomaAppVersionInfo {
     static var marketingVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "1.0" || trimmed == "1.0.0" || trimmed.contains("$(") {
+            return "2.0.0"
+        }
+        return trimmed
+    }
+
+    static var shortVersion: String {
+        let parts = marketingVersion.split(separator: ".")
+        if parts.count >= 2 {
+            if parts.count == 3 && parts[2] == "0" {
+                return "\(parts[0]).\(parts[1])"
+            }
+            return marketingVersion
+        }
+        return marketingVersion
+    }
+
+    static var cleanVersionLabel: String {
+        "Version \(shortVersion)"
+    }
+
+    static var shortTag: String {
+        "v\(shortVersion)"
     }
 
     static var buildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        let raw = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed.isEmpty || trimmed.contains("$(")) ? "1" : trimmed
     }
 
     static var gitSHA: String {
-        let raw = (Bundle.main.infoDictionary?["KomaGitSHA"] as? String) ?? "dev"
+        let raw = (Bundle.main.infoDictionary?["KomaGitSHA"] as? String) ?? "release"
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.isEmpty || trimmed.contains("$(")) ? "dev" : trimmed
+        return (trimmed.isEmpty || trimmed.contains("$(") || trimmed == "dev") ? "release" : trimmed
     }
 
     static var fullBadge: String {
@@ -185,18 +211,18 @@ struct KomaStateCard: View {
     }
 }
 
-// MARK: - What's New v2.0.0 Sheet
+// MARK: - What's New v2.0 Sheet
 
 struct WhatsNewV2Sheet: View {
     @Environment(\.dismiss) private var dismiss
     let accentColor: Color
 
     private let highlights: [(icon: String, title: String, detail: String)] = [
-        ("square.3.layers.3d", "Multi-Layer Spatial Shell", "Independent per-tab routers, adaptive iPad sidebar, persistent Mini-Player & Now-Reading bar, and universal ⌘K Quick-Jump Palette."),
-        ("arrow.down.circle.fill", "True Background Downloads & Commute Pack", "iOS background URLSession & HLS downloads, persistent Application Support offline cache, and 1-tap Build Commute Pack."),
-        ("sparkles", "Unified Koma AI Hub", "Multi-provider streaming (Apple On-Device, LAN LLM, Gemini, OpenAI) with 2.5s Wi-Fi->Away auto-fallback, Spoiler-Safe Lore, Vision Frame Ask-AI & Concierge."),
-        ("wand.and.stars", "Anime & Manga Powerhouses", "Metal Anime4K & OLED Manga Shaders, 4D CoreHaptics, Who's That VA?, trace.moe Scene Finder, 10-Band EQ, ARKit Gaze Scroll & PencilKit Panel Scrapbook."),
-        ("antenna.radiowaves.left.and.right", "Global Watch Party, Radar & Privacy Vault", "Always-ready LAN Watch Party Hub + IP/PIN fallback, 1-tap LAN Profile Sync, Dub & Sequel Radar, Face ID Vault, and Koma Wrapped.")
+        ("square.3.layers.3d", "Refined Navigation & Layout", "Independent tab stacks, adaptive iPad sidebar, collapsible Mini Player and Reading Bar, and Quick Jump search."),
+        ("arrow.down.circle.fill", "Background Downloads & Commute Pack", "Reliable background transfers for episodes and chapters, persistent offline storage, and quick Commute Pack downloads."),
+        ("sparkles", "Koma AI Assistant", "Connect Google Gemini, local servers, cloud endpoints, or Apple Intelligence with automatic fallback, spoiler protection, and frame analysis."),
+        ("wand.and.stars", "Enhanced Player & Manga Reader", "Metal Anime4K upscaling, Ambient Glow, AniSkip, 4D haptics, 10-band EQ, OLED manga shaders, Guided View, gaze scrolling, and Panel Scrapbook."),
+        ("antenna.radiowaves.left.and.right", "Watch Party, Radar & Privacy", "Nearby LAN Watch Party with manual IP fallback, instant Device Handoff, Dub & Sequel Radar, Face ID Vault, and Koma Wrapped.")
     ]
 
     var body: some View {
@@ -204,14 +230,14 @@ struct WhatsNewV2Sheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("WELCOME TO KOMA \(KomaAppVersionInfo.marketingVersion)")
+                        Text("KOMA \(KomaAppVersionInfo.shortTag.uppercased())")
                             .font(.caption.weight(.heavy))
                             .tracking(2)
                             .foregroundStyle(accentColor)
                         Text("What's New")
                             .font(.largeTitle.weight(.black))
-                        Text(KomaAppVersionInfo.fullBadge)
-                            .font(.caption.monospaced())
+                        Text(KomaAppVersionInfo.cleanVersionLabel)
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
 

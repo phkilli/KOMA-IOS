@@ -674,7 +674,7 @@ struct AnimePlayerView: View {
                         Image(systemName: "forward.frame.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(autoSkip.segmentColor)
-                        Text("Auto-skipping \(autoSkip.chapterName) in \(autoSkipCountdownSeconds)s")
+                        Text("Skipping \(autoSkip.chapterName) in \(autoSkipCountdownSeconds)s")
                             .font(.caption.weight(.bold).monospacedDigit())
                             .foregroundStyle(.white)
                         Button("Cancel") {
@@ -1304,7 +1304,7 @@ struct AnimePlayerView: View {
                 subtitleText: activeSubtitleText
             )
         )
-        store.showToast("Captured frame \(quoteFrames.count)/4 — tap Quote Studio to stitch")
+        store.showToast("Captured frame \(quoteFrames.count)/4. Tap Quote Studio to stitch.")
     }
 
     // MARK: - Frosted Cinema HUD
@@ -1436,7 +1436,7 @@ struct AnimePlayerView: View {
                                     metalEngine.splitScreenCompare.toggle()
                                 } label: {
                                     Label(
-                                        metalEngine.splitScreenCompare ? "Hide Split Compare" : "Split-Screen Compare",
+                                        metalEngine.splitScreenCompare ? "Hide Split Compare" : "Split Compare",
                                         systemImage: "rectangle.split.2x1"
                                     )
                                 }
@@ -1488,16 +1488,16 @@ struct AnimePlayerView: View {
                         Button {
                             minimizeToMiniPlayer()
                         } label: {
-                            Label("Minimize to Mini-Player", systemImage: "pip.swap")
+                            Label("Minimize to Mini Player", systemImage: "pip.swap")
                         }
 
                         Divider()
 
                         Button { showCastSheet = true } label: { Label("Who's That VA?", systemImage: "person.wave.2.fill") }
-                        Button { showLoreSheet = true } label: { Label("Spoiler-Safe AI Lore", systemImage: "sparkles") }
-                        Button { showAudioEQSheet = true } label: { Label("Audio EQ, 4D Haptics & Sleep Timer", systemImage: "slider.vertical.3") }
-                        Button { showOPEDSheet = true } label: { Label("OP / ED Song Finder", systemImage: "music.note") }
-                        Button { showSceneFinderSheet = true } label: { Label("Scene Finder (trace.moe)", systemImage: "viewfinder") }
+                        Button { showLoreSheet = true } label: { Label("AI Lore", systemImage: "sparkles") }
+                        Button { showAudioEQSheet = true } label: { Label("Audio EQ, Haptics & Sleep Timer", systemImage: "slider.vertical.3") }
+                        Button { showOPEDSheet = true } label: { Label("OP & ED Song Finder", systemImage: "music.note") }
+                        Button { showSceneFinderSheet = true } label: { Label("Scene Finder", systemImage: "viewfinder") }
 
                         Divider()
 

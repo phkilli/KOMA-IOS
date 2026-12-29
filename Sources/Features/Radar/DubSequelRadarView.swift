@@ -58,9 +58,9 @@ struct DubSequelRadarView: View {
                 }
             }
             .padding(.top, 10)
-            .padding(.bottom, 110)
+            .padding(.bottom, KomaLayout.isPad ? 56 : 150)
         }
-        .navigationTitle("Dub & Sequel Radar")
+        .navigationTitle("Radar")
     }
 
     @ViewBuilder
@@ -147,7 +147,7 @@ struct DubSequelRadarView: View {
             KomaStateCard(
                 icon: "sparkles",
                 title: "All Sequels Tracked",
-                subtitle: "Unwatched sequels or spin-offs linked to your Watching, Completed, and Plan-to-Watch shows will pop up here.",
+                subtitle: "Unwatched sequels or spin offs linked to your Watching, Completed, and Plan to Watch shows appear here.",
                 accentColor: store.selectedTheme.accentColor
             )
             .padding(.horizontal, 16)
@@ -192,7 +192,7 @@ struct DubSequelRadarView: View {
             KomaStateCard(
                 icon: "captions.bubble.fill",
                 title: "No Dubbed Titles Detected",
-                subtitle: "English-dubbed anime in your library will be highlighted here automatically.",
+                subtitle: "Anime with English dubs in your library will appear here automatically.",
                 accentColor: store.selectedTheme.accentColor
             )
             .padding(.horizontal, 16)

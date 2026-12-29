@@ -544,7 +544,7 @@ struct KomaHeroBanner: View {
             }
             .padding(18)
         }
-        .frame(height: 310)
+        .frame(height: isPad ? 360 : 310)
         .clipShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: KomaTokens.Radius.hero, style: .continuous))
         .overlay(

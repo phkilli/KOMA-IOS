@@ -12,6 +12,13 @@ enum KomaCloudVaultBackend: String, Codable, CaseIterable, Identifiable, Sendabl
     case anilistWorker = "AniList-Linked Sync Worker"
 
     var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .githubGist: return "GitHub Secret Gist"
+        case .anilistWorker: return "AniList Sync Worker"
+        }
+    }
 }
 
 enum CloudVaultConflictResolution: Sendable {
@@ -175,7 +182,7 @@ enum KomaVaultCryptoError: LocalizedError {
         case .invalidBase64: return "Invalid Base64 in encrypted vault envelope."
         case .invalidNonce: return "Invalid AES-GCM nonce length."
         case .encryptionFailed: return "AES-256-GCM encryption failed."
-        case .decryptionFailed: return "Decryption failed — check your Sync Passphrase."
+        case .decryptionFailed: return "Decryption failed. Check your sync passphrase."
         }
     }
 }
@@ -403,7 +410,7 @@ final class KomaCloudVaultService {
             let localPayload = buildPayload(from: store)
             if let remoteEnvelope = try await fetchRemoteEnvelope(store: store) {
                 let remotePayload = try KomaVaultCrypto.decrypt(envelope: remoteEnvelope, passphrase: pass)
-                let localMs = UserDefaults.standard.object(forKey: "koma_vault_local_dirty_ms") as? Int64 ?? 0
+                let localMs = Int64(UserDefaults.standard.double(forKey: "koma_vault_local_dirty_ms"))
                 let remoteIsNewer = remotePayload.updatedAtMs > lastSyncedAtMs
                 let localHasChanges = localMs > lastSyncedAtMs && lastSyncedAtMs > 0
 
@@ -415,7 +422,7 @@ final class KomaCloudVaultService {
                         remotePlatform: remoteEnvelope.platform,
                         remotePayload: remotePayload
                     )
-                    statusMessage = "Conflict detected — choose how to resolve."
+                    statusMessage = "Conflict detected. Choose how to resolve."
                     return
                 }
 
@@ -711,8 +718,17 @@ final class KomaCloudVaultService {
             var req = makeGitHubRequest(url: URL(string: "https://api.github.com/gists/\(gid)")!, method: "PATCH", token: token)
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (_, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            guard let http = resp as? HTTPURLResponse else {
                 throw CloudSyncError.invalidResponse
+            }
+            if http.statusCode == 404 {
+                // Gist was removed remotely; clear stale ID and create a fresh private gist.
+                githubGistId = ""
+                try await pushGistEnvelope(envelope)
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw CloudSyncError.httpError(http.statusCode, "GitHub Gist update failed (HTTP \(http.statusCode))")
             }
         }
     }
@@ -985,9 +1001,10 @@ final class KomaCloudVaultService {
         ]
         for group in allSettings {
             for (k, v) in group {
-                if v == "1" || v.lowercased() == "true" {
+                let lower = v.lowercased()
+                if lower == "true" {
                     d.set(true, forKey: k)
-                } else if v == "0" || v.lowercased() == "false" {
+                } else if lower == "false" {
                     d.set(false, forKey: k)
                 } else if let intVal = Int(v) {
                     d.set(intVal, forKey: k)
@@ -1056,6 +1073,7 @@ final class KomaCloudVaultService {
         if !srv.remoteSuwayomiURL.isEmpty {
             KeychainHelper.save(srv.remoteSuwayomiURL, for: "cfg_suwayomi_url_remote")
         }
+        store.switchServerProfile(to: store.activeServerProfile)
         if !srv.suwayomiUsername.isEmpty { store.suwayomiUsername = srv.suwayomiUsername }
         if !srv.suwayomiPassword.isEmpty { store.suwayomiPassword = srv.suwayomiPassword }
         if !srv.flareSolverrURL.isEmpty { d.set(srv.flareSolverrURL, forKey: "koma_flaresolverr_url") }

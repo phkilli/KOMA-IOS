@@ -74,7 +74,7 @@ struct StorageManagerView: View {
     private var controlsSection: some View {
         Section {
             Picker(
-                "Auto-Cap Limit",
+                "Cache Size Limit",
                 selection: Binding(
                     get: { store.episodeCache.maxAutoCacheGB },
                     set: { store.episodeCache.maxAutoCacheGB = $0 }
@@ -100,9 +100,9 @@ struct StorageManagerView: View {
             if store.episodeCache.autoCacheBytes > 0 {
                 Button(role: .destructive) {
                     store.episodeCache.clearAutoCache()
-                    store.showToast("Cleared auto-cached episodes")
+                    store.showToast("Cleared cached episodes")
                 } label: {
-                    Label("Clear Auto-Cache", systemImage: "bolt.slash")
+                    Label("Clear Auto Cache", systemImage: "bolt.slash")
                 }
             }
 
@@ -116,7 +116,7 @@ struct StorageManagerView: View {
         } header: {
             Text("Cache Controls")
         } footer: {
-            Text("When Auto-Cache exceeds the selected cap, the oldest non-pinned episodes are removed automatically.")
+            Text("When cached episodes exceed the limit, the oldest unpinned episodes are removed automatically.")
         }
     }
 

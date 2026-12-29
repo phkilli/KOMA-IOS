@@ -181,40 +181,40 @@ struct UniversalCommandPaletteSheet: View {
     private var commands: [QuickCommand] {
         let accent = store.selectedTheme.accentColor
         let all: [QuickCommand] = [
-            QuickCommand(title: "Build Commute Pack", subtitle: "Queue next 3 unwatched eps & 15 unread chapters", icon: "tram.fill", tint: .green) {
+            QuickCommand(title: "Build Commute Pack", subtitle: "Queue next unwatched episodes & unread chapters", icon: "tram.fill", tint: .green) {
                 dismiss()
                 Task {
                     let msg = await KomaCacheEngine.shared.buildCommutePack(store: store)
                     store.showToast(msg)
                 }
             },
-            QuickCommand(title: "LAN Watch Party Hub", subtitle: "Host, join nearby peer, or enter IP + PIN", icon: "person.2.wave.2.fill", tint: accent) {
+            QuickCommand(title: "Watch Party", subtitle: "Host, join a nearby device, or enter an IP and PIN", icon: "person.2.wave.2.fill", tint: accent) {
                 dismiss(); onOpenWatchPartyHub()
             },
-            QuickCommand(title: "AI Taste Concierge", subtitle: "Natural-language recommendations grounded in your lists", icon: "sparkles", tint: .purple) {
+            QuickCommand(title: "AI Taste Concierge", subtitle: "Personalized recommendations from your library", icon: "sparkles", tint: .purple) {
                 dismiss(); onOpenAIConcierge()
             },
-            QuickCommand(title: "Scene Finder (trace.moe)", subtitle: "Identify an anime episode & timestamp from a screenshot", icon: "viewfinder.circle.fill", tint: .cyan) {
+            QuickCommand(title: "Scene Finder", subtitle: "Identify an anime episode from a screenshot", icon: "viewfinder.circle.fill", tint: .cyan) {
                 dismiss(); onOpenSceneFinder()
             },
-            QuickCommand(title: "Panel Scrapbook & Markup", subtitle: "Browse clipped manga panels & PencilKit drawings", icon: "photo.on.rectangle.angled", tint: .orange) {
+            QuickCommand(title: "Panel Scrapbook", subtitle: "Browse clipped manga panels & drawings", icon: "photo.on.rectangle.angled", tint: .orange) {
                 dismiss(); onOpenScrapbook()
             },
-            QuickCommand(title: "Koma Wrapped & Stats", subtitle: "Watch hours, top VAs, genres & exportable card", icon: "chart.bar.xaxis", tint: .pink) {
+            QuickCommand(title: "Koma Wrapped", subtitle: "Watch hours, top genres & shareable card", icon: "chart.bar.xaxis", tint: .pink) {
                 dismiss(); onOpenWrapped()
             },
-            QuickCommand(title: "Pick For Me Roulette", subtitle: "Haptic mood roulette from your Plan-to-Watch", icon: "dice.fill", tint: .yellow) {
+            QuickCommand(title: "Pick For Me", subtitle: "Mood roulette from your Plan to Watch list", icon: "dice.fill", tint: .yellow) {
                 dismiss(); onOpenRoulette()
             },
-            QuickCommand(title: "Downloads & Storage", subtitle: "Background queue, speed & storage breakdown", icon: "arrow.down.circle.fill", tint: .blue) {
+            QuickCommand(title: "Downloads & Storage", subtitle: "Active queue, transfer speed & storage usage", icon: "arrow.down.circle.fill", tint: .blue) {
                 dismiss(); onOpenDownloads()
             },
-            QuickCommand(title: "Toggle Incognito Mode", subtitle: PrivacyVaultManager.shared.incognitoMode ? "Currently ON — tap to disable" : "Pause history & tracker syncing", icon: "eyeglasses", tint: .indigo) {
+            QuickCommand(title: "Toggle Incognito Mode", subtitle: PrivacyVaultManager.shared.incognitoMode ? "Active now · Tap to turn off" : "Pause history & tracker syncing", icon: "eyeglasses", tint: .indigo) {
                 PrivacyVaultManager.shared.incognitoMode.toggle()
                 store.showToast(PrivacyVaultManager.shared.incognitoMode ? "Incognito Mode ON" : "Incognito Mode OFF")
                 dismiss()
             },
-            QuickCommand(title: "Settings", subtitle: "Multi-layer searchable settings & Health Inspector", icon: "gearshape.fill", tint: .gray) {
+            QuickCommand(title: "Settings", subtitle: "Trackers, servers, AI, player & appearance", icon: "gearshape.fill", tint: .gray) {
                 dismiss(); onOpenSettings()
             }
         ]
@@ -307,7 +307,7 @@ struct UniversalCommandPaletteSheet: View {
                     }
                 }
             }
-            .navigationTitle("Quick Jump (⌘K)")
+            .navigationTitle("Quick Jump")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

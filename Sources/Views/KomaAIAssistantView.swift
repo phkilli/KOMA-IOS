@@ -224,8 +224,8 @@ struct KomaAIAssistantView: View {
                     focusedItem == nil
                         ? "Grounded in your live AniList scores, active progress, and favorite genres."
                         : (spoilerShield
-                            ? "Spoiler Shield is active — answers strictly stop at \(focusedItem?.progressText ?? "your progress")."
-                            : "Spoiler Shield is off — full story discussion enabled.")
+                            ? "Spoiler Shield is active. Answers stop at \(focusedItem?.progressText ?? "your progress")."
+                            : "Spoiler Shield is off. Full story discussion is enabled.")
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -1657,7 +1657,7 @@ struct LegacySettingsFormContent: View {
                 case .hybrid:
                     Text("Queries Direct JS repos and Seanime/Suwayomi in parallel. Direct repos load immediately even if Tailscale is off.")
                 case .reposOnly:
-                    Text("Uses only on-device JavaScriptCore Direct Repos with zero laptop/Tailscale requests or server timeouts.")
+                    Text("Uses only local JavaScriptCore Direct Repos with no laptop or Tailscale server requests.")
                 }
             }
 
@@ -1980,7 +1980,7 @@ struct LegacySettingsFormContent: View {
             }
 
             // Local Watch History
-            Section("On-Device Watch Memory") {
+            Section("Local Watch Memory") {
                 HStack {
                     Label("Local Watch History", systemImage: "clock.arrow.circlepath")
                     Spacer()
@@ -2274,11 +2274,11 @@ struct LegacySettingsFormContent: View {
             }
         } header: {
             sectionHeaderWithDot(
-                "Direct Repos (No Laptop)",
+                "Direct Repos",
                 state: store.directRepos.repos.isEmpty ? .inactive : .connected
             )
         } footer: {
-            Text("Runs pure JavaScript modules natively on-device via JavaScriptCore. Swipe a repo left to remove it.")
+            Text("Runs JavaScript source modules locally via JavaScriptCore. Swipe left on a repo to remove it.")
         }
     }
 
@@ -2366,11 +2366,11 @@ struct LegacySettingsFormContent: View {
             }
         } header: {
             sectionHeaderWithDot(
-                "Cross-Device Sync (iPhone ↔ iPad)",
+                "Device Sync (iPhone & iPad)",
                 state: store.githubSyncToken.isEmpty ? .inactive : (store.cloudSyncError == nil ? .connected : .warning)
             )
         } footer: {
-            Text("Uses a private GitHub Gist (koma_sync_v1.json) to sync exact playback timestamps, local ratings, and server URLs with zero paid Apple entitlements.")
+            Text("Uses a private GitHub Gist to sync playback timestamps, local ratings, and server URLs.")
         }
     }
 
@@ -2422,7 +2422,7 @@ struct LegacySettingsFormContent: View {
 
     private var storageAndHealthSection: some View {
         Section {
-            Toggle("Auto-Skip OP / ED / Recap", isOn: $autoSkipOPED)
+            Toggle("Skip OP, ED & Recap Automatically", isOn: $autoSkipOPED)
 
             Picker("Anime4K Metal Upscaler", selection: $upscalerModeRaw) {
                 ForEach(KomaUpscalerMode.allCases) { mode in
@@ -2492,7 +2492,7 @@ struct LegacySettingsFormContent: View {
             }
 
             Picker(
-                "Max Auto-Cache Size",
+                "Cache Size Limit",
                 selection: Binding(
                     get: { store.episodeCache.maxAutoCacheGB },
                     set: { store.episodeCache.maxAutoCacheGB = $0 }
@@ -2505,7 +2505,7 @@ struct LegacySettingsFormContent: View {
             }
 
             HStack {
-                Label("Auto-Cache Size", systemImage: "bolt.horizontal.circle")
+                Label("Auto Cache Size", systemImage: "bolt.horizontal.circle")
                 Spacer()
                 Text(store.episodeCache.formattedAutoCacheSize)
                     .font(.caption.monospacedDigit())
@@ -2515,9 +2515,9 @@ struct LegacySettingsFormContent: View {
             if store.episodeCache.autoCacheBytes > 0 {
                 Button(role: .destructive) {
                     store.episodeCache.clearAutoCache()
-                    store.showToast("Cleared auto-cached episodes")
+                    store.showToast("Cleared cached episodes")
                 } label: {
-                    Label("Clear Auto-Cache", systemImage: "trash")
+                    Label("Clear Auto Cache", systemImage: "trash")
                 }
             }
 
@@ -4515,7 +4515,7 @@ private struct SuwayomiReposAndExtensionsSheet: View {
         do {
             repos = try await store.suwayomi.addExtensionRepo(config: store.suwayomiConfig, repoURL: candidate)
             newRepoURL = ""
-            store.showToast("Repo added — refreshing extensions")
+            store.showToast("Repo added. Refreshing extensions...")
             await refreshExtensions(remote: true)
         } catch {
             errorMessage = error.localizedDescription

@@ -250,21 +250,37 @@ struct AnimeHubView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
-            Text("Anime")
-                .font(.system(size: 32, weight: .bold, design: .rounded))
-            Spacer()
-            if store.isLoading {
-                ProgressView().scaleEffect(0.85)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Anime")
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                if store.isLoading {
+                    ProgressView().controlSize(.small)
+                }
             }
-            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
-            hubCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
-            hubCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
-            hubCircleButton(
-                icon: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill",
-                tint: store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary
-            ) { showAlerts = true }
-            hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
+            .layoutPriority(1)
+            Spacer(minLength: 12)
+            HStack(spacing: 10) {
+                hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
+                Menu {
+                    Button { showStats = true } label: { Label("Your Stats", systemImage: "chart.bar.fill") }
+                    Button { showStudio = true } label: { Label("Themes & Tools", systemImage: "paintpalette.fill") }
+                    Button { showAlerts = true } label: {
+                        Label("Alerts & Reminders", systemImage: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -793,23 +809,35 @@ struct MangaHubView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
-            Text("Manga")
-                .font(.system(size: 32, weight: .bold, design: .rounded))
-            Spacer()
-            if store.isLoading {
-                ProgressView().scaleEffect(0.85)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Manga")
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                if store.isLoading {
+                    ProgressView().controlSize(.small)
+                }
             }
-            hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
-            hubCircleButton(
-                icon: "arrow.down.circle.fill",
-                tint: (!store.offlineChapters.downloadedChapters.isEmpty || store.offlineChapters.pendingSyncCount > 0)
-                    ? store.selectedTheme.accentColor
-                    : .primary
-            ) { showDownloads = true }
-            hubCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
-            hubCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
-            hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
+            .layoutPriority(1)
+            Spacer(minLength: 12)
+            HStack(spacing: 10) {
+                hubCircleButton(icon: "sparkles", tint: store.selectedTheme.accentColor) { showAIAssistant = true }
+                Menu {
+                    Button { showDownloads = true } label: { Label("Offline Manga Chapters", systemImage: "arrow.down.circle.fill") }
+                    Button { showStats = true } label: { Label("Your Stats", systemImage: "chart.bar.fill") }
+                    Button { showStudio = true } label: { Label("Themes & Tools", systemImage: "paintpalette.fill") }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                hubCircleButton(icon: "gearshape.fill", tint: .primary) { showSettings = true }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)

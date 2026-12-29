@@ -322,8 +322,10 @@ struct CategoryAndSortBar: View {
                                         .font(.caption.weight(.semibold))
                                     Text(cat.rawValue)
                                         .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
-                                .padding(.horizontal, 14)
+                                .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
                                 .background(
                                     Capsule()
@@ -339,7 +341,18 @@ struct CategoryAndSortBar: View {
                         }
                     }
                     .padding(.leading, 16)
-                    .padding(.trailing, showSort ? 4 : 16)
+                    .padding(.trailing, 16)
+                }
+                .mask {
+                    if showSort {
+                        HStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 18)
+                        }
+                    } else {
+                        Color.black
+                    }
                 }
 
                 if showSort {
@@ -362,6 +375,7 @@ struct CategoryAndSortBar: View {
                             .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
                             .foregroundStyle(.primary)
                     }
+                    .accessibilityLabel("Sort")
                     .padding(.trailing, 16)
                 }
             }
@@ -378,6 +392,8 @@ struct CategoryAndSortBar: View {
                             } label: {
                                 Text(sub.rawValue)
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
                                     .background(

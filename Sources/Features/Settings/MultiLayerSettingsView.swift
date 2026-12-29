@@ -25,82 +25,82 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "accounts",
                 title: "Account & Trackers",
-                subtitle: "AniList, Trakt & TMDB connections",
+                subtitle: "AniList, Trakt & TMDB",
                 icon: "person.crop.circle.fill",
                 tint: .blue,
-                keywords: "anilist trakt tmdb oauth token account tracker login"
+                keywords: "anilist trakt tmdb oauth token account tracker login cloud vault"
             ),
             SettingsCategoryRow(
                 id: "sources",
-                title: "Sources, Servers & Health Inspector",
-                subtitle: "KomaJS Repos, Seanime, Suwayomi, FlareSolverr & Remapper",
+                title: "Sources & Servers",
+                subtitle: "Repos, Seanime, Suwayomi & health",
                 icon: "server.rack",
                 tint: .green,
-                keywords: "komajs repo seanime suwayomi flaresolverr tailscale server health ping override remap"
+                keywords: "komajs repo seanime suwayomi flaresolverr tailscale server health ping override remap pc bridge"
             ),
             SettingsCategoryRow(
                 id: "player",
-                title: "Anime Player & Audio",
-                subtitle: "Anime4K Metal, Glow, AniSkip, 4D Haptics, EQ & Subtitles",
+                title: "Anime Player",
+                subtitle: "Anime4K, AniSkip, audio & glow",
                 icon: "play.tv.fill",
                 tint: .cyan,
-                keywords: "anime4k metal upscaler ambient glow aniskip auto skip haptics eq night mode sleep timer subtitle filler"
+                keywords: "anime4k metal upscaler ambient glow aniskip skip haptics eq night mode sleep timer subtitle filler"
             ),
             SettingsCategoryRow(
                 id: "reader",
-                title: "Manga & Manhwa Reader",
-                subtitle: "Metal Shaders, Guided View, Translate, ARKit Gaze & Scrapbook",
+                title: "Manga Reader",
+                subtitle: "Shaders, Guided View & translate",
                 icon: "book.pages.fill",
                 tint: .purple,
-                keywords: "manga manhwa webtoon oled e-ink moire guided view translate arkit gaze auto scroll airpods tap zones scrapbook"
+                keywords: "manga manhwa webtoon oled eink moire guided view translate gaze scroll airpods tap zones scrapbook"
             ),
             SettingsCategoryRow(
                 id: "lan",
-                title: "Watch Party & LAN Sync",
-                subtitle: "Discovery, Device Name, Handoff & 1-Tap LAN Profile Sync",
+                title: "Watch Party & Sync",
+                subtitle: "Nearby devices, Handoff & LAN sync",
                 icon: "antenna.radiowaves.left.and.right",
                 tint: .indigo,
                 keywords: "watch party lan sync bonjour handoff profile mirror local network"
             ),
             SettingsCategoryRow(
                 id: "ai",
-                title: "Koma AI Hub",
-                subtitle: "Multi-Profile LLMs, Wi-Fi Fallback, Persona & Spoiler Shield",
+                title: "Koma AI",
+                subtitle: "Models, fallback & personas",
                 icon: "sparkles",
                 tint: .pink,
-                keywords: "ai llm gemini openai kobold ollama apple foundation models fallback persona spoiler lore concierge"
+                keywords: "ai llm gemini openai kobold ollama apple intelligence fallback persona spoiler lore concierge"
             ),
             SettingsCategoryRow(
                 id: "privacy",
-                title: "Privacy & Vault",
-                subtitle: "Face ID Lock, Private Vault, Incognito & Switcher Blur",
+                title: "Privacy & Security",
+                subtitle: "Face ID lock, private vault & incognito",
                 icon: "lock.shield.fill",
                 tint: .orange,
                 keywords: "face id biometric lock vault incognito blur nsfw hidden"
             ),
             SettingsCategoryRow(
                 id: "downloads",
-                title: "Downloads, Cache, Radar & Storage",
-                subtitle: "Background Queue, Commute Pack, 90% Auto-Purge & Alerts",
+                title: "Downloads & Storage",
+                subtitle: "Offline queue, cache & Radar",
                 icon: "externaldrive.fill",
                 tint: .teal,
-                keywords: "downloads background cache commute pack auto delete wifi radar storage cleaner"
+                keywords: "downloads background cache commute pack delete wifi radar storage cleaner"
             ),
             SettingsCategoryRow(
                 id: "backup",
-                title: "Backup & Restore (.komabackup)",
-                subtitle: "Zero-Server Vault Export/Import & GitHub Gist Sync",
+                title: "Backup & Restore",
+                subtitle: "Cloud Vault, export & import",
                 icon: "arrow.up.arrow.down.circle.fill",
                 tint: .mint,
-                keywords: "backup restore komabackup vault export import gist json"
+                keywords: "backup restore komabackup cloud vault export import gist json"
             ),
             SettingsCategoryRow(
                 id: "about",
                 title: "Appearance & About",
-                subtitle: KomaAppVersionInfo.fullBadge,
+                subtitle: KomaAppVersionInfo.cleanVersionLabel,
                 icon: "paintbrush.fill",
                 tint: store.selectedTheme.accentColor,
-                keywords: "theme dark light glass accent icon version build sha changelog what's new"
+                keywords: "theme dark light glass accent icon version build commit changelog what's new"
             )
         ]
     }
@@ -122,8 +122,8 @@ struct MultiLayerSettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Koma")
                             .font(.title3.weight(.black))
-                        Text(KomaAppVersionInfo.fullBadge)
-                            .font(.caption.monospaced())
+                        Text(KomaAppVersionInfo.cleanVersionLabel)
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -132,7 +132,7 @@ struct MultiLayerSettingsView: View {
                     } label: {
                         Text("What's New")
                             .font(.caption.weight(.bold))
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 6)
                             .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
                             .foregroundStyle(store.selectedTheme.accentColor)
@@ -142,7 +142,7 @@ struct MultiLayerSettingsView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("Configuration") {
+            Section("Preferences") {
                 ForEach(filteredCategories) { cat in
                     NavigationLink {
                         destinationView(for: cat.id)
@@ -157,8 +157,9 @@ struct MultiLayerSettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(cat.title)
                                     .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
                                 Text(cat.subtitle)
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -168,7 +169,7 @@ struct MultiLayerSettingsView: View {
                 }
             }
         }
-        .searchable(text: $searchText, prompt: "Search settings, AI, servers, shaders...")
+        .searchable(text: $searchText, prompt: "Search settings...")
         .navigationTitle("Settings")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -267,7 +268,7 @@ private struct SourcesAndHealthInspectorPage: View {
             Section("Source Engine Mode") {
                 Picker("Active Source Mode", selection: $store.sourceMode) {
                     ForEach(KomaSourceMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(mode.displayName).tag(mode)
                     }
                 }
                 TextField("FlareSolverr URL (optional)", text: $flareSolverrURL)
@@ -278,30 +279,30 @@ private struct SourcesAndHealthInspectorPage: View {
                 }
             }
 
-            Section("Koma PC Aniyomi Bridge") {
+            Section("Koma PC Bridge") {
                 if let discovered = pcBridge.discoveredBridgeName, let base = pcBridge.resolvedBridgeBaseURL {
-                    LabeledContent("Auto-Discovered PC", value: "\(discovered) (\(base))")
+                    LabeledContent("Discovered PC", value: "\(discovered) (\(base))")
                         .font(.caption)
                 }
                 TextField("Manual PC Bridge URL (e.g. http://192.168.1.50:45821)", text: $pcBridge.manualBridgeURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("4-Digit Bridge PIN (optional)", text: $pcBridge.bridgePIN)
+                SecureField("Bridge PIN (optional)", text: $pcBridge.bridgePIN)
                     .keyboardType(.numberPad)
                 Button {
                     showPCBridgeBrowser = true
                 } label: {
-                    Label("Browse PC Aniyomi Extensions", systemImage: "desktopcomputer")
+                    Label("Browse PC Extensions", systemImage: "desktopcomputer")
                         .fontWeight(.semibold)
                 }
             }
 
-            Section("Live Health Inspector") {
+            Section("Server Health Check") {
                 Button {
                     Task { await runHealthDiagnostics() }
                 } label: {
                     HStack {
-                        Label(isChecking ? "Pinging Endpoints..." : "Run Live Health Check", systemImage: "stethoscope")
+                        Label(isChecking ? "Checking Endpoints..." : "Run Health Check", systemImage: "stethoscope")
                             .fontWeight(.semibold)
                         Spacer()
                         if isChecking { ProgressView() }
@@ -336,7 +337,7 @@ private struct SourcesAndHealthInspectorPage: View {
                 }
 
                 if !testLogText.isEmpty {
-                    DisclosureGroup("Stream / Extraction Test Log", isExpanded: $showRawLog) {
+                    DisclosureGroup("Diagnostic Log", isExpanded: $showRawLog) {
                         Text(testLogText)
                             .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled)
@@ -344,9 +345,9 @@ private struct SourcesAndHealthInspectorPage: View {
                 }
             }
 
-            Section("Cross-Source Title Overrides (\(KomaUserVaultStore.shared.titleOverrides.count))") {
+            Section("Title Remappings (\(KomaUserVaultStore.shared.titleOverrides.count))") {
                 if KomaUserVaultStore.shared.titleOverrides.isEmpty {
-                    Text("No custom title remappings yet. Use \"Remap\" on any media detail page.")
+                    Text("No custom title remappings yet. Tap Remap on any detail page to set one.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -368,7 +369,7 @@ private struct SourcesAndHealthInspectorPage: View {
                 }
             }
         }
-        .navigationTitle("Sources & Health")
+        .navigationTitle("Sources & Servers")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showServerConfig) {
             NavigationStack {
@@ -467,18 +468,18 @@ private struct PlayerAndAudioSettingsPage: View {
             }
 
             Section("Playback & AniSkip") {
-                Toggle("Auto-Skip OP / ED / Recap (3s Countdown)", isOn: $autoSkipOPED)
+                Toggle("Skip OP, ED & Recap Automatically", isOn: $autoSkipOPED)
                 Toggle("Warn on Filler Episodes", isOn: $prefs.warnOnFiller)
-                Stepper("Up-Next Countdown: \(prefs.upNextCountdownSeconds)s", value: $prefs.upNextCountdownSeconds, in: 3...20)
+                Stepper("Up Next Countdown: \(prefs.upNextCountdownSeconds)s", value: $prefs.upNextCountdownSeconds, in: 3...20)
             }
 
-            Section("Audio & 4D Haptics") {
+            Section("Audio & Haptics") {
                 Picker("Audio EQ Preset", selection: $prefs.audioEQPreset) {
                     ForEach(KomaAudioEQPreset.allCases) { p in
                         Text(p.rawValue).tag(p)
                     }
                 }
-                Picker("4D CoreHaptics", selection: $haptics.intensity) {
+                Picker("4D Haptics", selection: $haptics.intensity) {
                     ForEach(ImpactHapticsIntensity.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
@@ -486,12 +487,12 @@ private struct PlayerAndAudioSettingsPage: View {
                 .pickerStyle(.segmented)
             }
         }
-        .navigationTitle("Anime Player & Audio")
+        .navigationTitle("Anime Player")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-// MARK: - Sub-Page (d): Manga & Manhwa Reader
+// MARK: - Sub-Page (d): Manga Reader
 
 private struct MangaReaderSettingsPage: View {
     @AppStorage("koma_webtoon_seamless") private var seamlessWebtoon = true
@@ -505,19 +506,19 @@ private struct MangaReaderSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Metal Manga Shaders") {
+            Section("Page Shaders") {
                 Picker("Page Filter", selection: $mangaShaderRaw) {
                     ForEach(KomaMangaShaderMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode.rawValue)
                     }
                 }
-                Toggle("Auto-Trim White Borders", isOn: $autoTrimBorders)
+                Toggle("Trim White Borders", isOn: $autoTrimBorders)
             }
 
-            Section("Webtoon & Hands-Free Controls") {
-                Toggle("Seamless Next-Chapter Transition", isOn: $seamlessWebtoon)
+            Section("Webtoon & Scroll Controls") {
+                Toggle("Seamless Next Chapter", isOn: $seamlessWebtoon)
                 VStack(alignment: .leading) {
-                    Text(String(format: "Auto-Scroll Speed: %.2gx", autoScrollSpeed))
+                    Text(String(format: "Auto Scroll Speed: %.2gx", autoScrollSpeed))
                         .font(.subheadline)
                     Slider(value: $autoScrollSpeed, in: 0.25...4.0, step: 0.25)
                 }
@@ -527,7 +528,7 @@ private struct MangaReaderSettingsPage: View {
                     }
                 }
                 if GazeScrollController.isSupportedOnDevice {
-                    Toggle("ARKit Gaze & Head-Tilt Auto-Scroll", isOn: $gazeScrollEnabled)
+                    Toggle("Gaze & Head Tilt Scrolling", isOn: $gazeScrollEnabled)
                 }
             }
 
@@ -549,7 +550,7 @@ private struct MangaReaderSettingsPage: View {
                 }
             }
         }
-        .navigationTitle("Manga & Manhwa Reader")
+        .navigationTitle("Manga Reader")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showScrapbook) {
             PanelScrapbookView()
@@ -557,7 +558,7 @@ private struct MangaReaderSettingsPage: View {
     }
 }
 
-// MARK: - Sub-Page (e): Watch Party & LAN Sync
+// MARK: - Sub-Page (e): Watch Party & Sync
 
 private struct WatchPartyAndLANSettingsPage: View {
     @EnvironmentObject var store: KomaStore
@@ -567,16 +568,16 @@ private struct WatchPartyAndLANSettingsPage: View {
     var body: some View {
         Form {
             Section("Discovery & Identity") {
-                Toggle("Always-Ready Foreground Discovery", isOn: $sync.foregroundDiscoveryEnabled)
-                TextField("Device Name (defaults to iOS name)", text: $sync.customDeviceName)
-                Toggle("Auto-Accept Handoff Banners", isOn: $sync.autoAcceptHandoff)
+                Toggle("Discover Nearby Devices", isOn: $sync.foregroundDiscoveryEnabled)
+                TextField("Device Name (optional)", text: $sync.customDeviceName)
+                Toggle("Accept Handoff Automatically", isOn: $sync.autoAcceptHandoff)
                 LabeledContent("Local IPv4", value: sync.localIPv4Address ?? "Unavailable")
                 LabeledContent("Bonjour Service", value: LocalSyncService.bonjourServiceType)
             }
 
             Section {
                 if sync.discoveredPeers.isEmpty {
-                    Text("No nearby Koma devices discovered yet. Keep Koma open on your iPhone & iPad on the same Wi-Fi.")
+                    Text("No nearby Koma devices discovered yet. Keep Koma open on your iPhone and iPad on the same Wi-Fi.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -584,7 +585,7 @@ private struct WatchPartyAndLANSettingsPage: View {
                         Button {
                             if let data = try? KomaUserVaultStore.shared.exportBackupData(store: store, includeAPIKeys: false) {
                                 sync.sendProfileSync(backupData: data, to: peer)
-                                syncFeedback = "Sent full Koma profile to \(peer.name)"
+                                syncFeedback = "Sent profile to \(peer.name)"
                                 store.showToast("Synced profile to \(peer.name)")
                             }
                         } label: {
@@ -605,18 +606,18 @@ private struct WatchPartyAndLANSettingsPage: View {
                         .foregroundStyle(.green)
                 }
             } header: {
-                Text("1-Tap LAN Profile Sync")
+                Text("LAN Profile Sync")
             } footer: {
-                Text("Mirrors repos, server IPs, custom shelves, settings, and watch/read progress over Wi-Fi with zero iCloud.")
+                Text("Mirrors repos, servers, custom shelves, settings, and watch or read progress over local Wi-Fi.")
             }
         }
-        .navigationTitle("Watch Party & LAN Sync")
+        .navigationTitle("Watch Party & Sync")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { sync.startBrowsing() }
     }
 }
 
-// MARK: - Sub-Page (f): Koma AI Hub (Multi-Profile Manager + Fallback Chain)
+// MARK: - Sub-Page (f): Koma AI
 
 private struct KomaAIHubSettingsPage: View {
     @State private var ai = KomaAIEngine.shared
@@ -624,16 +625,16 @@ private struct KomaAIHubSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Smart Auto-Fallback Chain") {
+            Section("Automatic Fallback") {
                 Picker("Primary Profile", selection: $ai.primaryProfileId) {
                     ForEach(ai.profiles) { p in
-                        Text("\(p.name) (\(p.provider.rawValue))").tag(Optional(p.id))
+                        Text("\(p.name) (\(p.provider.displayName))").tag(Optional(p.id))
                     }
                 }
-                Picker("Fallback (Away from Wi-Fi)", selection: $ai.fallbackProfileId) {
+                Picker("Fallback Profile", selection: $ai.fallbackProfileId) {
                     Text("None").tag(Optional<UUID>.none)
                     ForEach(ai.profiles) { p in
-                        Text("\(p.name) (\(p.provider.rawValue))").tag(Optional(p.id))
+                        Text("\(p.name) (\(p.provider.displayName))").tag(Optional(p.id))
                     }
                 }
                 if ai.lastLatencyMs > 0 {
@@ -641,7 +642,7 @@ private struct KomaAIHubSettingsPage: View {
                 }
             }
 
-            Section("Saved AI Profiles") {
+            Section("Saved Profiles") {
                 ForEach(ai.profiles) { profile in
                     Button {
                         editingProfile = profile
@@ -653,7 +654,7 @@ private struct KomaAIHubSettingsPage: View {
                                 Text(profile.name)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
-                                Text("\(profile.provider.rawValue) · \(profile.modelName)")
+                                Text("\(profile.provider.displayName) · \(profile.modelName)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -674,13 +675,13 @@ private struct KomaAIHubSettingsPage: View {
                     editingProfile = KomaAIProfile(
                         id: UUID(),
                         name: "Custom Profile",
-                        provider: .lanOpenAICompatible,
-                        baseURL: KomaAIProviderType.lanOpenAICompatible.defaultBaseURL,
-                        modelName: "local-model",
+                        provider: .googleGemini,
+                        baseURL: KomaAIProviderType.googleGemini.defaultBaseURL,
+                        modelName: KomaAIProviderType.googleGemini.defaultModel,
                         keychainKeyId: "koma_ai_key_\(UUID().uuidString.prefix(8))"
                     )
                 } label: {
-                    Label("Add AI Provider Profile", systemImage: "plus.circle.fill")
+                    Label("Add AI Profile", systemImage: "plus.circle.fill")
                 }
             }
 
@@ -694,12 +695,12 @@ private struct KomaAIHubSettingsPage: View {
                     Text(String(format: "Temperature: %.2f", ai.temperature))
                     Slider(value: $ai.temperature, in: 0.0...1.2, step: 0.05)
                 }
-                Toggle("Strict Zero-Spoiler Shield", isOn: $ai.strictSpoilerShield)
-                Toggle("Welcome Back 14-Day Recap Cards", isOn: $ai.enableWelcomeBackCards)
-                Toggle("Subtitle Slang & Nuance Explainer", isOn: $ai.enableSubtitleSlangExplainer)
+                Toggle("Strict Spoiler Shield", isOn: $ai.strictSpoilerShield)
+                Toggle("Welcome Back Recap Cards", isOn: $ai.enableWelcomeBackCards)
+                Toggle("Subtitle Slang Explainer", isOn: $ai.enableSubtitleSlangExplainer)
             }
         }
-        .navigationTitle("Koma AI Hub")
+        .navigationTitle("Koma AI")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editingProfile) { prof in
             AIProfileEditorSheet(profile: prof)
@@ -723,7 +724,7 @@ private struct AIProfileEditorSheet: View {
                     TextField("Profile Name", text: $profile.name)
                     Picker("Provider", selection: $profile.provider) {
                         ForEach(KomaAIProviderType.allCases) { p in
-                            Text(p.rawValue).tag(p)
+                            Text(p.displayName).tag(p)
                         }
                     }
                     .onChange(of: profile.provider) { oldProvider, newProvider in
@@ -737,13 +738,47 @@ private struct AIProfileEditorSheet: View {
 
                 if profile.provider != .appleOnDevice {
                     Section("Endpoint & Credentials") {
-                        TextField("Base URL", text: $profile.baseURL)
+                        TextField(
+                            profile.provider == .googleGemini
+                                ? "https://generativelanguage.googleapis.com/v1beta"
+                                : "Base URL",
+                            text: $profile.baseURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                        SecureField("API Key (stored in Keychain)", text: $apiKeyInput)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        SecureField("API Key (stored in Keychain)", text: $apiKeyInput)
+
                         TextField("Model ID", text: $profile.modelName)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+
+                        if profile.provider == .googleGemini {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(KomaAIProviderType.activeGeminiModelPresets, id: \.self) { preset in
+                                        let active = profile.modelName.caseInsensitiveCompare(preset) == .orderedSame
+                                        Button(preset) {
+                                            profile.modelName = preset
+                                            connectionTestResult = nil
+                                        }
+                                        .font(.caption2.monospaced().weight(active ? .bold : .regular))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            active ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(active ? Color.accentColor : .primary)
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
 
                         if profile.provider == .lanOpenAICompatible || profile.provider == .cloudOpenAICompatible {
                             Button {
@@ -768,8 +803,8 @@ private struct AIProfileEditorSheet: View {
                 } else {
                     Section {
                         Text(KomaAIEngine.shared.isAppleFoundationModelAvailable
-                             ? "Apple On-Device Foundation Models are available on this device."
-                             : "Apple On-Device Foundation Models require iOS 26+ on an Apple Intelligence-eligible device.")
+                             ? "Apple Intelligence is available on this device."
+                             : "Apple Intelligence requires iOS 26 or later on a supported device.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -858,8 +893,8 @@ private struct PrivacyAndVaultSettingsPage: View {
                 Toggle("Hide NSFW Titles in Private Vault", isOn: $vault.hideNSFWInPrivateVault)
             }
 
-            Section("Incognito & Vault State") {
-                Toggle("Incognito Mode (Pause Sync & History)", isOn: $vault.incognitoMode)
+            Section {
+                Toggle("Incognito Mode", isOn: $vault.incognitoMode)
                 Toggle("Show NSFW Content", isOn: $store.showNSFWContent)
 
                 Button {
@@ -874,14 +909,18 @@ private struct PrivacyAndVaultSettingsPage: View {
                         systemImage: vault.isVaultUnlocked ? "lock.fill" : "faceid"
                     )
                 }
+            } header: {
+                Text("Incognito & Vault")
+            } footer: {
+                Text("Incognito Mode pauses tracker syncing and local watch history.")
             }
         }
-        .navigationTitle("Privacy & Vault")
+        .navigationTitle("Privacy & Security")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-// MARK: - Sub-Page (h): Downloads, Background Cache, Radar & Storage
+// MARK: - Sub-Page (h): Downloads, Cache, Radar & Storage
 
 private struct DownloadsAndCacheSettingsPage: View {
     @EnvironmentObject var store: KomaStore
@@ -893,23 +932,23 @@ private struct DownloadsAndCacheSettingsPage: View {
             Section("Background Transfers") {
                 Toggle("Wi-Fi Only Downloads", isOn: $bg.wifiOnly)
                 Stepper("Max Concurrent Transfers: \(bg.maxConcurrency)", value: $bg.maxConcurrency, in: 1...3)
-                Toggle("Local Notification on Batch Completion", isOn: $bg.notifyOnBatchCompletion)
+                Toggle("Notify When Batch Completes", isOn: $bg.notifyOnBatchCompletion)
             }
 
             Section("Cache & Commute Pack") {
-                Picker("Disk Cache Cap", selection: $cache.diskCacheCapMB) {
+                Picker("Disk Cache Limit", selection: $cache.diskCacheCapMB) {
                     ForEach(KomaDiskCacheCapOption.allCases) { opt in
                         Text(opt.label).tag(opt.rawValue)
                     }
                 }
-                Stepper("Manga Prefetch Depth: \(cache.mangaPrefetchChapterDepth) ch", value: $cache.mangaPrefetchChapterDepth, in: 0...2)
+                Stepper("Manga Prefetch Ahead: \(cache.mangaPrefetchChapterDepth) ch", value: $cache.mangaPrefetchChapterDepth, in: 0...2)
                 Stepper("Commute Pack Anime: \(cache.commuteAnimeCount) eps", value: $cache.commuteAnimeCount, in: 1...10)
                 Stepper("Commute Pack Manga: \(cache.commuteMangaCount) ch", value: $cache.commuteMangaCount, in: 1...30)
-                Toggle("Auto-Purge Episodes at 90% Watched", isOn: $cache.autoPurgeAt90Percent)
+                Toggle("Delete Watched Episodes at 90%", isOn: $cache.autoPurgeAt90Percent)
             }
 
             Section("Storage Manager") {
-                NavigationLink("Open Downloads & Storage Breakdown") {
+                NavigationLink("Open Downloads & Storage") {
                     DownloadsAndCommuteView()
                 }
             }
@@ -919,7 +958,7 @@ private struct DownloadsAndCacheSettingsPage: View {
     }
 }
 
-// MARK: - Sub-Page (i): .komabackup Zero-Server Vault & Gist Sync
+// MARK: - Sub-Page (i): Backup & Restore
 
 private struct BackupVaultSettingsPage: View {
     @EnvironmentObject var store: KomaStore
@@ -931,8 +970,14 @@ private struct BackupVaultSettingsPage: View {
 
     var body: some View {
         Form {
+            Section("Cloud Vault") {
+                KomaSignInAndSyncCard()
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+
             Section {
-                Toggle("Include API Keys in Export (Opt-In)", isOn: $includeAPIKeys)
+                Toggle("Include API Keys in Export", isOn: $includeAPIKeys)
 
                 Button {
                     do {
@@ -943,14 +988,14 @@ private struct BackupVaultSettingsPage: View {
                         statusMessage = "Export failed: \(error.localizedDescription)"
                     }
                 } label: {
-                    Label("Export .komabackup Vault", systemImage: "square.and.arrow.up")
+                    Label("Export Backup File", systemImage: "square.and.arrow.up")
                         .fontWeight(.semibold)
                 }
 
                 Button {
                     showImporter = true
                 } label: {
-                    Label("Import .komabackup Vault", systemImage: "square.and.arrow.down")
+                    Label("Import Backup File", systemImage: "square.and.arrow.down")
                 }
 
                 if let statusMessage {
@@ -959,12 +1004,12 @@ private struct BackupVaultSettingsPage: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text(".komabackup Zero-Server Vault")
+                Text("Local Backup File")
             } footer: {
-                Text("Exports settings, KomaJS repos, server URLs, title remappings, watch/read history, custom shelves, and Scrapbook metadata into a portable JSON file.")
+                Text("Exports settings, repos, server URLs, title remappings, watch and read history, custom shelves, and Scrapbook metadata into a portable .komabackup file.")
             }
 
-            Section("GitHub Gist Cloud Sync") {
+            Section("GitHub Gist Sync") {
                 Button {
                     Task { await store.syncWithGitHubGist(manual: true) }
                 } label: {
@@ -983,8 +1028,8 @@ private struct BackupVaultSettingsPage: View {
         ) { result in
             switch result {
             case .success:
-                statusMessage = "Exported .komabackup successfully."
-                store.showToast("Exported .komabackup")
+                statusMessage = "Backup exported successfully."
+                store.showToast("Backup exported")
             case .failure(let err):
                 statusMessage = "Export error: \(err.localizedDescription)"
             }
@@ -1003,7 +1048,7 @@ private struct BackupVaultSettingsPage: View {
                     let data = try Data(contentsOf: url)
                     Task {
                         try await KomaUserVaultStore.shared.importBackupData(data, into: store)
-                        statusMessage = "Restored .komabackup successfully."
+                        statusMessage = "Backup restored successfully."
                         store.showToast("Backup restored")
                     }
                 } catch {
@@ -1034,7 +1079,7 @@ private struct AppearanceAndAboutSettingsPage: View {
 
                 Picker("Liquid Glass Theme", selection: $store.selectedTheme) {
                     ForEach(KomaTheme.allCases) { theme in
-                        Text(theme.rawValue).tag(theme)
+                        Text(theme.displayName).tag(theme)
                     }
                 }
             }
@@ -1042,12 +1087,12 @@ private struct AppearanceAndAboutSettingsPage: View {
             Section("About Koma") {
                 LabeledContent("Version", value: KomaAppVersionInfo.marketingVersion)
                 LabeledContent("Build", value: KomaAppVersionInfo.buildNumber)
-                LabeledContent("Git Commit", value: KomaAppVersionInfo.gitSHA)
+                LabeledContent("Commit", value: KomaAppVersionInfo.gitSHA)
 
                 Button {
                     showWhatsNew = true
                 } label: {
-                    Label("View What's New (v\(KomaAppVersionInfo.marketingVersion))", systemImage: "sparkles")
+                    Label("View What's New (\(KomaAppVersionInfo.shortTag))", systemImage: "sparkles")
                 }
             }
         }

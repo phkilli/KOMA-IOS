@@ -19,20 +19,20 @@ struct DownloadsAndCommuteView: View {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("Smart Offline Commute Pack", systemImage: "tram.fill")
+                        Label("Commute Pack", systemImage: "tram.fill")
                             .font(.headline.weight(.bold))
                         Spacer()
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(bgDownloads.isOnline ? Color.green : Color.orange)
                                 .frame(width: 7, height: 7)
-                            Text(bgDownloads.hasActiveOrQueuedTransfers ? "Background Active" : (bgDownloads.isOnWiFi ? "Wi-Fi Ready" : "Cellular"))
+                            Text(bgDownloads.hasActiveOrQueuedTransfers ? "Active" : (bgDownloads.isOnWiFi ? "Wi-Fi Ready" : "Cellular"))
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    Text("Queues the next \(cacheEngine.commuteAnimeCount) unwatched episodes of active anime and next \(cacheEngine.commuteMangaCount) unread chapters of active manga into persistent offline storage.")
+                    Text("Queues the next \(cacheEngine.commuteAnimeCount) unwatched episodes and \(cacheEngine.commuteMangaCount) unread chapters into offline storage.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -121,7 +121,7 @@ struct DownloadsAndCommuteView: View {
                     }
 
                     if cacheEngine.totalBytesFreedByAutoPurge > 0 {
-                        LabeledContent("Freed by 90% Auto-Purge") {
+                        LabeledContent("Freed by Auto Cleanup") {
                             Text(EpisodeCacheManager.formatBytes(cacheEngine.totalBytesFreedByAutoPurge))
                                 .font(.caption.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.green)
@@ -244,7 +244,10 @@ struct DownloadsAndCommuteView: View {
                 }
             }
         }
-        .navigationTitle("Downloads & Cache")
+        .navigationTitle("Downloads")
+        .safeAreaInset(edge: .bottom) {
+            Color.clear.frame(height: KomaLayout.isPad ? 24 : 118)
+        }
         .sheet(isPresented: $showEpisodeDownloads) {
             EpisodeDownloadsManagerSheet().environmentObject(store)
         }

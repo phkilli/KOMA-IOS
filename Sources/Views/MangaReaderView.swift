@@ -949,16 +949,16 @@ struct MangaReaderView: View {
                         Button {
                             autoTrimBorders.toggle()
                         } label: {
-                            Label("Auto-Trim White Borders", systemImage: autoTrimBorders ? "checkmark" : "crop")
+                            Label("Trim White Borders", systemImage: autoTrimBorders ? "checkmark" : "crop")
                         }
                     } label: {
-                        Label("Metal Manga Shaders", systemImage: "moon.stars.fill")
+                        Label("Page Shaders", systemImage: "moon.stars.fill")
                     }
                     if GazeScrollController.isSupportedOnDevice {
                         Button {
                             gazeScrollEnabled.toggle()
                         } label: {
-                            Label("ARKit Gaze Scroll", systemImage: gazeScrollEnabled ? "checkmark" : "eye")
+                            Label("Gaze Scrolling", systemImage: gazeScrollEnabled ? "checkmark" : "eye")
                         }
                     }
                     Button {
@@ -969,12 +969,12 @@ struct MangaReaderView: View {
                     Button {
                         showLoreSheet = true
                     } label: {
-                        Label("Spoiler-Safe AI Lore", systemImage: "sparkles")
+                        Label("AI Lore", systemImage: "sparkles")
                     }
                     Button {
                         minimizeToNowReadingBar()
                     } label: {
-                        Label("Minimize to Now-Reading Bar", systemImage: "chevron.down.circle")
+                        Label("Minimize to Reading Bar", systemImage: "chevron.down.circle")
                     }
                     Divider()
                     Button {
@@ -2267,9 +2267,9 @@ private struct ReaderSettingsSheet: View {
                             .foregroundStyle(.orange)
                     }
                 } header: {
-                    Text("AirPods Hands-Free")
+                    Text("AirPods Controls")
                 } footer: {
-                    Text("Stem Squeeze uses a silent audio loop to capture single/double/triple squeezes. Head Motion keeps your music playing while detecting a quick nod to toggle auto-scroll.")
+                    Text("Stem Squeeze uses a silent audio loop to capture squeezes. Head Motion keeps your music playing and detects a quick nod to toggle auto scroll.")
                 }
             }
             .navigationTitle("Reader Settings")

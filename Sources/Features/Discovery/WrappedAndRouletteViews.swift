@@ -136,7 +136,7 @@ struct KomaWrappedView: View {
                     .tracking(2)
                     .foregroundStyle(store.selectedTheme.accentColor)
                 Spacer()
-                Text(KomaAppVersionInfo.marketingVersion)
+                Text(KomaAppVersionInfo.shortTag)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }

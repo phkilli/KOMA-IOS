@@ -21,8 +21,8 @@ struct KomaSignInAndSyncCard: View {
                     Text("Sign In & Sync Everything")
                         .font(.headline.weight(.bold))
                     Text(vault.isConfigured
-                         ? "\(vault.backend.rawValue) · \(vault.lastSyncedSummary)"
-                         : "Zero-knowledge AES-256-GCM vault for APIs, repos, shelves & history")
+                         ? "\(vault.backend.displayName) · \(vault.lastSyncedSummary)"
+                         : "Encrypted vault for trackers, repos, shelves & history")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -96,10 +96,10 @@ struct KomaCloudVaultSetupSheet: View {
                 Section {
                     Picker("Vault Backend", selection: $vault.backend) {
                         ForEach(KomaCloudVaultBackend.allCases) { b in
-                            Text(b.rawValue).tag(b)
+                            Text(b.displayName).tag(b)
                         }
                     }
-                    Toggle("Auto-Sync (15s debounce)", isOn: $vault.autoSyncEnabled)
+                    Toggle("Automatic Sync", isOn: $vault.autoSyncEnabled)
                 }
 
                 Section {
@@ -107,9 +107,9 @@ struct KomaCloudVaultSetupSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("Zero-Knowledge Encryption")
+                    Text("Cloud Encryption")
                 } footer: {
-                    Text("Derived via PBKDF2-HMAC-SHA256 (100,000 rounds) + AES-256-GCM. Use the exact same passphrase on iOS, Android, and Windows PC.")
+                    Text("Encrypted locally with PBKDF2-HMAC-SHA256 (100,000 rounds) and AES-256-GCM. Use the same passphrase on every device.")
                 }
 
                 if vault.backend == .githubGist {
@@ -159,7 +159,7 @@ struct KomaCloudVaultSetupSheet: View {
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                     } header: {
-                        Text("AniList-Linked Sync Worker")
+                        Text("AniList Sync Worker")
                     } footer: {
                         Text("Automatically restores and pushes your encrypted vault whenever you sign in with AniList.")
                     }

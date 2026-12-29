@@ -88,38 +88,44 @@ struct ScheduleView: View {
     }
 
     private var headerView: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text(store.selectedCategory == .manga ? "Latest Drops" : "Schedule")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
-            Spacer()
-            Button { showStudio = true } label: {
-                Image(systemName: "paintpalette.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.selectedTheme.accentColor)
-            }
-            .buttonStyle(.plain)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            Spacer(minLength: 12)
+            HStack(spacing: 10) {
+                Button { showNotifications = true } label: {
+                    Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary)
+                }
+                .buttonStyle(.plain)
 
-            Button { showNotifications = true } label: {
-                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
+                Button { showStudio = true } label: {
+                    Image(systemName: "paintpalette.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                }
+                .buttonStyle(.plain)
 
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
             }
-            .foregroundStyle(.primary)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -459,6 +465,7 @@ struct SearchView: View {
     @State private var showStudio = false
     @State private var showPCBridgeBrowser = false
     @State private var pcBridge = KomaPCBridgeService.shared
+    @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
     @State private var searchDebounceTask: Task<Void, Never>?
 
     private var backdropItem: MediaItem? {
@@ -583,38 +590,83 @@ struct SearchView: View {
     }
 
     private var headerView: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text(query.isEmpty ? "Discover" : "Search")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
-            Spacer()
-            Button { showStudio = true } label: {
-                Image(systemName: "paintpalette.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.selectedTheme.accentColor)
-            }
-            .buttonStyle(.plain)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            Spacer(minLength: 12)
+            HStack(spacing: 10) {
+                Button {
+                    overlayCoordinator.showAIConcierge = true
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Koma AI")
 
-            Button { showNotifications = true } label: {
-                Image(systemName: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                    .foregroundStyle(store.notifications.hasAnyAlertActive ? store.selectedTheme.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
+                Menu {
+                    Button {
+                        overlayCoordinator.showSceneFinder = true
+                    } label: {
+                        Label("Scene Finder", systemImage: "viewfinder.circle.fill")
+                    }
 
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    Button {
+                        overlayCoordinator.showCommandPalette = true
+                    } label: {
+                        Label("Quick Jump", systemImage: "command")
+                    }
+
+                    Button {
+                        overlayCoordinator.showWatchPartyHub = true
+                    } label: {
+                        Label("Watch Party", systemImage: "person.2.wave.2.fill")
+                    }
+
+                    Divider()
+
+                    Button {
+                        showStudio = true
+                    } label: {
+                        Label("Themes & Tools", systemImage: "paintpalette.fill")
+                    }
+
+                    Button {
+                        showNotifications = true
+                    } label: {
+                        Label(
+                            "Alerts & Reminders",
+                            systemImage: store.notifications.hasAnyAlertActive ? "bell.badge.fill" : "bell.fill"
+                        )
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("More Actions")
+
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
             }
-            .foregroundStyle(.primary)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)

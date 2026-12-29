@@ -15,6 +15,15 @@ enum KomaAIProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    var displayName: String {
+        switch self {
+        case .appleOnDevice: return "Apple Intelligence"
+        case .lanOpenAICompatible: return "Local Server"
+        case .googleGemini: return "Google Gemini"
+        case .cloudOpenAICompatible: return "Cloud OpenAI"
+        }
+    }
+
     var icon: String {
         switch self {
         case .appleOnDevice: return "apple.intelligence"
@@ -37,10 +46,16 @@ enum KomaAIProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .appleOnDevice: return "apple-foundation-ondevice"
         case .lanOpenAICompatible: return "local-model"
-        case .googleGemini: return "gemini-2.5-flash"
+        case .googleGemini: return "gemini-3.5-flash-lite"
         case .cloudOpenAICompatible: return "gpt-4o-mini"
         }
     }
+
+    static let activeGeminiModelPresets: [String] = [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-helium"
+    ]
 
     var supportsVision: Bool {
         self == .googleGemini || self == .cloudOpenAICompatible || self == .lanOpenAICompatible
@@ -101,13 +116,13 @@ enum KomaAIEngineError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noProfileConfigured:
-            return "Configure an AI profile in Settings → Koma AI Hub first."
+            return "Configure an AI profile in Settings → Koma AI first."
         case .missingAPIKey(let name):
-            return "Missing API key for \(name). Add it in Settings → Koma AI Hub."
+            return "Missing API key for \(name). Add it in Settings → Koma AI."
         case .invalidEndpoint(let url):
             return "Invalid AI endpoint URL: \(url)"
         case .appleModelUnavailable:
-            return "Apple On-Device Foundation Models require iOS 26+ with Apple Intelligence enabled."
+            return "Apple Intelligence requires iOS 26 or later on a supported device."
         case .serverError(let detail):
             return detail
         }
@@ -325,7 +340,7 @@ final class KomaAIEngine {
                 requestTimeout: requestTimeout,
                 onToken: onToken
             )
-            let badge = "\(primary.name) · \(primary.provider.rawValue)"
+            let badge = "\(primary.name) · \(primary.provider.displayName)"
             recordMetrics(start: start, text: text, badge: badge)
             return (text, badge)
         } catch {
@@ -368,8 +383,8 @@ final class KomaAIEngine {
                     ok: true,
                     latencyMs: elapsedMs(),
                     httpStatus: nil,
-                    summary: "Apple On-Device Ready (\(elapsedMs()) ms)",
-                    detail: "SystemLanguageModel is available on this device."
+                    summary: "Apple Intelligence Ready (\(elapsedMs()) ms)",
+                    detail: "On-device model is ready on this device."
                 )
             } else {
                 return KomaAIConnectionTestResult(
@@ -377,7 +392,7 @@ final class KomaAIEngine {
                     latencyMs: elapsedMs(),
                     httpStatus: nil,
                     summary: "Unavailable (\(elapsedMs()) ms)",
-                    detail: "Apple Foundation Models require iOS 26+ on an Apple Intelligence-eligible device."
+                    detail: "Apple Intelligence requires iOS 26 or later on a supported device."
                 )
             }
 
@@ -392,19 +407,17 @@ final class KomaAIEngine {
                 )
             }
             let modelId = normalizedGeminiModelId(profile.modelName)
-            let cleanBase = normalizedGeminiBaseURL(profile.baseURL)
-            let encodedModel = modelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelId
-            guard let url = URL(string: "\(cleanBase)/models/\(encodedModel):generateContent") else {
+            guard let url = buildGeminiEndpointURL(baseURL: profile.baseURL, modelId: modelId, streaming: false) else {
                 return KomaAIConnectionTestResult(
                     ok: false,
                     latencyMs: elapsedMs(),
                     httpStatus: nil,
                     summary: "Invalid Endpoint",
-                    detail: "\(cleanBase)/models/\(encodedModel):generateContent"
+                    detail: "Could not build Gemini endpoint for model \"\(modelId)\"."
                 )
             }
 
-            // Use 512 tokens for test so thinking models (gemini-helium / gemini-4-*) have room for thinking + "OK".
+            // Use 512 tokens for test so thinking models (gemini-helium / gemini-4-* / gemini-3.*) have room for thinking + "OK".
             let body: [String: Any] = [
                 "contents": [["role": "user", "parts": [["text": "Reply with OK"]]]],
                 "generationConfig": geminiGenerationConfig(for: modelId, maxOutputTokens: 512)
@@ -414,6 +427,7 @@ final class KomaAIEngine {
             req.httpMethod = "POST"
             req.timeoutInterval = 60
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue(sanitizedKey, forHTTPHeaderField: "x-goog-api-key")
             guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
                 return KomaAIConnectionTestResult(ok: false, latencyMs: elapsedMs(), httpStatus: nil, summary: "Encoding Error", detail: "Could not encode request body.")
@@ -438,7 +452,7 @@ final class KomaAIEngine {
                         detail: detail
                     )
                 } else {
-                    let rawBody = formatErrorBody(data)
+                    let rawBody = formatErrorBody(data, endpointHint: "\(url.host ?? "")\(url.path)")
                     return KomaAIConnectionTestResult(
                         ok: false,
                         latencyMs: ms,
@@ -568,34 +582,82 @@ final class KomaAIEngine {
     }
 
     private func normalizedGeminiBaseURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let defaultBase = KomaAIProviderType.googleGemini.defaultBaseURL
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        guard !trimmed.isEmpty else { return defaultBase }
+
         let otherDefaults = [
             KomaAIProviderType.lanOpenAICompatible.defaultBaseURL,
             KomaAIProviderType.cloudOpenAICompatible.defaultBaseURL
         ]
-        if trimmed.isEmpty || otherDefaults.contains(trimmed) || trimmed.hasSuffix("/v1") {
-            return KomaAIProviderType.googleGemini.defaultBaseURL
+        if otherDefaults.contains(trimmed) {
+            return defaultBase
         }
-        return trimmed
+
+        let candidateString = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard var comps = URLComponents(string: candidateString),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return defaultBase
+        }
+
+        // Official Google Gemini hosts always resolve cleanly to /v1beta (never missing /v1beta, never doubled).
+        if host == "generativelanguage.googleapis.com" {
+            return defaultBase
+        }
+
+        var segments = comps.path
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        while let last = segments.last?.lowercased(),
+              last == "openai" || last == "models" || last.contains(":generatecontent") || last.contains(":streamgeneratecontent") {
+            segments.removeLast()
+        }
+        if let last = segments.last?.lowercased(), last == "v1" || last == "v1beta" {
+            // Keep existing single API version segment
+        } else {
+            segments.append("v1beta")
+        }
+        comps.path = "/" + segments.joined(separator: "/")
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? defaultBase
     }
 
     private func normalizedGeminiModelId(_ raw: String) -> String {
         var cleaned = raw.components(separatedBy: .whitespacesAndNewlines).joined()
-        if cleaned.hasPrefix("models/") {
+        if cleaned.lowercased().hasPrefix("models/") {
             cleaned = String(cleaned.dropFirst("models/".count))
         }
-        return cleaned.isEmpty ? "gemini-2.5-flash" : cleaned
+        if let colonIdx = cleaned.firstIndex(of: ":") {
+            cleaned = String(cleaned[..<colonIdx])
+        }
+        return cleaned.isEmpty ? KomaAIProviderType.googleGemini.defaultModel : cleaned
+    }
+
+    private func buildGeminiEndpointURL(baseURL: String, modelId: String, streaming: Bool) -> URL? {
+        let cleanBase = normalizedGeminiBaseURL(baseURL)
+        let cleanModel = normalizedGeminiModelId(modelId)
+        let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
+        let action = streaming ? "streamGenerateContent?alt=sse" : "generateContent"
+        return URL(string: "\(cleanBase)/models/\(encodedModel):\(action)")
     }
 
     private func geminiGenerationConfig(for modelId: String, maxOutputTokens: Int) -> [String: Any] {
+        // Strict model-safe generationConfig: omit unsupported parameters (topP/topK/penalties/thinkingBudget/temperature).
         var config: [String: Any] = [
-            "temperature": temperature,
             "maxOutputTokens": maxOutputTokens
         ]
         let lower = modelId.lowercased()
-        // For gemini-helium and gemini-4-* models, set thinkingLevel = "low"
-        // (avoids MINIMAL thought-signature requirements in multi-turn chat and works cleanly on helium & gemini-4-hydrogen).
-        if lower.contains("gemini-helium") || lower.hasPrefix("gemini-4") || lower.contains("gemini-4-") {
+        // Use thinkingLevel "low" across Gemini 3, Gemini 4, and Gemini Helium models.
+        if lower.contains("gemini-helium")
+            || lower.hasPrefix("gemini-4")
+            || lower.contains("gemini-4-")
+            || lower.hasPrefix("gemini-3")
+            || lower.contains("gemini-3.") {
             config["thinkingConfig"] = [
                 "thinkingLevel": "low"
             ]
@@ -628,8 +690,13 @@ final class KomaAIEngine {
         return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func formatErrorBody(_ data: Data) -> String {
-        guard !data.isEmpty else { return "Empty error response body." }
+    private func formatErrorBody(_ data: Data, endpointHint: String? = nil) -> String {
+        guard !data.isEmpty else {
+            if let endpointHint, !endpointHint.isEmpty {
+                return "Empty response body (\(endpointHint))."
+            }
+            return "Empty error response body."
+        }
         let text = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if text.isEmpty { return "Non-UTF8 error response (\(data.count) bytes)." }
@@ -804,27 +871,28 @@ final class KomaAIEngine {
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         let modelId = normalizedGeminiModelId(model)
-        let cleanBase = normalizedGeminiBaseURL(baseURL)
-        let encodedModel = modelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelId
-        guard let url = URL(string: "\(cleanBase)/models/\(encodedModel):streamGenerateContent?alt=sse") else {
+        guard let url = buildGeminiEndpointURL(baseURL: baseURL, modelId: modelId, streaming: true) else {
             throw KomaAIEngineError.invalidEndpoint(modelId)
         }
 
         var parts: [[String: Any]] = [["text": userPrompt]]
         if let imageJPEGData {
             parts.append([
-                "inline_data": [
-                    "mime_type": "image/jpeg",
+                "inlineData": [
+                    "mimeType": "image/jpeg",
                     "data": imageJPEGData.base64EncodedString()
                 ]
             ])
         }
 
-        let body: [String: Any] = [
-            "system_instruction": ["parts": [["text": systemPrompt]]],
+        var body: [String: Any] = [
             "contents": [["role": "user", "parts": parts]],
             "generationConfig": geminiGenerationConfig(for: modelId, maxOutputTokens: maxOutputTokens)
         ]
+        let trimmedSystem = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSystem.isEmpty {
+            body["systemInstruction"] = ["parts": [["text": trimmedSystem]]]
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -847,7 +915,7 @@ final class KomaAIEngine {
                     if errorData.count >= 8192 { break }
                 }
             } catch {}
-            let detail = formatErrorBody(errorData)
+            let detail = formatErrorBody(errorData, endpointHint: "\(url.host ?? "")\(url.path)")
             throw KomaAIEngineError.serverError("Gemini API returned HTTP \(http.statusCode): \(detail)")
         }
 
@@ -906,12 +974,12 @@ final class KomaAIEngine {
                 name: "Google Gemini",
                 provider: .googleGemini,
                 baseURL: KomaAIProviderType.googleGemini.defaultBaseURL,
-                modelName: "gemini-2.5-flash",
+                modelName: KomaAIProviderType.googleGemini.defaultModel,
                 keychainKeyId: "koma_ai_key_gemini_default"
             ),
             KomaAIProfile(
                 id: UUID(),
-                name: "Home PC LAN LLM",
+                name: "Home PC Server",
                 provider: .lanOpenAICompatible,
                 baseURL: "http://192.168.1.100:5001/v1",
                 modelName: "local-model",
@@ -919,7 +987,7 @@ final class KomaAIEngine {
             ),
             KomaAIProfile(
                 id: UUID(),
-                name: "Apple On-Device",
+                name: "Apple Intelligence",
                 provider: .appleOnDevice,
                 baseURL: "",
                 modelName: "apple-foundation-ondevice",

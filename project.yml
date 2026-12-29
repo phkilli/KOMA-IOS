@@ -27,6 +27,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Koma
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         KomaGitSHA: "$(KOMA_GIT_SHA)"
         LSRequiresIPhoneOS: true
         UIApplicationSupportsIndirectInputEvents: true
