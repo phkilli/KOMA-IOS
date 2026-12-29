@@ -22,7 +22,6 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: KOMA.entitlements
     info:
       path: Sources/Info.plist
       properties:
@@ -52,8 +51,10 @@ targets:
         UIBackgroundModes:
           - audio
         NSMotionUsageDescription: "Koma uses AirPods head motion to toggle hands-free manga auto-scroll while reading."
-        NSHealthShareUsageDescription: "Koma reads your heart rate from AirPods during anime episodes to build an Episode Pulse Graph."
-        NSHealthUpdateUsageDescription: "Koma starts a temporary local session during episodes to read live AirPods heart rate and discards it immediately without saving workouts."
+        NSLocalNetworkUsageDescription: "Koma uses your local network to sync LAN Watch Parties and beam episodes or chapters to your nearby iPhone or iPad."
+        NSBonjourServices:
+          - _komasync._tcp
+        NSPhotoLibraryAddUsageDescription: "Koma saves Quote Studio anime frame collages to your Photos library."
         LSApplicationQueriesSchemes:
           - vlc-x-callback
           - vlc

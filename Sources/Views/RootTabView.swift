@@ -53,16 +53,29 @@ struct RootTabView: View {
     @State private var presentedQuickItem: MediaItem?
     @State private var showSettings = false
     @State private var showOfflineDownloads = false
+    @State private var localSync = LocalSyncService.shared
+    @State private var handoffPlayerContext: AnimePlayerLaunchContext? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        Group {
-            if KomaLayout.isPad {
-                iPadShell
-            } else {
-                iPhoneShell
+        ZStack(alignment: .top) {
+            Group {
+                if KomaLayout.isPad {
+                    iPadShell
+                } else {
+                    iPhoneShell
+                }
+            }
+
+            if let handoff = localSync.incomingHandoff {
+                incomingHandoffBanner(handoff)
+                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(50)
             }
         }
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: localSync.incomingHandoff)
         .sheet(item: $presentedQuickItem) { item in
             NavigationStack {
                 MediaDetailView(item: item)
@@ -76,6 +89,137 @@ struct RootTabView: View {
         .sheet(isPresented: $showOfflineDownloads) {
             EpisodeDownloadsManagerSheet()
                 .environmentObject(store)
+        }
+        .fullScreenCover(item: $handoffPlayerContext) { ctx in
+            AnimePlayerView(context: ctx)
+                .environmentObject(store)
+        }
+    }
+
+    private func incomingHandoffBanner(_ payload: DeviceHandoffPayload) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: payload.kind == .anime ? "play.tv.fill" : "book.closed.fill")
+                .font(.headline)
+                .foregroundStyle(store.selectedTheme.accentColor)
+                .frame(width: 36, height: 36)
+                .background(store.selectedTheme.accentColor.opacity(0.18), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Handoff from \(payload.senderName)")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Text(payload.title)
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+                if payload.kind == .anime, let ep = payload.episodeNumber {
+                    let ts = Int((payload.timestampSeconds ?? 0).rounded())
+                    Text(String(format: "Ep. %d · %02d:%02d (%@)", ep, ts / 60, ts % 60, payload.isDub ? "Dub" : "Sub"))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if let ch = payload.chapterNumber {
+                    Text(String(format: "Ch. %.1f · Page %d", ch, (payload.pageIndex ?? 0) + 1))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Resume") {
+                acceptHandoff(payload)
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(store.selectedTheme.accentColor, in: Capsule())
+            .foregroundStyle(.white)
+            .buttonStyle(.plain)
+
+            Button {
+                localSync.incomingHandoff = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(store.selectedTheme.accentColor.opacity(0.55), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+    }
+
+    private func acceptHandoff(_ payload: DeviceHandoffPayload) {
+        localSync.incomingHandoff = nil
+
+        let matchedItem = store.library.first { item in
+            if let alId = payload.anilistId, item.anilistId == alId { return true }
+            return item.title.caseInsensitiveCompare(payload.title) == .orderedSame
+        }
+
+        let targetItem = matchedItem ?? MediaItem(
+            id: payload.anilistId.map { "al-\($0)" } ?? "handoff-\(payload.id.uuidString)",
+            source: .anilist,
+            category: payload.kind == .anime ? .anime : .manga,
+            anilistId: payload.anilistId,
+            traktId: nil,
+            tmdbId: nil,
+            title: payload.title,
+            subtitle: nil,
+            synopsis: "",
+            coverURL: payload.coverURL,
+            bannerURL: payload.coverURL,
+            accentHex: nil,
+            status: .current,
+            progress: payload.episodeNumber ?? Int(floor(payload.chapterNumber ?? 0)),
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: payload.kind == .anime ? "TV" : "MANGA",
+            countryOfOrigin: "JP",
+            genres: [],
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: []
+        )
+
+        if payload.kind == .anime {
+            let epNum = max(1, payload.episodeNumber ?? 1)
+            let directMod = payload.providerId.flatMap { store.directRepos.module(byId: $0) }
+            handoffPlayerContext = AnimePlayerLaunchContext(
+                item: targetItem,
+                episodes: [SeanimeEpisode(number: epNum, title: nil, image: nil, description: nil)],
+                initialEpisodeNumber: epNum,
+                initialProvider: payload.providerId ?? "",
+                initialDub: payload.isDub,
+                providers: store.seanimeProviders,
+                directModule: directMod,
+                initialStartSeconds: payload.timestampSeconds,
+                handoffStreamURL: payload.sourceURL
+            )
+        } else {
+            if let ch = payload.chapterNumber {
+                let existingChapterId = store.sourceMappings.mangaMapping(for: targetItem)?.lastChapterId ?? 0
+                store.sourceMappings.updateMangaReadingProgress(
+                    for: targetItem,
+                    chapterId: existingChapterId,
+                    chapterNumber: ch,
+                    pageIndex: payload.pageIndex ?? 0,
+                    scrollOffset: 0
+                )
+            }
+            presentedQuickItem = targetItem
+            store.showToast("Loaded \(payload.title) from \(payload.senderName)")
         }
     }
 

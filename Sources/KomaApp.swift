@@ -98,7 +98,6 @@ struct KomaApp: App {
     @StateObject private var store = KomaStore()
     @State private var launchCoordinator = AppLaunchCoordinator()
     @State private var verificationManager = WebVerificationManager.shared
-    @State private var heartRateManager = HeartRateSessionManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
@@ -120,12 +119,6 @@ struct KomaApp: App {
             .preferredColorScheme(store.themeMode.colorScheme)
             .sheet(item: $verificationManager.activeRequest) { request in
                 WebVerificationSheet(request: request, manager: verificationManager)
-            }
-            .sheet(item: $heartRateManager.presentedSummary) { summary in
-                EpisodeHeartRateGraphView(summary: summary)
-            }
-            .onOpenURL { url in
-                _ = heartRateManager.handleIncomingURL(url)
             }
             .onAppear {
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)

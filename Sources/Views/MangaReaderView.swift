@@ -67,6 +67,15 @@ struct MangaReaderView: View {
     @State private var showReaderSettingsSheet = false
     @State private var autoAdvanceTriggeredForChapterId: Int? = nil
 
+    // Vision Smart Panel Guided View & Offline Tap-to-Translate & Nearby Device Handoff
+    @State private var guidedViewEnabled = false
+    @State private var detectedPanelsByPage: [Int: [CGRect]] = [:]
+    @State private var activePanelIndex: Int? = nil
+    @State private var translateModeEnabled = false
+    @State private var isRunningOCR = false
+    @State private var activeBubbleOCR: BubbleOCRResult? = nil
+    @State private var showHandoffSheet = false
+
     private var selectedAirPodsMode: AirPodsControlMode {
         AirPodsControlMode(rawValue: airPodsModeRaw) ?? .off
     }
@@ -162,6 +171,95 @@ struct MangaReaderView: View {
                         .transition(.opacity)
                 }
 
+                // Vision Guided View Indicator Badge
+                if guidedViewEnabled && !isLoadingChapter && errorMessage == nil && pageCount > 0 {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            let panels = detectedPanelsByPage[currentPage] ?? []
+                            let badgeLabel: String = {
+                                if let pIdx = activePanelIndex, !panels.isEmpty {
+                                    return "Guided Panel \(pIdx + 1)/\(panels.count)"
+                                }
+                                return "Guided View · Full Page"
+                            }()
+                            HStack(spacing: 6) {
+                                Image(systemName: "viewfinder")
+                                Text(badgeLabel)
+                            }
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(store.selectedTheme.accentColor.opacity(0.7), lineWidth: 0.8))
+                            .padding(.top, showHUD ? 66 : 16)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Translate Mode Indicator Pill
+                if translateModeEnabled && activeBubbleOCR == nil && !isLoadingChapter && errorMessage == nil {
+                    VStack {
+                        HStack(spacing: 8) {
+                            if isRunningOCR {
+                                ProgressView().tint(.white).scaleEffect(0.75)
+                                Text("Scanning speech bubble...")
+                            } else {
+                                Image(systemName: "character.bubble.fill")
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                Text("Tap any speech bubble to translate")
+                            }
+                            Button("Done") {
+                                translateModeEnabled = false
+                            }
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(store.selectedTheme.accentColor.opacity(0.75), lineWidth: 0.9))
+                        .padding(.top, showHUD ? 66 : 16)
+                        Spacer()
+                    }
+                }
+
+                // Floating Liquid Glass Offline Tap-to-Translate Overlay anchored near tapped bubble
+                if let ocr = activeBubbleOCR {
+                    let anchorX = min(max(geo.size.width * ocr.normalizedAnchor.x, 168), max(168, geo.size.width - 168))
+                    let anchorY = min(max(geo.size.height * ocr.normalizedAnchor.y, 130), max(130, geo.size.height - 150))
+                    ZStack {
+                        Color.black.opacity(0.28)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                activeBubbleOCR = nil
+                            }
+
+                        MangaBubbleTranslationOverlay(
+                            ocrResult: ocr,
+                            accentColor: store.selectedTheme.accentColor,
+                            onCopy: { text in
+                                UIPasteboard.general.string = text
+                                store.showToast("Copied to clipboard")
+                            },
+                            onDismiss: {
+                                activeBubbleOCR = nil
+                            }
+                        )
+                        .position(x: anchorX, y: anchorY)
+                    }
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    .zIndex(15)
+                }
+
                 if readerMode == .webtoon && autoScrollPausedByDrag && !isAutoScrolling {
                     VStack {
                         Spacer()
@@ -250,6 +348,33 @@ struct MangaReaderView: View {
                 accentColor: store.selectedTheme.accentColor
             )
         }
+        .sheet(isPresented: $showHandoffSheet) {
+            SendToNearbyDeviceSheet(
+                payload: DeviceHandoffPayload(
+                    id: UUID(),
+                    kind: .manga,
+                    senderName: LocalSyncService.shared.localDisplayName,
+                    anilistId: context.item.anilistId,
+                    title: context.item.title,
+                    coverURL: context.item.coverURL,
+                    episodeNumber: nil,
+                    chapterNumber: activeChapter?.chapterNumber,
+                    timestampSeconds: nil,
+                    pageIndex: currentPage,
+                    isDub: false,
+                    sourceURL: nil,
+                    providerId: context.directModule?.id
+                ),
+                accentColor: store.selectedTheme.accentColor,
+                onSent: { msg in store.showToast(msg) }
+            )
+        }
+        .onChange(of: guidedViewEnabled) { _, enabled in
+            activePanelIndex = nil
+            if enabled {
+                Task { await ensurePanelsDetected(for: currentPage) }
+            }
+        }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -269,9 +394,13 @@ struct MangaReaderView: View {
         }
         .onChange(of: currentPage) { _, newPage in
             noteReaderInteraction()
+            activePanelIndex = nil
             guard !isLoadingChapter, pageCount > 0 else { return }
             prefetchAround(index: newPage)
             saveCurrentReadingProgress()
+            if guidedViewEnabled {
+                Task { await ensurePanelsDetected(for: newPage) }
+            }
             if newPage >= max(0, pageCount - 3) {
                 prefetchNextChapterMetadataIfNeeded()
             }
@@ -428,26 +557,48 @@ struct MangaReaderView: View {
                         image: pageImages[index],
                         isFailed: failedPages.contains(index),
                         pageNumber: index + 1,
+                        guidedPanelRect: (guidedViewEnabled && index == currentPage)
+                            ? activeGuidedPanelRect(for: index)
+                            : nil,
+                        translateModeEnabled: translateModeEnabled,
                         onRetry: {
                             failedPages.remove(index)
                             ensurePageLoaded(index: index)
                         },
                         onTapCenter: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showHUD.toggle()
+                            if guidedViewEnabled {
+                                advanceGuidedPanel(forward: true)
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showHUD.toggle()
+                                }
                             }
                         },
                         onTapLeftEdge: {
-                            turnPage(isLeftEdge: true)
+                            if guidedViewEnabled {
+                                advanceGuidedPanel(forward: readerMode == .pagedRTL)
+                            } else {
+                                turnPage(isLeftEdge: true)
+                            }
                         },
                         onTapRightEdge: {
-                            turnPage(isLeftEdge: false)
+                            if guidedViewEnabled {
+                                advanceGuidedPanel(forward: readerMode != .pagedRTL)
+                            } else {
+                                turnPage(isLeftEdge: false)
+                            }
+                        },
+                        onTranslateAtPoint: { normalizedPt in
+                            triggerBubbleTranslation(pageIndex: index, normalizedPoint: normalizedPt)
                         }
                     )
                     .tag(index)
                     .onAppear {
                         ensurePageLoaded(index: index)
                         prefetchAround(index: index)
+                        if guidedViewEnabled {
+                            Task { await ensurePanelsDetected(for: index) }
+                        }
                     }
                 }
             }
@@ -460,11 +611,47 @@ struct MangaReaderView: View {
     @ViewBuilder
     private func webtoonPageView(index: Int) -> some View {
         if let image = pageImages[index] {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: horizontalSizeClass == .regular ? 820 : .infinity)
-                .frame(maxWidth: .infinity)
+            GeometryReader { cellGeo in
+                let displayWidth = min(cellGeo.size.width, horizontalSizeClass == .regular ? 820 : cellGeo.size.width)
+                let aspect = max(image.size.height / max(image.size.width, 1), 0.1)
+                let displayHeight = displayWidth * aspect
+
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: displayWidth, height: displayHeight)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { loc in
+                        if translateModeEnabled {
+                            let normX = min(max(loc.x / max(cellGeo.size.width, 1), 0), 1)
+                            let normY = min(max(loc.y / max(displayHeight, 1), 0), 1)
+                            triggerBubbleTranslation(pageIndex: index, normalizedPoint: CGPoint(x: normX, y: normY))
+                        } else {
+                            noteReaderInteraction()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showHUD.toggle()
+                            }
+                        }
+                    }
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.45)
+                            .sequenced(before: DragGesture(minimumDistance: 0))
+                            .onEnded { value in
+                                if case .second(true, let drag) = value {
+                                    let pt = drag?.startLocation ?? CGPoint(x: cellGeo.size.width * 0.5, y: displayHeight * 0.5)
+                                    let normX = min(max(pt.x / max(cellGeo.size.width, 1), 0), 1)
+                                    let normY = min(max(pt.y / max(displayHeight, 1), 0), 1)
+                                    triggerBubbleTranslation(pageIndex: index, normalizedPoint: CGPoint(x: normX, y: normY))
+                                }
+                            }
+                    )
+            }
+            .frame(height: {
+                let maxW = horizontalSizeClass == .regular ? 820.0 : Double(UIScreen.main.bounds.width)
+                let aspect = Double(image.size.height / max(image.size.width, 1))
+                return CGFloat(maxW * aspect)
+            }())
         } else if failedPages.contains(index) {
             VStack(spacing: 10) {
                 Text("Failed to load page \(index + 1)")
@@ -576,6 +763,53 @@ struct MangaReaderView: View {
                 }
 
                 Spacer()
+
+                // Vision Smart Guided View Toggle
+                if readerMode != .webtoon {
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            guidedViewEnabled.toggle()
+                        }
+                    } label: {
+                        Image(systemName: guidedViewEnabled ? "viewfinder.circle.fill" : "viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 36, height: 36)
+                            .background(guidedViewEnabled ? store.selectedTheme.accentColor.opacity(0.65) : Color.clear, in: Circle())
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                    .accessibilityLabel("Guided Panel View")
+                }
+
+                // Offline Tap-to-Translate Toggle
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        translateModeEnabled.toggle()
+                    }
+                    if translateModeEnabled {
+                        store.showToast("Tap or long-press any speech bubble to translate")
+                    }
+                } label: {
+                    Image(systemName: "character.bubble.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(translateModeEnabled ? store.selectedTheme.accentColor.opacity(0.65) : Color.clear, in: Circle())
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .accessibilityLabel("Tap-to-Translate")
+
+                // Instant Device Handoff
+                Button {
+                    showHandoffSheet = true
+                } label: {
+                    Image(systemName: "iphone.and.arrow.forward")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .accessibilityLabel("Send to Nearby Device")
 
                 if let ch = activeChapter,
                    !store.offlineChapters.isDownloaded(suwayomiChapterId: ch.id),
@@ -777,6 +1011,103 @@ struct MangaReaderView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: - Vision Panel Guided View & Bubble Translation Helpers
+    private func activeGuidedPanelRect(for pageIndex: Int) -> CGRect? {
+        guard let panelIdx = activePanelIndex,
+              let panels = detectedPanelsByPage[pageIndex],
+              panels.indices.contains(panelIdx) else {
+            return nil
+        }
+        return panels[panelIdx]
+    }
+
+    private func ensurePanelsDetected(for pageIndex: Int) async {
+        guard let img = pageImages[pageIndex] else { return }
+        if detectedPanelsByPage[pageIndex] != nil { return }
+        let chId = activeChapter?.id ?? currentChapterIndex
+        let isRTL = (readerMode == .pagedRTL)
+        let panels = await MangaPanelDetector.shared.detectPanels(
+            in: img,
+            cacheKey: "\(chId)-\(pageIndex)",
+            isRTL: isRTL
+        )
+        detectedPanelsByPage[pageIndex] = panels
+    }
+
+    private func advanceGuidedPanel(forward: Bool) {
+        noteReaderInteraction()
+        let panels = detectedPanelsByPage[currentPage] ?? []
+        if panels.isEmpty {
+            Task { await ensurePanelsDetected(for: currentPage) }
+            turnPage(isLeftEdge: forward ? (readerMode == .pagedRTL) : (readerMode != .pagedRTL))
+            return
+        }
+
+        if forward {
+            if let idx = activePanelIndex {
+                if idx + 1 < panels.count {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        activePanelIndex = idx + 1
+                    }
+                } else {
+                    // Brief full-page exit then next page
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        activePanelIndex = nil
+                    }
+                    if currentPage + 1 < pageCount {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                currentPage += 1
+                            }
+                        }
+                    } else if hasNextChapter {
+                        markCurrentChapterComplete()
+                        currentChapterIndex += 1
+                    }
+                }
+            } else {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    activePanelIndex = 0
+                }
+            }
+        } else {
+            if let idx = activePanelIndex {
+                if idx > 0 {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        activePanelIndex = idx - 1
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        activePanelIndex = nil
+                    }
+                }
+            } else if currentPage > 0 {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    currentPage -= 1
+                }
+            }
+        }
+    }
+
+    private func triggerBubbleTranslation(pageIndex: Int, normalizedPoint: CGPoint) {
+        guard let img = pageImages[pageIndex], !isRunningOCR else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isRunningOCR = true
+        Task {
+            let result = await MangaBubbleOCR.recognizeBubble(in: img, normalizedPoint: normalizedPoint)
+            await MainActor.run {
+                isRunningOCR = false
+                if let result {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        activeBubbleOCR = result
+                    }
+                } else {
+                    store.showToast("No readable text detected in that bubble")
+                }
+            }
+        }
     }
 
     // MARK: - AirPods & Loading
@@ -1072,15 +1403,18 @@ struct MangaReaderView: View {
     }
 }
 
-// MARK: - Zoomable Paged Reader Cell
+// MARK: - Zoomable Paged Reader Cell (with Vision Guided View & Tap-to-Translate)
 private struct ReaderZoomablePage: View {
     let image: UIImage?
     let isFailed: Bool
     let pageNumber: Int
+    var guidedPanelRect: CGRect? = nil
+    var translateModeEnabled: Bool = false
     let onRetry: () -> Void
     let onTapCenter: () -> Void
     let onTapLeftEdge: () -> Void
     let onTapRightEdge: () -> Void
+    var onTranslateAtPoint: ((CGPoint) -> Void)? = nil
 
     @State private var scale: CGFloat = 1.0
 
@@ -1090,11 +1424,18 @@ private struct ReaderZoomablePage: View {
                 Color.black
 
                 if let image {
+                    let fitted = fittedImageRect(imageSize: image.size, containerSize: geo.size)
+                    let guidedTransform = computeGuidedTransform(panel: guidedPanelRect, fittedRect: fitted, containerSize: geo.size)
+                    let effectiveScale = guidedPanelRect != nil ? guidedTransform.scale : scale
+                    let effectiveOffset = guidedPanelRect != nil ? guidedTransform.offset : .zero
+
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(scale)
+                        .scaleEffect(effectiveScale)
+                        .offset(effectiveOffset)
+                        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: guidedPanelRect)
                         .animation(.spring(response: 0.25, dampingFraction: 0.85), value: scale)
                 } else if isFailed {
                     VStack(spacing: 12) {
@@ -1116,11 +1457,17 @@ private struct ReaderZoomablePage: View {
             }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
+                guard !translateModeEnabled, guidedPanelRect == nil else { return }
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                     scale = scale > 1.05 ? 1.0 : 2.2
                 }
             }
             .onTapGesture { location in
+                if translateModeEnabled, let image {
+                    let norm = normalizedPointInImage(tap: location, imageSize: image.size, containerSize: geo.size)
+                    onTranslateAtPoint?(norm)
+                    return
+                }
                 let width = max(geo.size.width, 1)
                 let relX = location.x / width
                 if relX < 0.25 {
@@ -1131,7 +1478,52 @@ private struct ReaderZoomablePage: View {
                     onTapCenter()
                 }
             }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onEnded { value in
+                        if case .second(true, let drag) = value, let image {
+                            let loc = drag?.startLocation ?? CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+                            let norm = normalizedPointInImage(tap: loc, imageSize: image.size, containerSize: geo.size)
+                            onTranslateAtPoint?(norm)
+                        }
+                    }
+            )
         }
+    }
+
+    private func fittedImageRect(imageSize: CGSize, containerSize: CGSize) -> CGRect {
+        let imgW = max(imageSize.width, 1)
+        let imgH = max(imageSize.height, 1)
+        let contW = max(containerSize.width, 1)
+        let contH = max(containerSize.height, 1)
+        let ratio = min(contW / imgW, contH / imgH)
+        let w = imgW * ratio
+        let h = imgH * ratio
+        return CGRect(x: (contW - w) * 0.5, y: (contH - h) * 0.5, width: w, height: h)
+    }
+
+    private func normalizedPointInImage(tap: CGPoint, imageSize: CGSize, containerSize: CGSize) -> CGPoint {
+        let fitted = fittedImageRect(imageSize: imageSize, containerSize: containerSize)
+        let nx = (tap.x - fitted.minX) / max(fitted.width, 1)
+        let ny = (tap.y - fitted.minY) / max(fitted.height, 1)
+        return CGPoint(x: min(max(nx, 0.02), 0.98), y: min(max(ny, 0.02), 0.98))
+    }
+
+    private func computeGuidedTransform(panel: CGRect?, fittedRect: CGRect, containerSize: CGSize) -> (scale: CGFloat, offset: CGSize) {
+        guard let panel else { return (1.0, .zero) }
+        let padFactor: CGFloat = 0.90
+        let panelW = max(panel.width * fittedRect.width, 1)
+        let panelH = max(panel.height * fittedRect.height, 1)
+        let zoomX = (containerSize.width * padFactor) / panelW
+        let zoomY = (containerSize.height * padFactor) / panelH
+        let targetScale = min(max(min(zoomX, zoomY), 1.15), 3.4)
+
+        let panelCenterX = fittedRect.minX + panel.midX * fittedRect.width
+        let panelCenterY = fittedRect.minY + panel.midY * fittedRect.height
+        let dx = (containerSize.width * 0.5 - panelCenterX) * targetScale
+        let dy = (containerSize.height * 0.5 - panelCenterY) * targetScale
+        return (targetScale, CGSize(width: dx, height: dy))
     }
 }
 

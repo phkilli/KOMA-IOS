@@ -15,6 +15,8 @@ struct AnimePlayerLaunchContext: Identifiable {
     var directModule: DirectSourceModule? = nil
     var directMediaId: String? = nil
     var directEpisodes: [DirectEpisode] = []
+    var initialStartSeconds: Double? = nil
+    var handoffStreamURL: String? = nil
 }
 
 enum SubtitleFontSizeOption: String, CaseIterable, Identifiable {
@@ -45,6 +47,7 @@ struct AnimePlayerView: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let context: AnimePlayerLaunchContext
 
@@ -94,18 +97,27 @@ struct AnimePlayerView: View {
     @State private var cumulativeSkipSeconds: Int = 0
     @State private var skipOverlayTask: Task<Void, Never>?
 
-    // AniSkip
+    // AniSkip & Auto-Skip 3s Countdown
     @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
     @State private var skipIntervals: [AniSkipInterval] = []
     @State private var autoSkippedIntervalIds: Set<String> = []
     @State private var didRefetchAniSkipWithDuration = false
+    @State private var pendingAutoSkipInterval: AniSkipInterval? = nil
+    @State private var autoSkipCountdownSeconds: Int = 3
+    @State private var autoSkipCountdownTask: Task<Void, Never>? = nil
 
-    // Heart Rate Tracking
-    @AppStorage("koma_hr_auto_import_shortcuts") private var autoImportHROnEnd: Bool = true
-    @State private var lastEpisodeHRSummary: EpisodeHeartRateSummary? = nil
-    @State private var showHRGraphSheet = false
-    @State private var episodeStartDate: Date? = nil
-    @State private var didAutoImportHRForEpisode = false
+    // Unified Metal Video Engine (Anime4K + Split-Screen + Ambient Glow + Quote Studio)
+    @State private var metalEngine = KomaMetalVideoEngine()
+    @State private var quoteFrames: [CapturedQuoteFrame] = []
+    @State private var showQuoteStudioSheet = false
+
+    // LAN Watch Party & Instant Device Handoff
+    @State private var syncService = LocalSyncService.shared
+    @State private var showWatchPartySheet = false
+    @State private var showHandoffSheet = false
+    @State private var floatingReactions: [FloatingWatchPartyReaction] = []
+    @State private var isApplyingRemoteSync = false
+    @State private var didApplyHandoffTimestamp = false
 
     // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
@@ -285,44 +297,101 @@ struct AnimePlayerView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { containerGeo in
+            let isCompactPortrait = horizontalSizeClass == .compact && containerGeo.size.width < 560
 
-            // Hidden MPVolumeView bridge for smooth system volume control
-            SystemVolumeBridge(targetVolume: $volumeSetTrigger)
-                .frame(width: 1, height: 1)
-                .opacity(0.01)
-                .allowsHitTesting(false)
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            if let player, !isLoading, errorMessage == nil {
-                PlayerLayerView(
-                    player: player,
-                    videoGravity: useFillGravity ? .resizeAspectFill : .resizeAspect,
-                    onPiPReady: { controller in
-                        pipController = controller
-                    },
-                    onPiPStateChanged: { active in
-                        isPiPActive = active
-                    },
-                    onRestoreUI: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            showHUD = true
+                // Real-Time Ambient Cinema Glow (reactive edges behind video in portrait/letterbox)
+                if metalEngine.ambientGlowEnabled && !metalEngine.didFallbackToAVPlayerLayer {
+                    ambientCinemaGlowBackdrop
+                        .ignoresSafeArea()
+                        .animation(.easeInOut(duration: 0.35), value: metalEngine.ambientColors)
+                }
+
+                // Hidden MPVolumeView bridge for smooth system volume control
+                SystemVolumeBridge(targetVolume: $volumeSetTrigger)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+
+                if let player, !isLoading, errorMessage == nil {
+                    ZStack {
+                        PlayerLayerView(
+                            player: player,
+                            videoGravity: useFillGravity ? .resizeAspectFill : .resizeAspect,
+                            onPiPReady: { controller in
+                                pipController = controller
+                            },
+                            onPiPStateChanged: { active in
+                                isPiPActive = active
+                            },
+                            onRestoreUI: {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    showHUD = true
+                                }
+                                resetHUDTimer()
+                            }
+                        )
+                        .opacity(metalEngine.shouldRenderWithMetal && metalEngine.hasExtractedPixelBuffer ? 0.01 : 1.0)
+
+                        if metalEngine.shouldRenderWithMetal {
+                            KomaMetalVideoView(
+                                player: player,
+                                engine: metalEngine,
+                                upscalerMode: metalEngine.upscalerMode,
+                                splitScreenCompare: metalEngine.splitScreenCompare,
+                                splitPosition: metalEngine.splitPosition,
+                                ambientGlowEnabled: metalEngine.ambientGlowEnabled,
+                                useFillGravity: useFillGravity
+                            )
+                            .opacity(metalEngine.hasExtractedPixelBuffer ? 1.0 : 0.0)
                         }
-                        resetHUDTimer()
                     }
-                )
-                .ignoresSafeArea()
-            }
+                    .ignoresSafeArea()
+                }
 
-            // Pro Gesture Surface
-            if !isLoading && errorMessage == nil {
-                gestureLayer
-            }
+                // Pro Gesture Surface
+                if !isLoading && errorMessage == nil {
+                    gestureLayer
+                }
 
-            // Subtitle Overlay
-            if let subText = activeSubtitleText, !isLoading && errorMessage == nil {
-                subtitleOverlay(subText)
-            }
+                // Split-Screen Compare Draggable Liquid Glass Divider
+                if metalEngine.shouldRenderWithMetal && metalEngine.upscalerMode != .off && metalEngine.splitScreenCompare && !isLoading && errorMessage == nil {
+                    splitScreenCompareOverlay(width: containerGeo.size.width)
+                }
+
+                // Floating Watch Party Emoji Reactions
+                ForEach(floatingReactions) { reaction in
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                                .frame(width: max(16, containerGeo.size.width * reaction.xFraction - 30))
+                            VStack(spacing: 2) {
+                                Text(reaction.emoji)
+                                    .font(.system(size: 38))
+                                Text(reaction.sender)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            Spacer()
+                        }
+                        Spacer()
+                            .frame(height: 140)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.asymmetric(insertion: .scale.combined(with: .opacity), removal: .move(edge: .top).combined(with: .opacity)))
+                }
+
+                // Subtitle Overlay
+                if let subText = activeSubtitleText, !isLoading && errorMessage == nil {
+                    subtitleOverlay(subText)
+                }
 
             // 2x Speed Long-Press Pill
             if isSpeedBoosted {
@@ -409,7 +478,7 @@ struct AnimePlayerView: View {
 
             // Frosted Cinema HUD
             if showHUD && !isScreenLocked && !isLoading && errorMessage == nil {
-                cinemaHUD
+                cinemaHUD(isCompactPortrait: isCompactPortrait)
                     .transition(.opacity)
             }
 
@@ -438,35 +507,121 @@ struct AnimePlayerView: View {
                 .transition(.opacity)
             }
 
-            // Smart AniSkip Floating Pill (visible even if HUD is hidden during OP/ED)
+            // Smart AniSkip Floating Pill with Progress Ring (visible even if HUD is hidden)
             if let skipInterval = activeSkipInterval, !isScreenLocked, !isLoading, errorMessage == nil {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
                         Button {
+                            cancelAutoSkipCountdown()
+                            autoSkippedIntervalIds.insert(skipInterval.id)
                             seekTo(seconds: skipInterval.endTime)
-                            showSkipIndicator(skipInterval.label)
+                            showSkipIndicator(skipInterval.skippedToast)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 8) {
+                                ZStack {
+                                    Circle()
+                                        .stroke(Color.white.opacity(0.24), lineWidth: 2.2)
+                                    Circle()
+                                        .trim(from: 0, to: skipInterval.progress(at: currentTime))
+                                        .stroke(skipInterval.segmentColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                    Image(systemName: "forward.end.fill")
+                                        .font(.system(size: 8, weight: .bold))
+                                }
+                                .frame(width: 22, height: 22)
+
                                 Text(skipInterval.label)
-                                Image(systemName: "forward.end.fill")
-                                    .font(.caption2)
                             }
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(accentColor.opacity(0.85), lineWidth: 1.2))
+                            .overlay(Capsule().strokeBorder(skipInterval.segmentColor.opacity(0.85), lineWidth: 1.2))
                             .shadow(color: .black.opacity(0.4), radius: 10)
                         }
                         .buttonStyle(.plain)
                         .padding(.trailing, 20)
-                        .padding(.bottom, showHUD ? 116 : 28)
+                        .padding(.bottom, showHUD ? 124 : 28)
                     }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
+            // 3-Second Cancellable Auto-Skip Countdown Toast
+            if let autoSkip = pendingAutoSkipInterval, !isScreenLocked, !isLoading, errorMessage == nil {
+                VStack {
+                    HStack(spacing: 12) {
+                        Image(systemName: "forward.frame.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(autoSkip.segmentColor)
+                        Text("Auto-skipping \(autoSkip.chapterName) in \(autoSkipCountdownSeconds)s")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                        Button("Cancel") {
+                            cancelAutoSkipCountdown()
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(autoSkip.segmentColor.opacity(0.75), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.4), radius: 10)
+                    .padding(.top, showHUD ? 68 : 20)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Quote Studio Floating Session Tray
+            if !quoteFrames.isEmpty && !isScreenLocked && !isLoading && errorMessage == nil && !showPostSeriesWatchNext {
+                VStack {
+                    Spacer()
+                    HStack {
+                        HStack(spacing: 8) {
+                            Button {
+                                showQuoteStudioSheet = true
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "photo.stack.fill")
+                                        .foregroundStyle(accentColor)
+                                    Text("Quote Studio (\(quoteFrames.count)/4)")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            if quoteFrames.count < 4 {
+                                Button {
+                                    captureQuoteFrame()
+                                } label: {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(accentColor.opacity(0.65), lineWidth: 0.9))
+                        .shadow(color: .black.opacity(0.35), radius: 8)
+                        .padding(.leading, 18)
+                        .padding(.bottom, showHUD ? 124 : 28)
+
+                        Spacer()
+                    }
+                }
+                .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
             // Exact-Timestamp Resume Pill Toast (4s with "Start Over")
@@ -576,6 +731,7 @@ struct AnimePlayerView: View {
                 postSeriesWatchNextOverlay
                     .transition(.opacity)
             }
+            }
         }
         .statusBarHidden(!showHUD || isScreenLocked)
         .komaUndoBanner()
@@ -583,12 +739,17 @@ struct AnimePlayerView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             configureAudioSession()
+            metalEngine.reloadPreferencesFromDefaults()
+            wireWatchPartyCallbacks()
             OrientationManager.shared.unlockForVideo(preferLandscape: true)
             resetHUDTimer()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             endSpeedBoostIfNeeded()
+            cancelAutoSkipCountdown()
+            syncService.onWatchPartyStateReceived = nil
+            syncService.onWatchPartyReactionReceived = nil
             persistCurrentWatchPosition(force: true)
             store.episodeCache.cancelAutoPreCache()
             store.episodeCache.activePlaybackEpisodeId = nil
@@ -636,18 +797,44 @@ struct AnimePlayerView: View {
         } message: {
             Text(externalAlertMessage ?? "")
         }
-        .sheet(isPresented: $showHRGraphSheet) {
-            if let summary = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
-                EpisodeHeartRateGraphView(summary: summary) { timestamp in
-                    showHRGraphSheet = false
-                    showUpNext = false
-                    showPostSeriesWatchNext = false
-                    seekTo(seconds: timestamp)
-                    player?.play()
-                    player?.rate = playbackRate
-                    isPlaying = true
-                }
-            }
+        .sheet(isPresented: $showQuoteStudioSheet) {
+            QuoteStudioCollageSheet(
+                animeTitle: activeItem.title,
+                episodeNumber: currentEpisodeNumber,
+                frames: $quoteFrames,
+                accentColor: accentColor,
+                onSavedToast: { msg in store.showToast(msg) }
+            )
+        }
+        .sheet(isPresented: $showWatchPartySheet) {
+            WatchPartySheet(
+                mediaTitle: activeItem.title,
+                episodeNumber: currentEpisodeNumber,
+                accentColor: accentColor,
+                onBroadcastNow: { broadcastWatchPartyStateNow() },
+                onSendReaction: { emoji in spawnFloatingReaction(emoji: emoji, sender: syncService.localDisplayName) }
+            )
+        }
+        .sheet(isPresented: $showHandoffSheet) {
+            SendToNearbyDeviceSheet(
+                payload: DeviceHandoffPayload(
+                    id: UUID(),
+                    kind: .anime,
+                    senderName: syncService.localDisplayName,
+                    anilistId: activeItem.anilistId,
+                    title: activeItem.title,
+                    coverURL: activeItem.coverURL,
+                    episodeNumber: currentEpisodeNumber,
+                    chapterNumber: nil,
+                    timestampSeconds: currentTime,
+                    pageIndex: nil,
+                    isDub: activeAudioIsDub,
+                    sourceURL: selectedSource?.url,
+                    providerId: selectedProvider
+                ),
+                accentColor: accentColor,
+                onSent: { msg in store.showToast(msg) }
+            )
         }
         .sheet(isPresented: $showSettingsSheet) {
             PlayerSettingsSheet(
@@ -663,6 +850,18 @@ struct AnimePlayerView: View {
                 subtitleFontSize: $subtitleFontSize,
                 subtitleVerticalOffset: $subtitleVerticalOffset,
                 subtitleBackground: $subtitleBackground,
+                upscalerMode: Binding(
+                    get: { metalEngine.upscalerMode },
+                    set: { metalEngine.upscalerMode = $0 }
+                ),
+                splitScreenCompare: Binding(
+                    get: { metalEngine.splitScreenCompare },
+                    set: { metalEngine.splitScreenCompare = $0 }
+                ),
+                ambientGlowEnabled: Binding(
+                    get: { metalEngine.ambientGlowEnabled },
+                    set: { metalEngine.ambientGlowEnabled = $0 }
+                ),
                 accentColor: accentColor,
                 onToggleDub: { newDub in
                     switchAudioMode(to: newDub)
@@ -804,12 +1003,114 @@ struct AnimePlayerView: View {
         }
     }
 
+    // MARK: - Ambient Cinema Glow Backdrop & Split-Screen Compare Overlay
+    private var ambientCinemaGlowBackdrop: some View {
+        let edges = metalEngine.ambientColors
+        return ZStack {
+            LinearGradient(
+                colors: [edges.top.opacity(0.68), Color.black.opacity(0.92), edges.bottom.opacity(0.68)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            LinearGradient(
+                colors: [edges.left.opacity(0.42), Color.clear, edges.right.opacity(0.42)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+        .blur(radius: 36)
+    }
+
+    private func splitScreenCompareOverlay(width: CGFloat) -> some View {
+        let clampedPos = min(max(metalEngine.splitPosition, 0.08), 0.92)
+        let xOffset = width * clampedPos
+        return ZStack(alignment: .leading) {
+            VStack {
+                HStack {
+                    Text("Original")
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text(metalEngine.upscalerMode.shortLabel)
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(accentColor.opacity(0.8), lineWidth: 0.9))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, showHUD ? 74 : 24)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+
+            // Vertical hairline + Liquid Glass draggable handle
+            ZStack {
+                Rectangle()
+                    .fill(Color.white.opacity(0.88))
+                    .frame(width: 2)
+                    .shadow(color: .black.opacity(0.55), radius: 4)
+
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                    Image(systemName: "chevron.right")
+                }
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 8)
+            }
+            .frame(width: 48)
+            .contentShape(Rectangle())
+            .offset(x: xOffset - 24)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let ratio = min(max(value.location.x / max(width, 1), 0.08), 0.92)
+                        metalEngine.splitPosition = ratio
+                        hudHideTask?.cancel()
+                    }
+                    .onEnded { _ in
+                        resetHUDTimer()
+                    }
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    private func captureQuoteFrame() {
+        guard quoteFrames.count < 4 else {
+            showQuoteStudioSheet = true
+            return
+        }
+        guard let img = metalEngine.captureCleanFrameImage(subtitleText: activeSubtitleText, player: player) else {
+            store.showToast("Wait for video frame to load before capturing")
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        quoteFrames.append(
+            CapturedQuoteFrame(
+                image: img,
+                timestampSeconds: currentTime,
+                subtitleText: activeSubtitleText
+            )
+        )
+        store.showToast("Captured frame \(quoteFrames.count)/4 — tap Quote Studio to stitch")
+    }
+
     // MARK: - Frosted Cinema HUD
-    private var cinemaHUD: some View {
+    private func cinemaHUD(isCompactPortrait: Bool) -> some View {
         let isPad = KomaLayout.isPad
+        let glowTint = metalEngine.ambientGlowEnabled ? metalEngine.ambientColors.tint.opacity(0.24) : Color.clear
         return VStack(spacing: 0) {
-            // Top Bar
-            HStack(spacing: 10) {
+            // Top Bar (Responsive: Compact Portrait never clips icons!)
+            HStack(spacing: isCompactPortrait ? 6 : 10) {
                 Button {
                     persistCurrentWatchPosition(force: true)
                     cleanupPlayer()
@@ -828,8 +1129,8 @@ struct AnimePlayerView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
-                    HStack(spacing: 6) {
-                        Text("E\(currentEpisodeNumber)" + (currentEpisodeTitle.map { " · \($0)" } ?? ""))
+                    HStack(spacing: 5) {
+                        Text("E\(currentEpisodeNumber)" + (isCompactPortrait ? "" : (currentEpisodeTitle.map { " · \($0)" } ?? "")))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.white.opacity(0.78))
                             .lineLimit(1)
@@ -843,15 +1144,15 @@ struct AnimePlayerView: View {
                             resetHUDTimer()
                         } label: {
                             let modeLabel = activeAudioIsDub ? "DUB" : "SUB"
-                            let badgeText = activeProviderName.isEmpty ? modeLabel : "\(modeLabel) • \(activeProviderName)"
-                            HStack(spacing: 4) {
+                            let badgeText = (isCompactPortrait || activeProviderName.isEmpty) ? modeLabel : "\(modeLabel) • \(activeProviderName)"
+                            HStack(spacing: 3) {
                                 Text(badgeText)
                                     .lineLimit(1)
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 8, weight: .bold))
                             }
                             .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(activeAudioIsDub ? accentColor.opacity(0.38) : Color.white.opacity(0.18), in: Capsule())
                             .overlay(
@@ -865,7 +1166,7 @@ struct AnimePlayerView: View {
                         .buttonStyle(.plain)
                         .disabled(switchingBannerText != nil)
 
-                        if let offlineLabel = offlineHUDLabel {
+                        if !isCompactPortrait, let offlineLabel = offlineHUDLabel {
                             HStack(spacing: 3) {
                                 Image(systemName: isPlayingOfflineCache ? "checkmark.icloud.fill" : "arrow.down.circle.fill")
                                     .font(.system(size: 8, weight: .bold))
@@ -881,15 +1182,14 @@ struct AnimePlayerView: View {
                         }
                     }
                 }
+                .layoutPriority(1)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                Spacer()
-
-                // AirPlay Picker
+                // Primary Controls (Always visible in both Portrait & Landscape)
                 AirPlayRoutePicker()
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .background(.ultraThinMaterial, in: Circle())
 
-                // PiP Button
                 if AVPictureInPictureController.isPictureInPictureSupported() {
                     Button {
                         if let pip = pipController, !pip.isPictureInPictureActive {
@@ -897,115 +1197,281 @@ struct AnimePlayerView: View {
                         }
                     } label: {
                         Image(systemName: "pip.enter")
-                            .font(.system(size: 14, weight: .semibold))
-                            .frame(width: 36, height: 36)
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
                             .background(.ultraThinMaterial, in: Circle())
                             .foregroundStyle(.white)
                     }
                 }
 
-                // Rotate Toggle
                 Button {
                     OrientationManager.shared.toggleLandscapePortrait()
                     resetHUDTimer()
                 } label: {
                     Image(systemName: "rotate.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 36, height: 36)
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 34, height: 34)
                         .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
 
-                // Screen Lock
-                Button {
-                    endSpeedBoostIfNeeded()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isScreenLocked = true
-                        showUnlockPill = true
-                        showHUD = false
+                if isCompactPortrait {
+                    // Portrait Overflow Liquid Glass Menu (Zero Clipping!)
+                    Menu {
+                        Menu {
+                            ForEach(KomaUpscalerMode.allCases) { mode in
+                                Button {
+                                    metalEngine.upscalerMode = mode
+                                    store.showToast("Upscaler: \(mode.rawValue)")
+                                } label: {
+                                    Label(mode.rawValue, systemImage: metalEngine.upscalerMode == mode ? "checkmark" : "sparkles")
+                                }
+                            }
+                            if metalEngine.upscalerMode != .off {
+                                Divider()
+                                Button {
+                                    metalEngine.splitScreenCompare.toggle()
+                                } label: {
+                                    Label(
+                                        metalEngine.splitScreenCompare ? "Hide Split Compare" : "Split-Screen Compare",
+                                        systemImage: "rectangle.split.2x1"
+                                    )
+                                }
+                            }
+                            Divider()
+                            Button {
+                                metalEngine.ambientGlowEnabled.toggle()
+                            } label: {
+                                Label(
+                                    "Ambient Glow",
+                                    systemImage: metalEngine.ambientGlowEnabled ? "checkmark" : "sun.max"
+                                )
+                            }
+                        } label: {
+                            Label("Anime4K & Glow (\(metalEngine.upscalerMode.shortLabel))", systemImage: "wand.and.stars")
+                        }
+
+                        Button {
+                            captureQuoteFrame()
+                        } label: {
+                            Label("Quote Studio (Capture Frame)", systemImage: "camera.viewfinder")
+                        }
+
+                        if !quoteFrames.isEmpty {
+                            Button {
+                                showQuoteStudioSheet = true
+                            } label: {
+                                Label("Open Quote Collage (\(quoteFrames.count))", systemImage: "photo.stack")
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            showWatchPartySheet = true
+                        } label: {
+                            Label(
+                                syncService.watchPartyRole == .none ? "LAN Watch Party" : "Watch Party (Active)",
+                                systemImage: "person.2.wave.2.fill"
+                            )
+                        }
+
+                        Button {
+                            showHandoffSheet = true
+                        } label: {
+                            Label("Send to Nearby Device", systemImage: "iphone.and.arrow.forward")
+                        }
+
+                        Divider()
+
+                        Button {
+                            useFillGravity.toggle()
+                            resetHUDTimer()
+                        } label: {
+                            Label(
+                                useFillGravity ? "Aspect Ratio: Fit" : "Aspect Ratio: Fill",
+                                systemImage: useFillGravity ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                            )
+                        }
+
+                        Button {
+                            endSpeedBoostIfNeeded()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isScreenLocked = true
+                                showUnlockPill = true
+                                showHUD = false
+                            }
+                        } label: {
+                            Label("Lock Screen", systemImage: "lock.fill")
+                        }
+
+                        Menu {
+                            Button { openCurrentInExternal(.vlc) } label: { Label("Open in VLC", systemImage: "play.circle") }
+                            Button { openCurrentInExternal(.infuse) } label: { Label("Open in Infuse", systemImage: "film") }
+                            Button { openCurrentInExternal(.outplayer) } label: { Label("Open in Outplayer", systemImage: "play.tv") }
+                            Divider()
+                            Button { copyActiveStreamURL() } label: { Label("Copy Stream URL", systemImage: "doc.on.doc") }
+                        } label: {
+                            Label("External Player (VLC / Infuse)", systemImage: "arrow.up.forward.app")
+                        }
+
+                        Divider()
+
+                        Button {
+                            hudHideTask?.cancel()
+                            showSettingsSheet = true
+                        } label: {
+                            Label("Player Settings", systemImage: "gearshape.fill")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .bold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
+                            .foregroundStyle(.white)
                     }
-                } label: {
-                    Image(systemName: "lock.open")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
+                } else {
+                    // Landscape / iPad Full Horizontal Toolbar
+                    Menu {
+                        ForEach(KomaUpscalerMode.allCases) { mode in
+                            Button {
+                                metalEngine.upscalerMode = mode
+                                store.showToast("Upscaler: \(mode.rawValue)")
+                            } label: {
+                                Label(mode.rawValue, systemImage: metalEngine.upscalerMode == mode ? "checkmark" : "sparkles")
+                            }
+                        }
+                        if metalEngine.upscalerMode != .off {
+                            Divider()
+                            Button {
+                                metalEngine.splitScreenCompare.toggle()
+                            } label: {
+                                Label(
+                                    metalEngine.splitScreenCompare ? "Hide Split Compare" : "Split-Screen Compare",
+                                    systemImage: "rectangle.split.2x1"
+                                )
+                            }
+                        }
+                        Divider()
+                        Button {
+                            metalEngine.ambientGlowEnabled.toggle()
+                        } label: {
+                            Label("Ambient Glow", systemImage: metalEngine.ambientGlowEnabled ? "checkmark" : "sun.max")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .bold))
+                            if metalEngine.upscalerMode != .off {
+                                Text(metalEngine.upscalerMode.shortLabel)
+                                    .font(.system(size: 10, weight: .heavy))
+                            }
+                        }
+                        .padding(.horizontal, metalEngine.upscalerMode != .off ? 9 : 0)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .background(
+                            metalEngine.upscalerMode != .off ? accentColor.opacity(0.45) : Color.clear,
+                            in: Capsule()
+                        )
+                        .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
-                }
-
-                // One-Tap Open in VLC Fallback
-                Button {
-                    openCurrentInExternal(.vlc)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "play.circle.fill")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("VLC")
-                            .font(.system(size: 11, weight: .heavy))
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 36)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
 
-                // External Player Menu
-                Menu {
+                    Button {
+                        captureQuoteFrame()
+                    } label: {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        showWatchPartySheet = true
+                    } label: {
+                        Image(systemName: "person.2.wave.2.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(syncService.watchPartyRole != .none ? accentColor.opacity(0.45) : Color.clear, in: Circle())
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        showHandoffSheet = true
+                    } label: {
+                        Image(systemName: "iphone.and.arrow.forward")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        endSpeedBoostIfNeeded()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isScreenLocked = true
+                            showUnlockPill = true
+                            showHUD = false
+                        }
+                    } label: {
+                        Image(systemName: "lock.open")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
                     Button {
                         openCurrentInExternal(.vlc)
                     } label: {
-                        Label("Open in VLC", systemImage: "play.circle")
-                    }
-                    Button {
-                        openCurrentInExternal(.infuse)
-                    } label: {
-                        Label("Open in Infuse", systemImage: "film")
-                    }
-                    Button {
-                        openCurrentInExternal(.outplayer)
-                    } label: {
-                        Label("Open in Outplayer", systemImage: "play.tv")
-                    }
-                    Divider()
-                    Button {
-                        if let src = selectedSource {
-                            if activeDirectModule != nil, let directURL = URL(string: src.url) {
-                                ExternalPlayerLauncher.copyStreamURL(directURL)
-                                store.showToast("Stream URL copied")
-                            } else if let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
-                                ExternalPlayerLauncher.copyStreamURL(proxied.url)
-                                store.showToast("Stream URL copied")
-                            }
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("VLC")
+                                .font(.system(size: 11, weight: .heavy))
                         }
-                    } label: {
-                        Label("Copy Stream URL", systemImage: "doc.on.doc")
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.white)
                     }
-                } label: {
-                    Image(systemName: "arrow.up.forward.app")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(.white)
-                }
+                    .buttonStyle(.plain)
 
-                // Settings
-                Button {
-                    hudHideTask?.cancel()
-                    showSettingsSheet = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(.white)
+                    Menu {
+                        Button { openCurrentInExternal(.vlc) } label: { Label("Open in VLC", systemImage: "play.circle") }
+                        Button { openCurrentInExternal(.infuse) } label: { Label("Open in Infuse", systemImage: "film") }
+                        Button { openCurrentInExternal(.outplayer) } label: { Label("Open in Outplayer", systemImage: "play.tv") }
+                        Divider()
+                        Button { copyActiveStreamURL() } label: { Label("Copy Stream URL", systemImage: "doc.on.doc") }
+                    } label: {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        hudHideTask?.cancel()
+                        showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
                 }
             }
-            .padding(.horizontal, isPad ? 28 : 16)
-            .padding(.top, isPad ? 16 : 12)
+            .padding(.horizontal, isPad ? 28 : 14)
+            .padding(.top, isPad ? 16 : 10)
             .padding(.bottom, 18)
             .background(
                 LinearGradient(
-                    colors: [Color.black.opacity(0.75), Color.clear],
+                    colors: [Color.black.opacity(0.75), glowTint, Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -1062,15 +1528,17 @@ struct AnimePlayerView: View {
 
                     Spacer()
 
-                    Button {
-                        performCumulativeSeek(85)
-                    } label: {
-                        Text("+85s")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
+                    if skipIntervals.isEmpty {
+                        Button {
+                            performCumulativeSeek(85)
+                        } label: {
+                            Text("+85s")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
                     }
 
                     Button {
@@ -1109,6 +1577,7 @@ struct AnimePlayerView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .background(glowTint, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -1126,34 +1595,62 @@ struct AnimePlayerView: View {
             let activeTime = isScrubbing ? scrubTime : currentTime
             let progressRatio = min(max(activeTime / safeDuration, 0), 1)
             let bufferedRatio = min(max(bufferedTime / safeDuration, 0), 1)
+            let hoveredSegment = skipIntervals.first(where: { activeTime >= $0.startTime && activeTime <= $0.endTime })
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.22))
-                    .frame(height: isScrubbing ? 7 : 4)
+                    .frame(height: isScrubbing ? 7 : 5)
 
                 Capsule()
                     .fill(Color.white.opacity(0.42))
-                    .frame(width: width * bufferedRatio, height: isScrubbing ? 7 : 4)
+                    .frame(width: width * bufferedRatio, height: isScrubbing ? 7 : 5)
 
-                // AniSkip interval markers
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: width * progressRatio, height: isScrubbing ? 7 : 5)
+
+                // Color-coded AniSkip chapter segment overlays (Cyan OP, Purple ED, Amber Recap)
                 if duration > 0 {
                     ForEach(skipIntervals) { interval in
                         let startX = width * min(max(interval.startTime / safeDuration, 0), 1)
                         let endX = width * min(max(interval.endTime / safeDuration, 0), 1)
                         Capsule()
-                            .fill(accentColor.opacity(0.55))
-                            .frame(width: max(4, endX - startX), height: isScrubbing ? 7 : 4)
+                            .fill(interval.segmentColor.opacity(0.92))
+                            .frame(width: max(5, endX - startX), height: isScrubbing ? 8 : 5)
                             .offset(x: startX)
                     }
                 }
 
-                Capsule()
-                    .fill(Color.white)
-                    .frame(width: width * progressRatio, height: isScrubbing ? 7 : 4)
+                // Floating timestamp + segment-name preview pill above scrubber thumb while scrubbing
+                if isScrubbing {
+                    let thumbX = max(56, min(width - 56, width * progressRatio))
+                    HStack(spacing: 5) {
+                        Text(formatTime(scrubTime))
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                        if let hoveredSegment {
+                            Text("· \(hoveredSegment.chapterName)")
+                                .font(.caption2.weight(.heavy))
+                                .foregroundStyle(hoveredSegment.segmentColor)
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            (hoveredSegment?.segmentColor ?? Color.white).opacity(0.65),
+                            lineWidth: 0.8
+                        )
+                    )
+                    .fixedSize()
+                    .position(x: thumbX, y: -16)
+                    .allowsHitTesting(false)
+                }
 
                 Circle()
-                    .fill(Color.white)
+                    .fill(hoveredSegment?.segmentColor ?? Color.white)
                     .frame(width: isScrubbing ? 18 : 12, height: isScrubbing ? 18 : 12)
                     .shadow(color: .black.opacity(0.45), radius: 3)
                     .offset(x: max(0, min(width - 14, width * progressRatio - 6)))
@@ -1260,45 +1757,6 @@ struct AnimePlayerView: View {
                         .foregroundStyle(.white)
 
                     HStack(spacing: 10) {
-                        if let _ = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
-                            Button {
-                                upNextTimerTask?.cancel()
-                                showHRGraphSheet = true
-                            } label: {
-                                Image(systemName: "waveform.path.ecg")
-                                    .font(.caption.weight(.bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(Color.pink.opacity(0.26), in: Capsule())
-                                    .foregroundStyle(.pink)
-                            }
-                            .accessibilityLabel("Episode Pulse Graph")
-                        } else {
-                            Button {
-                                upNextTimerTask?.cancel()
-                                if let alId = activeItem.anilistId {
-                                    let start = episodeStartDate ?? Date().addingTimeInterval(-max(60, duration))
-                                    HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
-                                        anilistId: alId,
-                                        episodeNumber: currentEpisodeNumber,
-                                        animeTitle: activeItem.title,
-                                        startDate: start,
-                                        endDate: Date(),
-                                        durationSeconds: duration
-                                    )
-                                }
-                                HeartRateSessionManager.shared.launchShortcutImport()
-                            } label: {
-                                Image(systemName: "heart.text.square.fill")
-                                    .font(.caption.weight(.bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(Color.pink.opacity(0.22), in: Capsule())
-                                    .foregroundStyle(.pink)
-                            }
-                            .accessibilityLabel("Import via Apple Shortcuts (Free)")
-                        }
-
                         Button("Cancel") {
                             upNextTimerTask?.cancel()
                             withAnimation {
@@ -1421,9 +1879,26 @@ struct AnimePlayerView: View {
         skipIntervals = []
         autoSkippedIntervalIds = []
         didRefetchAniSkipWithDuration = false
-        lastEpisodeHRSummary = nil
-        episodeStartDate = nil
-        didAutoImportHRForEpisode = false
+        cancelAutoSkipCountdown()
+
+        if !didApplyHandoffTimestamp,
+           let directURL = context.handoffStreamURL,
+           !directURL.isEmpty,
+           URL(string: directURL) != nil {
+            let handoffSource = SeanimeVideoSource(
+                server: "Nearby Device Handoff",
+                url: directURL,
+                quality: "Handoff",
+                type: directURL.lowercased().contains(".m3u8") ? "m3u8" : "mp4",
+                headers: nil,
+                subtitles: nil
+            )
+            sources = [handoffSource]
+            activeAudioIsDub = isDub
+            isLoading = false
+            selectSource(handoffSource)
+            return
+        }
 
         // 1. Offline-First Check: Play directly from EpisodeCacheManager disk/loopback before any network calls!
         if !skipOfflineCache,
@@ -1922,7 +2397,11 @@ struct AnimePlayerView: View {
         }
 
         // Determine exact resume offset before recording start
-        if isSeamlessSwitch || isSwitchingQualityOnSameEp {
+        if !didApplyHandoffTimestamp, let handoffSeconds = context.initialStartSeconds, handoffSeconds > 1 {
+            didApplyHandoffTimestamp = true
+            pendingResumeSeconds = handoffSeconds
+            suppressResumeToastOnce = false
+        } else if isSeamlessSwitch || isSwitchingQualityOnSameEp {
             pendingResumeSeconds = inMemoryPosition
             suppressResumeToastOnce = true
         } else {
@@ -1960,6 +2439,7 @@ struct AnimePlayerView: View {
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 120
+        metalEngine.attach(to: playerItem)
 
         if isSeamlessSwitch, let existingPlayer = player {
             existingPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -2022,18 +2502,6 @@ struct AnimePlayerView: View {
                                     skipIntervals = fetched
                                 }
                             }
-                        }
-                    }
-                    if episodeStartDate == nil {
-                        episodeStartDate = Date()
-                    }
-                    if let alId = activeItem.anilistId, HeartRateSessionManager.shared.isEnabled && !HeartRateSessionManager.shared.isRecording {
-                        HeartRateSessionManager.shared.startEpisodeSession(
-                            anilistId: alId,
-                            episodeNumber: currentEpisodeNumber,
-                            animeTitle: activeItem.title
-                        ) { [self] in
-                            self.currentTime
                         }
                     }
                     await applyHLSAudioTrack(to: observedItem, preferDub: activeAudioIsDub)
@@ -2129,14 +2597,16 @@ struct AnimePlayerView: View {
                     lastWatchTickWallClock = nil
                 }
 
-                // Auto-Skip OP/ED when enabled in Settings
+                // Auto-Skip OP / ED / Recap with 3-second cancellable countdown toast
                 if autoSkipOPED,
                    !isScrubbing,
                    let skip = activeSkipInterval,
-                   !autoSkippedIntervalIds.contains(skip.id) {
-                    autoSkippedIntervalIds.insert(skip.id)
-                    seekTo(seconds: skip.endTime)
-                    showSkipIndicator(skip.skippedToast)
+                   !autoSkippedIntervalIds.contains(skip.id),
+                   pendingAutoSkipInterval?.id != skip.id {
+                    startAutoSkipCountdown(for: skip)
+                } else if let pending = pendingAutoSkipInterval,
+                          activeSkipInterval?.id != pending.id {
+                    cancelAutoSkipCountdown()
                 }
 
                 // Trigger rolling pre-cache ONLY after >= 30% watched of current episode
@@ -2182,24 +2652,7 @@ struct AnimePlayerView: View {
             Task { @MainActor in
                 endSpeedBoostIfNeeded()
                 lastWatchTickWallClock = nil
-                if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
-                    lastEpisodeHRSummary = hrSummary
-                }
-                if let alId = activeItem.anilistId, let startDate = episodeStartDate {
-                    let endDate = Date()
-                    HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
-                        anilistId: alId,
-                        episodeNumber: currentEpisodeNumber,
-                        animeTitle: activeItem.title,
-                        startDate: startDate,
-                        endDate: endDate,
-                        durationSeconds: duration
-                    )
-                    if autoImportHROnEnd && !didAutoImportHRForEpisode {
-                        didAutoImportHRForEpisode = true
-                        HeartRateSessionManager.shared.launchShortcutImport()
-                    }
-                }
+                cancelAutoSkipCountdown()
                 markCurrentEpisodeComplete()
                 store.scheduleCloudSyncPush()
                 if !didTriggerPostWatchCleanup {
@@ -2232,31 +2685,8 @@ struct AnimePlayerView: View {
     private func cleanupPlayer() {
         endSpeedBoostIfNeeded()
         lastWatchTickWallClock = nil
-        if let alId = activeItem.anilistId, let startDate = episodeStartDate {
-            let endDate = Date()
-            let elapsedWallSeconds = endDate.timeIntervalSince(startDate)
-            HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
-                anilistId: alId,
-                episodeNumber: currentEpisodeNumber,
-                animeTitle: activeItem.title,
-                startDate: startDate,
-                endDate: endDate,
-                durationSeconds: duration
-            )
-            if autoImportHROnEnd && !didAutoImportHRForEpisode && max(currentTime, elapsedWallSeconds) >= 120 {
-                didAutoImportHRForEpisode = true
-                HeartRateSessionManager.shared.launchShortcutImport()
-            }
-        }
-        if HeartRateSessionManager.shared.isRecording {
-            if duration > 30 && (currentTime / duration) >= 0.85 {
-                if let hrSummary = HeartRateSessionManager.shared.finishEpisodeSession(durationSeconds: duration) {
-                    lastEpisodeHRSummary = hrSummary
-                }
-            } else {
-                HeartRateSessionManager.shared.discardCurrentSession()
-            }
-        }
+        cancelAutoSkipCountdown()
+        metalEngine.detach()
         persistCurrentWatchPosition(force: true)
         loadedPlayerEpisodeNumber = nil
         detachItemObservers()
@@ -2276,12 +2706,124 @@ struct AnimePlayerView: View {
             persistCurrentWatchPosition(force: true)
             store.watchTime.flushNow()
             store.scheduleCloudSyncPush()
+            broadcastWatchPartyStateNow()
         } else {
             player.play()
             player.rate = isSpeedBoosted ? 2.0 : playbackRate
             isPlaying = true
+            broadcastWatchPartyStateNow()
         }
         resetHUDTimer()
+    }
+
+    private func startAutoSkipCountdown(for interval: AniSkipInterval) {
+        autoSkipCountdownTask?.cancel()
+        pendingAutoSkipInterval = interval
+        autoSkipCountdownSeconds = 3
+        autoSkipCountdownTask = Task {
+            for remaining in stride(from: 3, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    autoSkipCountdownSeconds = remaining
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if let current = pendingAutoSkipInterval, current.id == interval.id {
+                    autoSkippedIntervalIds.insert(interval.id)
+                    pendingAutoSkipInterval = nil
+                    seekTo(seconds: interval.endTime)
+                    showSkipIndicator(interval.skippedToast)
+                }
+            }
+        }
+    }
+
+    private func cancelAutoSkipCountdown() {
+        autoSkipCountdownTask?.cancel()
+        autoSkipCountdownTask = nil
+        if let pending = pendingAutoSkipInterval {
+            autoSkippedIntervalIds.insert(pending.id)
+            pendingAutoSkipInterval = nil
+        }
+    }
+
+    private func copyActiveStreamURL() {
+        guard let src = selectedSource else { return }
+        if activeDirectModule != nil, let directURL = URL(string: src.url) {
+            ExternalPlayerLauncher.copyStreamURL(directURL)
+            store.showToast("Stream URL copied")
+        } else if let proxied = store.seanime.proxiedStreamURL(config: store.seanimeConfig, source: src) {
+            ExternalPlayerLauncher.copyStreamURL(proxied.url)
+            store.showToast("Stream URL copied")
+        }
+    }
+
+    private func wireWatchPartyCallbacks() {
+        syncService.onWatchPartyStateReceived = { payload, halfTripSeconds in
+            guard !isApplyingRemoteSync else { return }
+            isApplyingRemoteSync = true
+            defer { isApplyingRemoteSync = false }
+
+            let adjustedTarget = payload.timestampSeconds + (payload.isPlaying ? halfTripSeconds : 0)
+            if abs(currentTime - adjustedTarget) > 0.6 {
+                let cm = CMTime(seconds: max(0, adjustedTarget), preferredTimescale: 600)
+                player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                currentTime = max(0, adjustedTarget)
+            }
+            playbackRate = payload.playbackRate
+            if payload.isPlaying {
+                if !isPlaying {
+                    player?.play()
+                    isPlaying = true
+                }
+                player?.rate = payload.playbackRate
+            } else if isPlaying {
+                player?.pause()
+                isPlaying = false
+            }
+        }
+
+        syncService.onWatchPartyReactionReceived = { emoji, sender in
+            spawnFloatingReaction(emoji: emoji, sender: sender)
+        }
+    }
+
+    private func broadcastWatchPartyStateNow() {
+        guard !isApplyingRemoteSync, syncService.watchPartyRole != .none else { return }
+        let payload = WatchPartyStatePayload(
+            anilistId: activeItem.anilistId,
+            title: activeItem.title,
+            episodeNumber: currentEpisodeNumber,
+            isDub: activeAudioIsDub,
+            isPlaying: isPlaying,
+            timestampSeconds: currentTime,
+            playbackRate: playbackRate,
+            sentAtUnixMs: Date().timeIntervalSince1970 * 1000.0,
+            streamURL: selectedSource?.url,
+            providerId: selectedProvider
+        )
+        syncService.broadcastWatchPartyState(payload)
+    }
+
+    private func spawnFloatingReaction(emoji: String, sender: String) {
+        let reaction = FloatingWatchPartyReaction(
+            emoji: emoji,
+            sender: sender,
+            xFraction: CGFloat.random(in: 0.18...0.82)
+        )
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+            floatingReactions.append(reaction)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.45)) {
+                    floatingReactions.removeAll { $0.id == reaction.id }
+                }
+            }
+        }
     }
 
     private func performCumulativeSeek(_ delta: Int) {
@@ -2313,6 +2855,7 @@ struct AnimePlayerView: View {
         player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = clamped
         persistCurrentWatchPosition(force: true)
+        broadcastWatchPartyStateNow()
     }
 
     private func persistCurrentWatchPosition(force: Bool) {
@@ -2673,43 +3216,6 @@ struct AnimePlayerView: View {
                             Spacer()
 
                             HStack(spacing: 10) {
-                                if let _ = lastEpisodeHRSummary ?? HeartRateSessionManager.shared.summary(anilistId: activeItem.anilistId, episodeNumber: currentEpisodeNumber) {
-                                    Button {
-                                        showHRGraphSheet = true
-                                    } label: {
-                                        Label("Pulse Graph", systemImage: "waveform.path.ecg")
-                                            .font(.caption.weight(.bold))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
-                                            .background(Color.pink.opacity(0.24), in: Capsule())
-                                            .foregroundStyle(.pink)
-                                    }
-                                    .buttonStyle(.plain)
-                                } else {
-                                    Button {
-                                        if let alId = activeItem.anilistId {
-                                            let start = episodeStartDate ?? Date().addingTimeInterval(-max(60, duration))
-                                            HeartRateSessionManager.shared.recordEpisodePlaybackWindow(
-                                                anilistId: alId,
-                                                episodeNumber: currentEpisodeNumber,
-                                                animeTitle: activeItem.title,
-                                                startDate: start,
-                                                endDate: Date(),
-                                                durationSeconds: duration
-                                            )
-                                        }
-                                        HeartRateSessionManager.shared.launchShortcutImport()
-                                    } label: {
-                                        Label("Import via Apple Shortcuts (Free)", systemImage: "waveform.path.ecg")
-                                            .font(.caption.weight(.bold))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
-                                            .background(Color.pink.opacity(0.24), in: Capsule())
-                                            .foregroundStyle(.pink)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-
                                 Button {
                                     withAnimation(.easeOut(duration: 0.22)) {
                                         showPostSeriesWatchNext = false
@@ -3285,6 +3791,9 @@ private struct PlayerSettingsSheet: View {
     @Binding var subtitleFontSize: SubtitleFontSizeOption
     @Binding var subtitleVerticalOffset: Double
     @Binding var subtitleBackground: SubtitleBackgroundOption
+    @Binding var upscalerMode: KomaUpscalerMode
+    @Binding var splitScreenCompare: Bool
+    @Binding var ambientGlowEnabled: Bool
     let accentColor: Color
 
     let onToggleDub: (Bool) -> Void
@@ -3298,6 +3807,20 @@ private struct PlayerSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Metal Video Engine") {
+                    Picker("Anime4K Upscaler", selection: $upscalerMode) {
+                        ForEach(KomaUpscalerMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+
+                    if upscalerMode != .off {
+                        Toggle("Split-Screen Compare", isOn: $splitScreenCompare)
+                    }
+
+                    Toggle("Ambient Cinema Glow", isOn: $ambientGlowEnabled)
+                }
+
                 Section("Audio") {
                     if canToggleAudio {
                         Picker("Language", selection: Binding(

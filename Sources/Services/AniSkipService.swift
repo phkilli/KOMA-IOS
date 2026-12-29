@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 struct AniSkipInterval: Codable, Hashable, Sendable, Identifiable {
     var id: String { "\(skipType)-\(Int(startTime.rounded()))-\(Int(endTime.rounded()))" }
@@ -6,22 +7,49 @@ struct AniSkipInterval: Codable, Hashable, Sendable, Identifiable {
     let startTime: Double
     let endTime: Double
 
+    var normalizedType: String {
+        skipType.lowercased()
+    }
+
     var label: String {
-        switch skipType.lowercased() {
-        case "op", "mixed-op": return "Skip OP"
-        case "ed", "mixed-ed": return "Skip ED"
+        switch normalizedType {
+        case "op", "mixed-op": return "Skip Opening"
+        case "ed", "mixed-ed": return "Skip Ending"
         case "recap": return "Skip Recap"
         default: return "Skip"
         }
     }
 
+    var chapterName: String {
+        switch normalizedType {
+        case "op", "mixed-op": return "Opening"
+        case "ed", "mixed-ed": return "Ending"
+        case "recap": return "Recap"
+        default: return "Segment"
+        }
+    }
+
     var skippedToast: String {
-        switch skipType.lowercased() {
+        switch normalizedType {
         case "op", "mixed-op": return "Skipped Opening"
         case "ed", "mixed-ed": return "Skipped Ending"
         case "recap": return "Skipped Recap"
         default: return "Skipped"
         }
+    }
+
+    var segmentColor: Color {
+        switch normalizedType {
+        case "op", "mixed-op": return .cyan
+        case "ed", "mixed-ed": return .purple
+        case "recap": return .orange
+        default: return .cyan
+        }
+    }
+
+    func progress(at currentTime: Double) -> Double {
+        let span = max(endTime - startTime, 0.1)
+        return min(max((currentTime - startTime) / span, 0.0), 1.0)
     }
 }
 
@@ -34,6 +62,7 @@ actor AniSkipCacheStore {
     }
 
     private var payload: CachePayload
+    private var negativeCacheKeys: Set<String> = []
     private let cacheURL: URL
     private var didLoad = false
 
@@ -75,8 +104,17 @@ actor AniSkipCacheStore {
         return payload.skipIntervalsByKey[key]
     }
 
+    func isKnownMissing(forKey key: String) -> Bool {
+        negativeCacheKeys.contains(key)
+    }
+
+    func markMissing(forKey key: String) {
+        negativeCacheKeys.insert(key)
+    }
+
     func storeIntervals(_ intervals: [AniSkipInterval], forKey key: String) {
         loadIfNeeded()
+        negativeCacheKeys.remove(key)
         guard !intervals.isEmpty else { return }
         payload.skipIntervalsByKey[key] = intervals
         save()
@@ -100,23 +138,43 @@ enum AniSkipService {
             return []
         }
 
+        let lengthParam = Int(max(0, episodeLength.rounded()))
         let cacheKey = "\(finalMalId)-ep\(episodeNumber)"
         if let cached = await AniSkipCacheStore.shared.intervals(forKey: cacheKey), !cached.isEmpty {
             return cached
         }
 
-        let lengthParam = Int(max(0, episodeLength.rounded()))
-        guard let url = URL(
-            string: "https://api.aniskip.com/v2/skip-times/\(finalMalId)/\(episodeNumber)?types=op&types=ed&episodeLength=\(lengthParam)"
-        ) else {
+        let negativeKey = "\(cacheKey)-len\(lengthParam > 0 ? 1 : 0)"
+        if await AniSkipCacheStore.shared.isKnownMissing(forKey: negativeKey) {
+            return []
+        }
+
+        var components = URLComponents(string: "https://api.aniskip.com/v2/skip-times/\(finalMalId)/\(episodeNumber)")
+        components?.queryItems = [
+            URLQueryItem(name: "types[]", value: "op"),
+            URLQueryItem(name: "types[]", value: "ed"),
+            URLQueryItem(name: "types[]", value: "recap"),
+            URLQueryItem(name: "types[]", value: "mixed-op"),
+            URLQueryItem(name: "types[]", value: "mixed-ed"),
+            URLQueryItem(name: "episodeLength", value: "\(lengthParam)")
+        ]
+        guard let url = components?.url else {
             return []
         }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+              let http = resp as? HTTPURLResponse else {
+            return []
+        }
+
+        if http.statusCode == 404 {
+            await AniSkipCacheStore.shared.markMissing(forKey: negativeKey)
+            return []
+        }
+
+        guard (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(AniSkipResponse.self, from: data),
               decoded.found == true else {
             return []
@@ -131,9 +189,12 @@ enum AniSkipService {
                 endTime: interval.endTime
             )
         }
+        .sorted { $0.startTime < $1.startTime }
 
         if !intervals.isEmpty {
             await AniSkipCacheStore.shared.storeIntervals(intervals, forKey: cacheKey)
+        } else {
+            await AniSkipCacheStore.shared.markMissing(forKey: negativeKey)
         }
         return intervals
     }

@@ -49,27 +49,8 @@ jobs:
           cp -r build/Build/Products/Release-iphoneos/Koma.app Payload/
           zip -r -y Koma.ipa Payload
 
-      - name: Validate & Sign KomaHeartRate Apple Shortcut
-        id: sign_shortcut
-        run: |
-          plutil -lint KomaHeartRate.shortcut
-          if shortcuts sign --mode anyone --input KomaHeartRate.shortcut --output KomaHeartRate-signed.shortcut 2>&1; then
-            echo "artifact_path=KomaHeartRate-signed.shortcut" >> "$GITHUB_OUTPUT"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Hosted macOS runner is not signed into iCloud; Apple requires an iCloud session for 'shortcuts sign'. Uploading validated unsigned KomaHeartRate.shortcut instead."
-            echo "artifact_path=KomaHeartRate.shortcut" >> "$GITHUB_OUTPUT"
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Upload Koma.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Koma-IPA
           path: Koma.ipa
-
-      - name: Upload KomaHeartRate Shortcut Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: KomaHeartRate-Shortcut
-          path: ${{ steps.sign_shortcut.outputs.artifact_path }}
