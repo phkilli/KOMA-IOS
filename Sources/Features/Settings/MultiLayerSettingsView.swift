@@ -368,10 +368,10 @@ private struct SourcesAndHealthInspectorPage: View {
 
         var targets: [(String, String)] = []
         if store.seanimeConfig.isConfigured {
-            targets.append(("Seanime Server", store.seanimeConfig.baseURL))
+            targets.append(("Seanime Server", store.seanimeServerURL))
         }
         if store.suwayomiConfig.isConfigured {
-            targets.append(("Suwayomi Server", store.suwayomiConfig.baseURL))
+            targets.append(("Suwayomi Server", store.suwayomiServerURL))
         }
         if !flareSolverrURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             targets.append(("FlareSolverr", flareSolverrURL))

@@ -78,7 +78,7 @@ final class KomaStore: ObservableObject {
     let episodeCache = EpisodeCacheManager.shared
     let watchTime = WatchTimeTracker.shared
     let networkMonitor = NetworkMonitor.shared
-    private let aniList = AniListService()
+    let aniList = AniListService()
     private let traktTMDB = TraktTMDBService()
     private let mangaDropsService = MangaDropsService()
     private let discoverService = DiscoverService()
