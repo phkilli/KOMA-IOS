@@ -41,6 +41,42 @@ struct KomaCloudVaultEnvelope: Codable, Sendable {
     var tagB64: String
 }
 
+struct VaultTitleRemappingDTO: Codable, Sendable {
+    var anilistId: Int
+    var anilistTitle: String
+    var customSearchTitle: String
+    var updatedAtMs: Int64
+}
+
+struct VaultCustomShelfDTO: Codable, Sendable {
+    var id: String
+    var name: String
+    var symbolName: String
+    var itemIds: [String]
+    var createdAtMs: Int64
+}
+
+struct VaultWatchRecordDTO: Codable, Sendable {
+    var anilistId: Int
+    var episodeNumber: Int
+    var positionSeconds: Double
+    var durationSeconds: Double
+    var completed: Bool
+    var preferredDub: Bool
+    var providerId: String?
+    var updatedAtMs: Int64
+}
+
+struct VaultScrapbookClipDTO: Codable, Sendable {
+    var id: String
+    var title: String
+    var chapterLabel: String
+    var pageNumber: Int
+    var imagePath: String
+    var createdAtMs: Int64
+    var note: String?
+}
+
 struct KomaCloudVaultPayload: Codable, Sendable {
     var format: String = "koma_backup_v2"
     var schemaVersion: Int = 2
@@ -50,11 +86,11 @@ struct KomaCloudVaultPayload: Codable, Sendable {
     var settings: VaultSettingsSnapshot
     var secrets: VaultSecretsSnapshot
     var repos: VaultReposSnapshot
-    var titleRemappings: [CrossSourceTitleOverride]
-    var customShelves: [KomaCustomShelf]
-    var watchHistory: [Int: LocalAnimeWatchRecord]
+    var titleRemappings: [VaultTitleRemappingDTO]
+    var customShelves: [VaultCustomShelfDTO]
+    var watchHistory: [Int: VaultWatchRecordDTO]
     var readHistory: [String: VaultReadProgress]
-    var scrapbookMetadata: [ScrapbookClipItem]
+    var scrapbookMetadata: [VaultScrapbookClipDTO]
     var legacyCoreSyncJson: String?
 }
 
@@ -862,6 +898,54 @@ final class KomaCloudVaultService {
                 }
         )
 
+        let watchDTOs: [Int: VaultWatchRecordDTO] = Dictionary(
+            uniqueKeysWithValues: store.watchHistory.allRecordsSnapshot().map { (aid, rec) in
+                let epCompleted = rec.episodes[rec.lastEpisodeNumber]?.isCompleted ?? false
+                return (
+                    aid,
+                    VaultWatchRecordDTO(
+                        anilistId: rec.anilistId,
+                        episodeNumber: rec.lastEpisodeNumber,
+                        positionSeconds: rec.lastPositionSeconds,
+                        durationSeconds: rec.durationSeconds,
+                        completed: epCompleted,
+                        preferredDub: rec.preferredAudio.lowercased() == "dub",
+                        providerId: rec.preferredProvider,
+                        updatedAtMs: Int64(rec.lastWatchedAt.timeIntervalSince1970 * 1000)
+                    )
+                )
+            }
+        )
+
+        let remapDTOs = KomaUserVaultStore.shared.titleOverrides.values.map {
+            VaultTitleRemappingDTO(
+                anilistId: $0.anilistId,
+                anilistTitle: $0.anilistTitle,
+                customSearchTitle: $0.customSearchTitle,
+                updatedAtMs: Int64($0.updatedAt.timeIntervalSince1970 * 1000)
+            )
+        }
+        let shelfDTOs = KomaUserVaultStore.shared.shelves.map {
+            VaultCustomShelfDTO(
+                id: $0.id.uuidString,
+                name: $0.name,
+                symbolName: $0.symbolName,
+                itemIds: $0.itemIds,
+                createdAtMs: Int64($0.createdAt.timeIntervalSince1970 * 1000)
+            )
+        }
+        let scrapDTOs = KomaUserVaultStore.shared.scrapbookClips.map {
+            VaultScrapbookClipDTO(
+                id: $0.id.uuidString,
+                title: $0.title,
+                chapterLabel: $0.chapterLabel,
+                pageNumber: $0.pageNumber,
+                imagePath: $0.imageFilename,
+                createdAtMs: Int64($0.createdAt.timeIntervalSince1970 * 1000),
+                note: $0.note
+            )
+        }
+
         return KomaCloudVaultPayload(
             format: "koma_backup_v2",
             schemaVersion: 2,
@@ -879,11 +963,11 @@ final class KomaCloudVaultService {
             ),
             secrets: secrets,
             repos: repos,
-            titleRemappings: Array(KomaUserVaultStore.shared.titleOverrides.values),
-            customShelves: KomaUserVaultStore.shared.shelves,
-            watchHistory: store.watchHistory.allRecordsSnapshot(),
+            titleRemappings: remapDTOs,
+            customShelves: shelfDTOs,
+            watchHistory: watchDTOs,
             readHistory: readHist,
-            scrapbookMetadata: KomaUserVaultStore.shared.scrapbookClips,
+            scrapbookMetadata: scrapDTOs,
             legacyCoreSyncJson: store.exportSyncJSON()
         )
     }
@@ -994,14 +1078,45 @@ final class KomaCloudVaultService {
             )
         }
         for shelf in payload.customShelves {
-            if !vaultStore.shelves.contains(where: { $0.id == shelf.id }) {
+            if !vaultStore.shelves.contains(where: { $0.name.caseInsensitiveCompare(shelf.name) == .orderedSame }) {
                 vaultStore.addItems(shelf.itemIds, toShelfNamed: shelf.name, symbolName: shelf.symbolName)
             } else if merge {
                 vaultStore.addItems(shelf.itemIds, toShelfNamed: shelf.name, symbolName: shelf.symbolName)
             }
         }
 
-        _ = store.watchHistory.mergeRemoteRecords(payload.watchHistory)
+        var convertedWatch: [Int: LocalAnimeWatchRecord] = [:]
+        for (aid, dto) in payload.watchHistory {
+            let updatedAt = Date(timeIntervalSince1970: Double(dto.updatedAtMs) / 1000.0)
+            let epProg = LocalEpisodeProgress(
+                positionSeconds: dto.positionSeconds,
+                durationSeconds: dto.durationSeconds,
+                isCompleted: dto.completed,
+                updatedAt: updatedAt
+            )
+            let rec = LocalAnimeWatchRecord(
+                anilistId: aid,
+                malId: nil,
+                title: store.library.first(where: { $0.anilistId == aid })?.title ?? "Anime #\(aid)",
+                coverImageURL: store.library.first(where: { $0.anilistId == aid })?.coverURL,
+                bannerImageURL: nil,
+                accentHex: nil,
+                totalEpisodes: nil,
+                lastEpisodeNumber: dto.episodeNumber,
+                lastEpisodeTitle: nil,
+                lastPositionSeconds: dto.positionSeconds,
+                durationSeconds: dto.durationSeconds,
+                lastWatchedAt: updatedAt,
+                preferredAudio: dto.preferredDub ? "dub" : "sub",
+                preferredProvider: dto.providerId,
+                episodes: [dto.episodeNumber: epProg]
+            )
+            convertedWatch[aid] = rec
+        }
+        if !convertedWatch.isEmpty {
+            _ = store.watchHistory.mergeRemoteRecords(convertedWatch)
+        }
+
         if let legacy = payload.legacyCoreSyncJson, !legacy.isEmpty {
             _ = store.importSyncJSON(legacy)
         }
