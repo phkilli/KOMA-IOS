@@ -1523,6 +1523,7 @@ final class KomaStore: ObservableObject {
     func connectAniList() async {
         if await auth.loginAniList(clientId: aniListClientId) {
             await refreshAll()
+            await KomaCloudVaultService.shared.autoHydrateAfterAniListLogin(store: self)
             showToast("Connected to AniList")
         }
     }
@@ -3130,14 +3131,22 @@ final class KomaStore: ObservableObject {
     }
 
     func autoPullCloudSyncIfNeeded(minInterval: TimeInterval = 45) async {
-        let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return }
-        if Date().timeIntervalSince(lastAutoPullAt) < minInterval { return }
-        lastAutoPullAt = Date()
-        await syncWithGitHubGist(manual: false)
+        if Date().timeIntervalSince(lastAutoPullAt) >= minInterval {
+            lastAutoPullAt = Date()
+            if KomaCloudVaultService.shared.isConfigured {
+                await KomaCloudVaultService.shared.syncNow(store: self, promptOnConflict: true)
+            }
+            let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty {
+                await syncWithGitHubGist(manual: false)
+            }
+        }
     }
 
     func pushCloudSyncImmediately() async {
+        if KomaCloudVaultService.shared.isConfigured {
+            await KomaCloudVaultService.shared.pushOnly(store: self)
+        }
         let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
         cloudPushTask?.cancel()
@@ -3146,6 +3155,8 @@ final class KomaStore: ObservableObject {
     }
 
     func scheduleCloudSyncPush() {
+        UserDefaults.standard.set(Double(Int64(Date().timeIntervalSince1970 * 1000)), forKey: "koma_vault_local_dirty_ms")
+        KomaCloudVaultService.shared.scheduleDebouncedPush(store: self)
         let token = githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
         cloudPushTask?.cancel()

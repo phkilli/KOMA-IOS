@@ -58,6 +58,7 @@ struct RootTabView: View {
     @State private var showSettings = false
     @State private var showOfflineDownloads = false
     @State private var localSync = LocalSyncService.shared
+    @State private var cloudVault = KomaCloudVaultService.shared
     @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
     @State private var bgDownloads = BackgroundDownloadManager.shared
     @State private var privacyVault = PrivacyVaultManager.shared
@@ -176,6 +177,10 @@ struct RootTabView: View {
         }
         .sheet(isPresented: $overlayCoordinator.showAIConcierge) {
             AITasteConciergeSheet().environmentObject(store)
+        }
+        .sheet(item: $cloudVault.pendingConflict) { conflict in
+            CloudVaultConflictSheet(conflict: conflict)
+                .environmentObject(store)
         }
         .fullScreenCover(item: $handoffPlayerContext) { ctx in
             AnimePlayerView(context: ctx)

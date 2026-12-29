@@ -10,6 +10,8 @@ struct ReaderLaunchContext: Identifiable {
     var directModule: DirectSourceModule? = nil
     var directChapters: [DirectChapter] = []
     var directMangaId: String? = nil
+    var pcBridgeSourceId: String? = nil
+    var pcBridgeChapterURLs: [String] = []
 }
 
 enum MangaReaderMode: String, CaseIterable, Identifiable {
@@ -1372,6 +1374,35 @@ struct MangaReaderView: View {
         if let directMod = context.directModule, let directCh = activeDirectChapter {
             do {
                 let pages = try await store.jsRuntime.getPages(module: directMod, chapterId: directCh.id)
+                remotePages = pages
+                pageCount = pages.count
+                let startPage = (!didApplyInitialPage && context.initialPageIndex > 0)
+                    ? min(context.initialPageIndex, max(0, pageCount - 1))
+                    : 0
+                didApplyInitialPage = true
+                currentPage = startPage
+                isLoadingChapter = false
+
+                ensurePageLoaded(index: startPage)
+                prefetchAround(index: startPage)
+            } catch {
+                isLoadingChapter = false
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        if let bridgeSourceId = context.pcBridgeSourceId,
+           context.pcBridgeChapterURLs.indices.contains(currentChapterIndex) {
+            do {
+                let bridgePages = try await KomaPCBridgeService.shared.fetchPages(
+                    sourceId: bridgeSourceId,
+                    url: context.pcBridgeChapterURLs[currentChapterIndex]
+                )
+                let pages = bridgePages.map { p in
+                    let resolved = KomaPCBridgeService.shared.proxiedURL(pathOrURL: p.imageUrl)?.absoluteString ?? p.imageUrl
+                    return DirectPage(index: p.index, url: resolved, headers: [:])
+                }
                 remotePages = pages
                 pageCount = pages.count
                 let startPage = (!didApplyInitialPage && context.initialPageIndex > 0)

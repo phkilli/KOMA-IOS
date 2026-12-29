@@ -110,9 +110,35 @@ struct WatchPartySheet: View {
                             Button {
                                 syncService.joinWatchParty(peer: peer)
                             } label: {
-                                HStack {
-                                    Label(peer.name, systemImage: "ipad.and.iphone")
-                                        .foregroundStyle(.primary)
+                                HStack(spacing: 10) {
+                                    Image(systemName: peer.platform.systemImage)
+                                        .foregroundStyle(accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(peer.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(peer.platform.displayLabel)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            if peer.bridgePort != nil {
+                                                Text("PC BRIDGE")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.green.opacity(0.18), in: Capsule())
+                                                    .foregroundStyle(.green)
+                                            }
+                                            if peer.partyActive {
+                                                Text("LIVE PARTY")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(accentColor.opacity(0.18), in: Capsule())
+                                                    .foregroundStyle(accentColor)
+                                            }
+                                        }
+                                    }
                                     Spacer()
                                     Text("Join")
                                         .font(.caption.weight(.bold))

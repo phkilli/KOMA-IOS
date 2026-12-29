@@ -10,6 +10,8 @@ struct HomeView: View {
     @State private var showPickForMe = false
     @State private var showSavedSheet = false
     @State private var heroDetailItem: MediaItem?
+    @State private var localSync = LocalSyncService.shared
+    @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
 
     var body: some View {
         NavigationStack {
@@ -249,6 +251,12 @@ struct HomeView: View {
             headerCircleButton(icon: "bookmark.fill", tint: store.visibleSavedForLater.isEmpty ? .primary : store.selectedTheme.accentColor) {
                 showSavedSheet = true
             }
+            headerCircleButton(
+                icon: localSync.hasLiveNearbyHost ? "person.2.wave.2.fill" : "person.2.fill",
+                tint: localSync.hasLiveNearbyHost ? store.selectedTheme.accentColor : .primary
+            ) {
+                overlayCoordinator.showWatchPartyHub = true
+            }
             headerCircleButton(icon: "chart.bar.fill", tint: .primary) { showStats = true }
             headerCircleButton(icon: "paintpalette.fill", tint: store.selectedTheme.accentColor) { showStudio = true }
             headerCircleButton(
@@ -384,24 +392,28 @@ struct HomeView: View {
 
     private var onboardingCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Welcome to Koma", systemImage: "sparkles")
-                .font(.title3.weight(.bold))
-            Text("Connect AniList for Anime, Manga, Manhwa & Light Novels, and Trakt + TMDB for TV Shows & Movies—with zero overlap.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Button {
-                showSettings = true
-            } label: {
-                Text("Connect Trackers in Settings")
-                    .font(.subheadline.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
+            KomaSignInAndSyncCard()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Welcome to Koma", systemImage: "sparkles")
+                    .font(.title3.weight(.bold))
+                Text("Connect AniList for Anime, Manga, Manhwa & Light Novels, and Trakt + TMDB for TV Shows & Movies—with zero overlap.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button {
+                    showSettings = true
+                } label: {
+                    Text("Connect Trackers in Settings")
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .foregroundStyle(.white)
+                }
             }
+            .padding(20)
+            .liquidGlass(cornerRadius: 24)
         }
-        .padding(20)
-        .liquidGlass(cornerRadius: 24)
         .padding(.horizontal, 16)
     }
 }

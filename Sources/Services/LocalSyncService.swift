@@ -3,7 +3,29 @@ import Network
 import Observation
 import UIKit
 
-// MARK: - Models
+// MARK: - Shared Contract B: Unified Koma Mesh (_komasync._tcp.)
+
+enum KomaDevicePlatform: String, Codable, Sendable {
+    case ios
+    case android
+    case windows
+
+    var displayLabel: String {
+        switch self {
+        case .ios: return "iOS"
+        case .android: return "Android"
+        case .windows: return "Windows PC"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .ios: return "ipad.and.iphone"
+        case .android: return "smartphone"
+        case .windows: return "desktopcomputer"
+        }
+    }
+}
 
 enum SyncMediaKind: String, Codable, Sendable {
     case anime
@@ -18,7 +40,14 @@ enum WatchPartyRole: String, Sendable {
 
 struct DiscoveredSyncPeer: Identifiable, Hashable, Sendable {
     let id: String
+    let peerId: String
     let name: String
+    let platform: KomaDevicePlatform
+    let version: String
+    let bridgePort: UInt16?
+    let partyActive: Bool
+    let partyTitle: String?
+    let partyEp: Int?
     let endpoint: NWEndpoint
 
     func hash(into hasher: inout Hasher) {
@@ -27,6 +56,10 @@ struct DiscoveredSyncPeer: Identifiable, Hashable, Sendable {
 
     static func == (lhs: DiscoveredSyncPeer, rhs: DiscoveredSyncPeer) -> Bool {
         lhs.id == rhs.id
+            && lhs.bridgePort == rhs.bridgePort
+            && lhs.partyActive == rhs.partyActive
+            && lhs.partyEp == rhs.partyEp
+            && lhs.name == rhs.name
     }
 }
 
@@ -44,7 +77,7 @@ struct WatchPartyStatePayload: Codable, Hashable, Sendable {
 }
 
 struct WatchPartyHostAnnouncement: Codable, Hashable, Identifiable, Sendable {
-    var id: String { "\(hostName)-\(roomPIN)" }
+    var id: String { "\(hostName)-\(roomPIN)-\(title)-\(episodeNumber)" }
     let hostName: String
     let roomPIN: String
     let anilistId: Int?
@@ -80,18 +113,84 @@ struct LANProfileSyncPayload: Codable, Hashable, Identifiable, Sendable {
     let sentAt: Date
 }
 
-private enum SyncWireEnvelope: Codable, Sendable {
-    case watchPartySync(WatchPartyStatePayload)
-    case hostAnnouncement(WatchPartyHostAnnouncement)
-    case joinWithPIN(pin: String, guestName: String)
-    case reaction(emoji: String, sender: String)
-    case ping(sentAtUnixMs: Double)
-    case pong(originalSentAtUnixMs: Double)
-    case handoff(DeviceHandoffPayload)
-    case profileSync(LANProfileSyncPayload)
+// MARK: - Contract B Flat JSON Wire Frame
+
+private enum MeshJSONValue: Codable, Sendable {
+    case string(String)
+    case int(Int64)
+    case double(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null; return }
+        if let b = try? c.decode(Bool.self) { self = .bool(b); return }
+        if let i = try? c.decode(Int64.self) { self = .int(i); return }
+        if let d = try? c.decode(Double.self) { self = .double(d); return }
+        if let s = try? c.decode(String.self) { self = .string(s); return }
+        self = .null
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try c.encode(s)
+        case .int(let i): try c.encode(i)
+        case .double(let d): try c.encode(d)
+        case .bool(let b): try c.encode(b)
+        case .null: try c.encodeNil()
+        }
+    }
+
+    var stringValue: String? {
+        switch self {
+        case .string(let s): return s
+        case .int(let i): return String(i)
+        case .double(let d): return String(d)
+        case .bool(let b): return String(b)
+        case .null: return nil
+        }
+    }
+
+    var intValue: Int? {
+        switch self {
+        case .int(let i): return Int(i)
+        case .double(let d): return Int(d)
+        case .string(let s): return Int(s)
+        default: return nil
+        }
+    }
+
+    var doubleValue: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        case .string(let s): return Double(s)
+        default: return nil
+        }
+    }
+
+    var boolValue: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .int(let i): return i != 0
+        case .string(let s): return s == "true" || s == "1"
+        default: return nil
+        }
+    }
 }
 
-// MARK: - Zero-Server Global LAN Watch Party, Strict-Router PIN Fallback & 1-Tap LAN Profile Sync
+private struct KomaMeshWireFrame: Codable, Sendable {
+    let type: String
+    let senderId: String
+    let senderName: String
+    let senderPlatform: String
+    let timestampMs: Int64
+    let payload: [String: MeshJSONValue]
+}
+
+// MARK: - Zero-Server Global LAN Watch Party, Strict-Router PIN Fallback & Cross-Platform Mesh
 
 @MainActor
 @Observable
@@ -114,6 +213,7 @@ final class LocalSyncService {
     var customDeviceName: String {
         didSet {
             UserDefaults.standard.set(customDeviceName, forKey: "koma_lan_device_name")
+            updateAdvertisedTXTRecord()
         }
     }
 
@@ -143,6 +243,7 @@ final class LocalSyncService {
     @ObservationIgnored private var activeConnections: [UUID: (conn: NWConnection, peerName: String)] = [:]
     @ObservationIgnored private var pingTask: Task<Void, Never>?
     @ObservationIgnored private var localServiceName: String
+    @ObservationIgnored private let localPeerId: String
 
     private init() {
         let d = UserDefaults.standard
@@ -154,8 +255,16 @@ final class LocalSyncService {
         self.customDeviceName = d.string(forKey: "koma_lan_device_name") ?? ""
         self.autoAcceptHandoff = d.bool(forKey: "koma_lan_auto_accept_handoff")
 
+        if let savedPeerId = d.string(forKey: "koma_mesh_peer_id"), !savedPeerId.isEmpty {
+            self.localPeerId = savedPeerId
+        } else {
+            let created = String(UUID().uuidString.prefix(12)).lowercased()
+            d.set(created, forKey: "koma_mesh_peer_id")
+            self.localPeerId = created
+        }
+
         let baseName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = String(UUID().uuidString.prefix(4))
+        let suffix = String(localPeerId.prefix(4))
         self.localServiceName = baseName.isEmpty ? "Koma-\(suffix)" : "\(baseName) (\(suffix))"
 
         startPassiveListener()
@@ -196,7 +305,7 @@ final class LocalSyncService {
     }
 
     var hasLiveNearbyHost: Bool {
-        incomingHostAnnouncement != nil || !discoveredPeers.isEmpty
+        incomingHostAnnouncement != nil || discoveredPeers.contains(where: { $0.partyActive }) || !discoveredPeers.isEmpty
     }
 
     private static func makePeerParameters() -> NWParameters {
@@ -206,13 +315,38 @@ final class LocalSyncService {
         return params
     }
 
+    private func buildTXTRecord() -> NWTXTRecord {
+        var txt = NWTXTRecord()
+        txt["id"] = localPeerId
+        txt["name"] = localDisplayName
+        txt["platform"] = KomaDevicePlatform.ios.rawValue
+        txt["version"] = "2.0.0"
+        txt["bridgePort"] = ""
+        txt["partyActive"] = watchPartyRole == .host ? "1" : "0"
+        txt["partyTitle"] = currentHostedState?.title ?? ""
+        txt["partyEp"] = currentHostedState.map { String($0.episodeNumber) } ?? ""
+        return txt
+    }
+
+    private func updateAdvertisedTXTRecord() {
+        listener?.service = NWListener.Service(
+            name: localServiceName,
+            type: Self.bonjourServiceType,
+            txtRecord: buildTXTRecord()
+        )
+    }
+
     // MARK: - Passive Bonjour Listener
 
     func startPassiveListener() {
         guard listener == nil else { return }
         let params = Self.makePeerParameters()
         guard let nwListener = try? NWListener(using: params) else { return }
-        nwListener.service = NWListener.Service(name: localServiceName, type: Self.bonjourServiceType)
+        nwListener.service = NWListener.Service(
+            name: localServiceName,
+            type: Self.bonjourServiceType,
+            txtRecord: buildTXTRecord()
+        )
 
         nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
             switch state {
@@ -253,16 +387,72 @@ final class LocalSyncService {
         let nwBrowser = NWBrowser(for: descriptor, using: params)
 
         let selfName = localServiceName
+        let selfId = localPeerId
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             let mapped: [DiscoveredSyncPeer] = results.compactMap { result in
-                guard case .service(let name, _, _, _) = result.endpoint else { return nil }
-                guard name != selfName else { return nil }
-                return DiscoveredSyncPeer(id: name, name: name, endpoint: result.endpoint)
+                guard case .service(let serviceName, _, _, _) = result.endpoint else { return nil }
+                var txtId = serviceName
+                var displayName = serviceName
+                var platform: KomaDevicePlatform = .ios
+                var version = "2.0.0"
+                var bridgePort: UInt16? = nil
+                var partyActive = false
+                var partyTitle: String? = nil
+                var partyEp: Int? = nil
+
+                if case .bonjour(let txt) = result.metadata {
+                    if let id = txt["id"], !id.isEmpty { txtId = id }
+                    if let n = txt["name"], !n.isEmpty { displayName = n }
+                    if let p = txt["platform"], let parsed = KomaDevicePlatform(rawValue: p.lowercased()) {
+                        platform = parsed
+                    }
+                    if let v = txt["version"], !v.isEmpty { version = v }
+                    if let bp = txt["bridgePort"], let portVal = UInt16(bp), portVal > 0 {
+                        bridgePort = portVal
+                    }
+                    partyActive = (txt["partyActive"] == "1")
+                    if let pt = txt["partyTitle"], !pt.isEmpty { partyTitle = pt }
+                    if let pe = txt["partyEp"], let epInt = Int(pe) { partyEp = epInt }
+                }
+
+                guard serviceName != selfName && txtId != selfId else { return nil }
+                return DiscoveredSyncPeer(
+                    id: serviceName,
+                    peerId: txtId,
+                    name: displayName,
+                    platform: platform,
+                    version: version,
+                    bridgePort: bridgePort,
+                    partyActive: partyActive,
+                    partyTitle: partyTitle,
+                    partyEp: partyEp,
+                    endpoint: result.endpoint
+                )
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
             Task { @MainActor [weak self] in
-                self?.discoveredPeers = mapped
+                guard let self else { return }
+                self.discoveredPeers = mapped
+                KomaPCBridgeService.shared.handleDiscoveredBridgePeers(mapped)
+
+                if self.watchPartyRole == .none,
+                   self.incomingHostAnnouncement == nil,
+                   let partyPeer = mapped.first(where: { $0.partyActive }),
+                   let partyTitle = partyPeer.partyTitle {
+                    self.incomingHostAnnouncement = WatchPartyHostAnnouncement(
+                        hostName: partyPeer.name,
+                        roomPIN: "",
+                        anilistId: nil,
+                        title: partyTitle,
+                        episodeNumber: partyPeer.partyEp ?? 1,
+                        isDub: false,
+                        timestampSeconds: 0,
+                        streamURL: nil,
+                        providerId: nil,
+                        listenPort: 0
+                    )
+                }
             }
         }
 
@@ -284,6 +474,7 @@ final class LocalSyncService {
         activeRoomPIN = String(format: "%04d", Int.random(in: 1000...9999))
         currentHostedState = initialState
         statusBanner = "Hosting Party · PIN \(activeRoomPIN)"
+        updateAdvertisedTXTRecord()
         startPingLoop()
 
         if let initialState {
@@ -293,6 +484,7 @@ final class LocalSyncService {
 
     func announceHostToDiscoveredPeers(state: WatchPartyStatePayload) {
         currentHostedState = state
+        updateAdvertisedTXTRecord()
         guard watchPartyRole == .host else { return }
         let announcement = WatchPartyHostAnnouncement(
             hostName: localDisplayName,
@@ -306,9 +498,10 @@ final class LocalSyncService {
             providerId: state.providerId,
             listenPort: activeListenerPort
         )
-        sendToAll(.hostAnnouncement(announcement))
+        let frame = makeHostAnnouncementFrame(announcement)
+        sendFrameToAll(frame)
         for peer in discoveredPeers {
-            sendTransient(.hostAnnouncement(announcement), to: peer.endpoint)
+            sendTransientFrame(frame, to: peer.endpoint)
         }
     }
 
@@ -321,7 +514,6 @@ final class LocalSyncService {
         startPingLoop()
     }
 
-    /// Fallback for strict dorm / shared Wi-Fi routers that block Bonjour multicast.
     func joinWatchPartyManually(hostIP: String, port: UInt16, pin: String) -> Bool {
         let cleanIP = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanIP.isEmpty, port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -350,38 +542,104 @@ final class LocalSyncService {
         currentHostedState = nil
         estimatedRTTMs = 0
         statusBanner = nil
+        updateAdvertisedTXTRecord()
     }
 
     func broadcastWatchPartyState(_ payload: WatchPartyStatePayload) {
         currentHostedState = payload
+        updateAdvertisedTXTRecord()
         guard watchPartyRole != .none, !activeConnections.isEmpty else { return }
-        sendToAll(.watchPartySync(payload))
+        sendFrameToAll(makeWatchPartyStateFrame(payload))
     }
 
     func sendReaction(_ emoji: String) {
         guard !activeConnections.isEmpty else { return }
-        sendToAll(.reaction(emoji: emoji, sender: localDisplayName))
+        let frame = makeFrame(type: "reaction", payload: [
+            "emoji": .string(emoji),
+            "sender": .string(localDisplayName)
+        ])
+        sendFrameToAll(frame)
     }
 
     // MARK: - Instant Device Handoff & 1-Tap LAN Profile Sync
 
     func sendHandoff(_ payload: DeviceHandoffPayload, to peer: DiscoveredSyncPeer) {
-        sendTransient(.handoff(payload), to: peer.endpoint)
+        var map: [String: MeshJSONValue] = [
+            "id": .string(payload.id.uuidString),
+            "kind": .string(payload.kind.rawValue),
+            "senderName": .string(payload.senderName),
+            "title": .string(payload.title),
+            "isDub": .bool(payload.isDub)
+        ]
+        if let aid = payload.anilistId { map["anilistId"] = .int(Int64(aid)) }
+        if let cover = payload.coverURL { map["coverURL"] = .string(cover) }
+        if let ep = payload.episodeNumber { map["episodeNumber"] = .int(Int64(ep)) }
+        if let ch = payload.chapterNumber { map["chapterNumber"] = .double(ch) }
+        if let ts = payload.timestampSeconds { map["timestampSeconds"] = .double(ts) }
+        if let pg = payload.pageIndex { map["pageIndex"] = .int(Int64(pg)) }
+        if let src = payload.sourceURL { map["sourceURL"] = .string(src) }
+        if let pid = payload.providerId { map["providerId"] = .string(pid) }
+        sendTransientFrame(makeFrame(type: "handoff", payload: map), to: peer.endpoint)
     }
 
     func sendProfileSync(backupData: Data, to peer: DiscoveredSyncPeer) {
-        let payload = LANProfileSyncPayload(
-            id: UUID(),
-            senderName: localDisplayName,
-            backupDataBase64: backupData.base64EncodedString(),
-            sentAt: Date()
-        )
-        sendTransient(.profileSync(payload), to: peer.endpoint)
+        let frame = makeFrame(type: "profileSync", payload: [
+            "id": .string(UUID().uuidString),
+            "senderName": .string(localDisplayName),
+            "backupDataBase64": .string(backupData.base64EncodedString()),
+            "sentAtMs": .int(Int64(Date().timeIntervalSince1970 * 1000))
+        ])
+        sendTransientFrame(frame, to: peer.endpoint)
     }
 
-    private func sendTransient(_ envelope: SyncWireEnvelope, to endpoint: NWEndpoint) {
+    // MARK: - Wire Frame Builders (Shared Contract B)
+
+    private func makeFrame(type: String, payload: [String: MeshJSONValue]) -> KomaMeshWireFrame {
+        KomaMeshWireFrame(
+            type: type,
+            senderId: localPeerId,
+            senderName: localDisplayName,
+            senderPlatform: KomaDevicePlatform.ios.rawValue,
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
+            payload: payload
+        )
+    }
+
+    private func makeWatchPartyStateFrame(_ state: WatchPartyStatePayload) -> KomaMeshWireFrame {
+        var map: [String: MeshJSONValue] = [
+            "title": .string(state.title),
+            "episodeNumber": .int(Int64(state.episodeNumber)),
+            "isDub": .bool(state.isDub),
+            "isPlaying": .bool(state.isPlaying),
+            "timestampSeconds": .double(state.timestampSeconds),
+            "playbackRate": .double(Double(state.playbackRate)),
+            "sentAtUnixMs": .double(state.sentAtUnixMs)
+        ]
+        if let aid = state.anilistId { map["anilistId"] = .int(Int64(aid)) }
+        if let url = state.streamURL { map["streamURL"] = .string(url) }
+        if let pid = state.providerId { map["providerId"] = .string(pid) }
+        return makeFrame(type: "watchPartyState", payload: map)
+    }
+
+    private func makeHostAnnouncementFrame(_ ann: WatchPartyHostAnnouncement) -> KomaMeshWireFrame {
+        var map: [String: MeshJSONValue] = [
+            "hostName": .string(ann.hostName),
+            "roomPIN": .string(ann.roomPIN),
+            "title": .string(ann.title),
+            "episodeNumber": .int(Int64(ann.episodeNumber)),
+            "isDub": .bool(ann.isDub),
+            "timestampSeconds": .double(ann.timestampSeconds),
+            "listenPort": .int(Int64(ann.listenPort))
+        ]
+        if let aid = ann.anilistId { map["anilistId"] = .int(Int64(aid)) }
+        if let url = ann.streamURL { map["streamURL"] = .string(url) }
+        if let pid = ann.providerId { map["providerId"] = .string(pid) }
+        return makeFrame(type: "hostAnnouncement", payload: map)
+    }
+
+    private func sendTransientFrame(_ frame: KomaMeshWireFrame, to endpoint: NWEndpoint) {
         let conn = NWConnection(to: endpoint, using: Self.makePeerParameters())
-        let encoded = Self.encodeFrame(envelope)
+        let encoded = Self.encodeWireFrame(frame)
 
         conn.stateUpdateHandler = { state in
             switch state {
@@ -404,7 +662,7 @@ final class LocalSyncService {
         conn.start(queue: queue)
     }
 
-    // MARK: - Connection Lifecycle & Framing
+    // MARK: - Connection Lifecycle & 4-Byte Framing
 
     private func acceptIncomingConnection(_ connection: NWConnection) {
         registerConnection(connection, peerName: "Nearby Device", initialPIN: nil)
@@ -423,10 +681,14 @@ final class LocalSyncService {
                     if self.watchPartyRole == .guest {
                         self.statusBanner = "Joined \(peerName)"
                         if let initialPIN {
-                            self.sendSingle(.joinWithPIN(pin: initialPIN, guestName: self.localDisplayName), on: connection)
+                            let pinFrame = self.makeFrame(type: "joinWithPIN", payload: [
+                                "pin": .string(initialPIN),
+                                "guestName": .string(self.localDisplayName)
+                            ])
+                            self.sendSingleFrame(pinFrame, on: connection)
                         }
                     } else if self.watchPartyRole == .host, let stateNow = self.currentHostedState {
-                        self.sendSingle(.watchPartySync(stateNow), on: connection)
+                        self.sendSingleFrame(self.makeWatchPartyStateFrame(stateNow), on: connection)
                     }
                     self.receiveNextFrame(on: connection, connId: connId)
                 case .failed, .cancelled:
@@ -452,30 +714,31 @@ final class LocalSyncService {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self, !Task.isCancelled, self.watchPartyRole != .none else { break }
                 let nowMs = Date().timeIntervalSince1970 * 1000.0
-                self.sendToAll(.ping(sentAtUnixMs: nowMs))
+                let pingFrame = self.makeFrame(type: "ping", payload: ["sentAtUnixMs": .double(nowMs)])
+                self.sendFrameToAll(pingFrame)
             }
         }
     }
 
-    private func sendToAll(_ envelope: SyncWireEnvelope) {
-        guard let frame = Self.encodeFrame(envelope) else { return }
+    private func sendFrameToAll(_ frame: KomaMeshWireFrame) {
+        guard let encoded = Self.encodeWireFrame(frame) else { return }
         for (_, entry) in activeConnections {
-            entry.conn.send(content: frame, completion: .contentProcessed { _ in })
+            entry.conn.send(content: encoded, completion: .contentProcessed { _ in })
         }
     }
 
-    private func sendSingle(_ envelope: SyncWireEnvelope, on connection: NWConnection) {
-        guard let frame = Self.encodeFrame(envelope) else { return }
-        connection.send(content: frame, completion: .contentProcessed { _ in })
+    private func sendSingleFrame(_ frame: KomaMeshWireFrame, on connection: NWConnection) {
+        guard let encoded = Self.encodeWireFrame(frame) else { return }
+        connection.send(content: encoded, completion: .contentProcessed { _ in })
     }
 
-    private static func encodeFrame(_ envelope: SyncWireEnvelope) -> Data? {
-        guard let json = try? JSONEncoder().encode(envelope) else { return nil }
+    private static func encodeWireFrame(_ frame: KomaMeshWireFrame) -> Data? {
+        guard let json = try? JSONEncoder().encode(frame) else { return nil }
         var length = UInt32(json.count).bigEndian
-        var frame = Data(capacity: 4 + json.count)
-        withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
-        frame.append(json)
-        return frame
+        var out = Data(capacity: 4 + json.count)
+        withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+        out.append(json)
+        return out
     }
 
     private func receiveNextFrame(on connection: NWConnection, connId: UUID) {
@@ -491,7 +754,7 @@ final class LocalSyncService {
             }
 
             let length = headerData.withUnsafeBytes { ptr -> UInt32 in
-                ptr.load(as: UInt32.self).bigEndian
+                UInt32(bigEndian: ptr.loadUnaligned(as: UInt32.self))
             }
             guard length > 0, length < 10_000_000 else {
                 connection.cancel()
@@ -503,9 +766,9 @@ final class LocalSyncService {
                     connection.cancel()
                     return
                 }
-                if let envelope = try? JSONDecoder().decode(SyncWireEnvelope.self, from: bodyData) {
+                if let frame = try? JSONDecoder().decode(KomaMeshWireFrame.self, from: bodyData) {
                     Task { @MainActor [weak self] in
-                        self?.handleEnvelope(envelope, from: connection, connId: connId)
+                        self?.handleWireFrame(frame, from: connection, connId: connId)
                     }
                 }
                 Task { @MainActor [weak self] in
@@ -515,15 +778,20 @@ final class LocalSyncService {
         }
     }
 
-    private func handleEnvelope(_ envelope: SyncWireEnvelope, from connection: NWConnection, connId: UUID) {
-        switch envelope {
-        case .ping(let sentAtUnixMs):
-            sendSingle(.pong(originalSentAtUnixMs: sentAtUnixMs), on: connection)
-        case .pong(let originalSentAtUnixMs):
+    private func handleWireFrame(_ frame: KomaMeshWireFrame, from connection: NWConnection, connId: UUID) {
+        let p = frame.payload
+        switch frame.type {
+        case "ping":
+            let sent = p["sentAtUnixMs"]?.doubleValue ?? Double(frame.timestampMs)
+            sendSingleFrame(makeFrame(type: "pong", payload: ["originalSentAtUnixMs": .double(sent)]), on: connection)
+        case "pong":
+            let orig = p["originalSentAtUnixMs"]?.doubleValue ?? Double(frame.timestampMs)
             let nowMs = Date().timeIntervalSince1970 * 1000.0
-            let rttMs = max(0, min(2000, nowMs - originalSentAtUnixMs))
+            let rttMs = max(0, min(2000, nowMs - orig))
             estimatedRTTMs = Int(rttMs.rounded())
-        case .joinWithPIN(let pin, let guestName):
+        case "joinWithPIN":
+            let pin = p["pin"]?.stringValue ?? ""
+            let guestName = p["guestName"]?.stringValue ?? frame.senderName
             if watchPartyRole == .host {
                 if !activeRoomPIN.isEmpty && !pin.isEmpty && pin != activeRoomPIN {
                     connection.cancel()
@@ -532,22 +800,71 @@ final class LocalSyncService {
                 activeConnections[connId] = (connection, guestName)
                 refreshConnectedPeerNames()
                 if let stateNow = currentHostedState {
-                    sendSingle(.watchPartySync(stateNow), on: connection)
+                    sendSingleFrame(makeWatchPartyStateFrame(stateNow), on: connection)
                 }
             }
-        case .hostAnnouncement(let announcement):
+        case "hostAnnouncement":
             if watchPartyRole == .none {
-                incomingHostAnnouncement = announcement
+                incomingHostAnnouncement = WatchPartyHostAnnouncement(
+                    hostName: p["hostName"]?.stringValue ?? frame.senderName,
+                    roomPIN: p["roomPIN"]?.stringValue ?? "",
+                    anilistId: p["anilistId"]?.intValue,
+                    title: p["title"]?.stringValue ?? "Watch Party",
+                    episodeNumber: p["episodeNumber"]?.intValue ?? 1,
+                    isDub: p["isDub"]?.boolValue ?? false,
+                    timestampSeconds: p["timestampSeconds"]?.doubleValue ?? 0,
+                    streamURL: p["streamURL"]?.stringValue,
+                    providerId: p["providerId"]?.stringValue,
+                    listenPort: UInt16(p["listenPort"]?.intValue ?? 0)
+                )
             }
-        case .watchPartySync(let payload):
+        case "watchPartyState":
+            let payload = WatchPartyStatePayload(
+                anilistId: p["anilistId"]?.intValue,
+                title: p["title"]?.stringValue ?? "Watch Party",
+                episodeNumber: p["episodeNumber"]?.intValue ?? 1,
+                isDub: p["isDub"]?.boolValue ?? false,
+                isPlaying: p["isPlaying"]?.boolValue ?? true,
+                timestampSeconds: p["timestampSeconds"]?.doubleValue ?? 0,
+                playbackRate: Float(p["playbackRate"]?.doubleValue ?? 1.0),
+                sentAtUnixMs: p["sentAtUnixMs"]?.doubleValue ?? Double(frame.timestampMs),
+                streamURL: p["streamURL"]?.stringValue,
+                providerId: p["providerId"]?.stringValue
+            )
             let halfTripSeconds = Double(estimatedRTTMs) / 2000.0
             onWatchPartyStateReceived?(payload, halfTripSeconds)
-        case .reaction(let emoji, let sender):
+        case "reaction":
+            let emoji = p["emoji"]?.stringValue ?? "🔥"
+            let sender = p["sender"]?.stringValue ?? frame.senderName
             onWatchPartyReactionReceived?(emoji, sender)
-        case .handoff(let payload):
-            incomingHandoff = payload
-        case .profileSync(let payload):
-            incomingProfileSync = payload
+        case "handoff":
+            let kind = SyncMediaKind(rawValue: p["kind"]?.stringValue ?? "anime") ?? .anime
+            let handoff = DeviceHandoffPayload(
+                id: p["id"]?.stringValue.flatMap(UUID.init) ?? UUID(),
+                kind: kind,
+                senderName: p["senderName"]?.stringValue ?? frame.senderName,
+                anilistId: p["anilistId"]?.intValue,
+                title: p["title"]?.stringValue ?? "Koma",
+                coverURL: p["coverURL"]?.stringValue,
+                episodeNumber: p["episodeNumber"]?.intValue,
+                chapterNumber: p["chapterNumber"]?.doubleValue,
+                timestampSeconds: p["timestampSeconds"]?.doubleValue,
+                pageIndex: p["pageIndex"]?.intValue,
+                isDub: p["isDub"]?.boolValue ?? false,
+                sourceURL: p["sourceURL"]?.stringValue,
+                providerId: p["providerId"]?.stringValue
+            )
+            incomingHandoff = handoff
+        case "profileSync":
+            let sync = LANProfileSyncPayload(
+                id: p["id"]?.stringValue.flatMap(UUID.init) ?? UUID(),
+                senderName: p["senderName"]?.stringValue ?? frame.senderName,
+                backupDataBase64: p["backupDataBase64"]?.stringValue ?? "",
+                sentAt: Date()
+            )
+            incomingProfileSync = sync
+        default:
+            break
         }
     }
 }

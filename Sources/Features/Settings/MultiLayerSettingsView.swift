@@ -208,16 +208,22 @@ struct MultiLayerSettingsView: View {
     }
 }
 
-// MARK: - Sub-Page (a): Account & Trackers (Reuses Full Tracker Auth UI)
+// MARK: - Sub-Page (a): Account & Cloud Sync
 
 private struct LegacySettingsBridgeView: View {
     @EnvironmentObject var store: KomaStore
     let title: String
 
     var body: some View {
-        LegacySettingsFormContent()
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+        VStack(spacing: 0) {
+            KomaSignInAndSyncCard()
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+            LegacySettingsFormContent()
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -231,6 +237,8 @@ private struct SourcesAndHealthInspectorPage: View {
     @State private var showRawLog = false
     @State private var testLogText = ""
     @State private var showServerConfig = false
+    @State private var showPCBridgeBrowser = false
+    @State private var pcBridge = KomaPCBridgeService.shared
 
     struct EndpointHealthResult: Identifiable {
         let id = UUID()
@@ -267,6 +275,24 @@ private struct SourcesAndHealthInspectorPage: View {
                     .autocorrectionDisabled()
                 Button("Configure Servers & KomaJS Repos") {
                     showServerConfig = true
+                }
+            }
+
+            Section("Koma PC Aniyomi Bridge") {
+                if let discovered = pcBridge.discoveredBridgeName, let base = pcBridge.resolvedBridgeBaseURL {
+                    LabeledContent("Auto-Discovered PC", value: "\(discovered) (\(base))")
+                        .font(.caption)
+                }
+                TextField("Manual PC Bridge URL (e.g. http://192.168.1.50:45821)", text: $pcBridge.manualBridgeURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("4-Digit Bridge PIN (optional)", text: $pcBridge.bridgePIN)
+                    .keyboardType(.numberPad)
+                Button {
+                    showPCBridgeBrowser = true
+                } label: {
+                    Label("Browse PC Aniyomi Extensions", systemImage: "desktopcomputer")
+                        .fontWeight(.semibold)
                 }
             }
 
@@ -355,6 +381,9 @@ private struct SourcesAndHealthInspectorPage: View {
                     }
             }
         }
+        .sheet(isPresented: $showPCBridgeBrowser) {
+            PCBridgeBrowserSheet().environmentObject(store)
+        }
         .task {
             if results.isEmpty {
                 await runHealthDiagnostics()
@@ -372,6 +401,9 @@ private struct SourcesAndHealthInspectorPage: View {
         }
         if store.suwayomiConfig.isConfigured {
             targets.append(("Suwayomi Server", store.suwayomiServerURL))
+        }
+        if let bridgeBase = pcBridge.activeBaseURL {
+            targets.append(("Koma PC Aniyomi Bridge", "\(bridgeBase)/api/v1/health"))
         }
         if !flareSolverrURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             targets.append(("FlareSolverr", flareSolverrURL))

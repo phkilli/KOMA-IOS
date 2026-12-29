@@ -457,6 +457,8 @@ struct SearchView: View {
     @State private var showFilterSheet = false
     @State private var showNotifications = false
     @State private var showStudio = false
+    @State private var showPCBridgeBrowser = false
+    @State private var pcBridge = KomaPCBridgeService.shared
     @State private var searchDebounceTask: Task<Void, Never>?
 
     private var backdropItem: MediaItem? {
@@ -492,6 +494,37 @@ struct SearchView: View {
                                     Task { await runActiveSearch() }
                                 }
                             )
+                        }
+
+                        if pcBridge.isConfiguredOrDiscovered {
+                            Button {
+                                showPCBridgeBrowser = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "desktopcomputer")
+                                        .foregroundStyle(store.selectedTheme.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Koma PC Aniyomi Bridge Connected")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                        Text(pcBridge.discoveredBridgeName ?? pcBridge.activeBaseURL ?? "Browse PC Anime & Manga Extensions")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("Browse")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(store.selectedTheme.accentColor)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .komaLiquidGlass(.elevatedCard, tint: store.selectedTheme.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
                         }
 
                         if ((store.sourceMode.allowsLocalServers && store.suwayomiConfig.isConfigured)
@@ -533,6 +566,9 @@ struct SearchView: View {
             }
             .sheet(isPresented: $showStudio) {
                 KomaStudioSheet().environmentObject(store)
+            }
+            .sheet(isPresented: $showPCBridgeBrowser) {
+                PCBridgeBrowserSheet().environmentObject(store)
             }
             .sheet(isPresented: $showFilterSheet) {
                 MediaFilterSheet(
