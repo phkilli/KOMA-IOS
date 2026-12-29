@@ -21,7 +21,7 @@ jobs:
       - name: Compute Version & Build Metadata
         id: version
         run: |
-          MARKETING_VER=$(grep 'MARKETING_VERSION:' project.yml | head -n 1 | sed 's/.*MARKETING_VERSION:[[:space:]]*"\?\([^"]*\)"\?/\1/' | tr -d '\r')
+          MARKETING_VER=$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' project.yml | tr -d '\r\n ')
           BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
           GIT_SHA=$(git rev-parse --short HEAD)
           IPA_NAME="Koma-v${MARKETING_VER}-b${BUILD_NUM}.ipa"
