@@ -147,9 +147,9 @@ final class LocalSyncService {
         let descriptor = NWBrowser.Descriptor.bonjour(type: Self.bonjourServiceType, domain: nil)
         let nwBrowser = NWBrowser(for: descriptor, using: params)
 
+        let selfName = localServiceName
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
-            let selfName = self.localServiceName
             let mapped: [DiscoveredSyncPeer] = results.compactMap { result in
                 guard case .service(let name, _, _, _) = result.endpoint else { return nil }
                 guard name != selfName else { return nil }
