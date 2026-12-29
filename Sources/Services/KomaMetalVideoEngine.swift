@@ -97,7 +97,7 @@ final class KomaMetalVideoEngine {
     @ObservationIgnored private var smoothedRGB: [SIMD3<Float>] = Array(repeating: SIMD3<Float>(0, 0, 0), count: 4)
 
     var shouldRenderWithMetal: Bool {
-        (upscalerMode != .off || ambientGlowEnabled)
+        (upscalerMode != .off || ambientGlowEnabled || ImpactHapticsEngine.shared.intensity != .off)
             && !didFallbackToAVPlayerLayer
             && MTLCreateSystemDefaultDevice() != nil
     }
@@ -166,7 +166,9 @@ final class KomaMetalVideoEngine {
     }
 
     func updateAmbientRGB(_ rawEdges: [SIMD3<Float>]) {
-        guard rawEdges.count == 4, ambientGlowEnabled else { return }
+        guard rawEdges.count == 4 else { return }
+        ImpactHapticsEngine.shared.processVisualEdges(rawEdges)
+        guard ambientGlowEnabled else { return }
         let alpha: Float = 0.14
         for i in 0..<4 {
             smoothedRGB[i] = smoothedRGB[i] * (1.0 - alpha) + rawEdges[i] * alpha
@@ -489,10 +491,11 @@ struct KomaMetalVideoView: UIViewRepresentable {
                 enc.endEncoding()
             }
 
-            // Encode lightweight 4-thread edge downsample at ~16Hz in the exact same Metal command buffer
+            // Encode lightweight 4-thread edge downsample at ~16Hz for Ambient Glow & 4D Impact Haptics
             let now = CACurrentMediaTime()
             var didEncodeAmbient = false
-            if ambientGlowEnabled,
+            let needsEdgeSampling = ambientGlowEnabled || (UserDefaults.standard.string(forKey: "koma_4d_haptics_intensity") ?? "Off") != "Off"
+            if needsEdgeSampling,
                (now - lastAmbientDispatchTime) >= 0.06,
                let computePipeline = ambientComputePipeline,
                let ambientBuffer {

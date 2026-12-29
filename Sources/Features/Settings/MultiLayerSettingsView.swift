@@ -1,0 +1,973 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Multi-Layer Searchable Settings Root (All 10 Dedicated Sub-Pages + Health Inspector + .komabackup)
+
+struct MultiLayerSettingsView: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var searchText = ""
+    @State private var showLegacyFullSettings = false
+    @State private var showWhatsNew = false
+
+    private struct SettingsCategoryRow: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let icon: String
+        let tint: Color
+        let keywords: String
+    }
+
+    private var categories: [SettingsCategoryRow] {
+        [
+            SettingsCategoryRow(
+                id: "accounts",
+                title: "Account & Trackers",
+                subtitle: "AniList, Trakt & TMDB connections",
+                icon: "person.crop.circle.fill",
+                tint: .blue,
+                keywords: "anilist trakt tmdb oauth token account tracker login"
+            ),
+            SettingsCategoryRow(
+                id: "sources",
+                title: "Sources, Servers & Health Inspector",
+                subtitle: "KomaJS Repos, Seanime, Suwayomi, FlareSolverr & Remapper",
+                icon: "server.rack",
+                tint: .green,
+                keywords: "komajs repo seanime suwayomi flaresolverr tailscale server health ping override remap"
+            ),
+            SettingsCategoryRow(
+                id: "player",
+                title: "Anime Player & Audio",
+                subtitle: "Anime4K Metal, Glow, AniSkip, 4D Haptics, EQ & Subtitles",
+                icon: "play.tv.fill",
+                tint: .cyan,
+                keywords: "anime4k metal upscaler ambient glow aniskip auto skip haptics eq night mode sleep timer subtitle filler"
+            ),
+            SettingsCategoryRow(
+                id: "reader",
+                title: "Manga & Manhwa Reader",
+                subtitle: "Metal Shaders, Guided View, Translate, ARKit Gaze & Scrapbook",
+                icon: "book.pages.fill",
+                tint: .purple,
+                keywords: "manga manhwa webtoon oled e-ink moire guided view translate arkit gaze auto scroll airpods tap zones scrapbook"
+            ),
+            SettingsCategoryRow(
+                id: "lan",
+                title: "Watch Party & LAN Sync",
+                subtitle: "Discovery, Device Name, Handoff & 1-Tap LAN Profile Sync",
+                icon: "antenna.radiowaves.left.and.right",
+                tint: .indigo,
+                keywords: "watch party lan sync bonjour handoff profile mirror local network"
+            ),
+            SettingsCategoryRow(
+                id: "ai",
+                title: "Koma AI Hub",
+                subtitle: "Multi-Profile LLMs, Wi-Fi Fallback, Persona & Spoiler Shield",
+                icon: "sparkles",
+                tint: .pink,
+                keywords: "ai llm gemini openai kobold ollama apple foundation models fallback persona spoiler lore concierge"
+            ),
+            SettingsCategoryRow(
+                id: "privacy",
+                title: "Privacy & Vault",
+                subtitle: "Face ID Lock, Private Vault, Incognito & Switcher Blur",
+                icon: "lock.shield.fill",
+                tint: .orange,
+                keywords: "face id biometric lock vault incognito blur nsfw hidden"
+            ),
+            SettingsCategoryRow(
+                id: "downloads",
+                title: "Downloads, Cache, Radar & Storage",
+                subtitle: "Background Queue, Commute Pack, 90% Auto-Purge & Alerts",
+                icon: "externaldrive.fill",
+                tint: .teal,
+                keywords: "downloads background cache commute pack auto delete wifi radar storage cleaner"
+            ),
+            SettingsCategoryRow(
+                id: "backup",
+                title: "Backup & Restore (.komabackup)",
+                subtitle: "Zero-Server Vault Export/Import & GitHub Gist Sync",
+                icon: "arrow.up.arrow.down.circle.fill",
+                tint: .mint,
+                keywords: "backup restore komabackup vault export import gist json"
+            ),
+            SettingsCategoryRow(
+                id: "about",
+                title: "Appearance & About",
+                subtitle: KomaAppVersionInfo.fullBadge,
+                icon: "paintbrush.fill",
+                tint: store.selectedTheme.accentColor,
+                keywords: "theme dark light glass accent icon version build sha changelog what's new"
+            )
+        ]
+    }
+
+    private var filteredCategories: [SettingsCategoryRow] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return categories }
+        return categories.filter {
+            $0.title.lowercased().contains(q)
+                || $0.subtitle.lowercased().contains(q)
+                || $0.keywords.contains(q)
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Koma")
+                            .font(.title3.weight(.black))
+                        Text(KomaAppVersionInfo.fullBadge)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showWhatsNew = true
+                    } label: {
+                        Text("What's New")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("Configuration") {
+                ForEach(filteredCategories) { cat in
+                    NavigationLink {
+                        destinationView(for: cat.id)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: cat.icon)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(cat.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(cat.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(cat.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .searchable(text: $searchText, prompt: "Search settings, AI, servers, shaders...")
+        .navigationTitle("Settings")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { dismiss() }
+                    .fontWeight(.semibold)
+            }
+        }
+        .sheet(isPresented: $showWhatsNew) {
+            WhatsNewV2Sheet(accentColor: store.selectedTheme.accentColor)
+        }
+    }
+
+    @ViewBuilder
+    private func destinationView(for id: String) -> some View {
+        switch id {
+        case "accounts":
+            LegacySettingsBridgeView(title: "Account & Trackers")
+        case "sources":
+            SourcesAndHealthInspectorPage()
+        case "player":
+            PlayerAndAudioSettingsPage()
+        case "reader":
+            MangaReaderSettingsPage()
+        case "lan":
+            WatchPartyAndLANSettingsPage()
+        case "ai":
+            KomaAIHubSettingsPage()
+        case "privacy":
+            PrivacyAndVaultSettingsPage()
+        case "downloads":
+            DownloadsAndCacheSettingsPage()
+        case "backup":
+            BackupVaultSettingsPage()
+        default:
+            AppearanceAndAboutSettingsPage(showWhatsNew: $showWhatsNew)
+        }
+    }
+}
+
+// MARK: - Sub-Page (a): Account & Trackers (Reuses Full Tracker Auth UI)
+
+private struct LegacySettingsBridgeView: View {
+    @EnvironmentObject var store: KomaStore
+    let title: String
+
+    var body: some View {
+        LegacySettingsFormContent()
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Sub-Page (b): Sources, Servers & Live Health Inspector
+
+private struct SourcesAndHealthInspectorPage: View {
+    @EnvironmentObject var store: KomaStore
+    @AppStorage("koma_flaresolverr_url") private var flareSolverrURL = ""
+    @State private var results: [EndpointHealthResult] = []
+    @State private var isChecking = false
+    @State private var showRawLog = false
+    @State private var testLogText = ""
+    @State private var showServerConfig = false
+
+    struct EndpointHealthResult: Identifiable {
+        let id = UUID()
+        let name: String
+        let url: String
+        let status: HealthStatus
+        let latencyMs: Int
+        let httpCode: Int?
+        let detail: String
+    }
+
+    enum HealthStatus {
+        case healthy, warning, down
+
+        var color: Color {
+            switch self {
+            case .healthy: return .green
+            case .warning: return .orange
+            case .down: return .red
+            }
+        }
+    }
+
+    var body: some View {
+        List {
+            Section("Source Engine Mode") {
+                Picker("Active Source Mode", selection: $store.sourceMode) {
+                    ForEach(KomaSourceMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                TextField("FlareSolverr URL (optional)", text: $flareSolverrURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Configure Servers & KomaJS Repos") {
+                    showServerConfig = true
+                }
+            }
+
+            Section("Live Health Inspector") {
+                Button {
+                    Task { await runHealthDiagnostics() }
+                } label: {
+                    HStack {
+                        Label(isChecking ? "Pinging Endpoints..." : "Run Live Health Check", systemImage: "stethoscope")
+                            .fontWeight(.semibold)
+                        Spacer()
+                        if isChecking { ProgressView() }
+                    }
+                }
+                .disabled(isChecking)
+
+                ForEach(results) { res in
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(res.status.color)
+                            .frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(res.name)
+                                .font(.subheadline.weight(.semibold))
+                            Text(res.detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("\(res.latencyMs) ms")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                            if let code = res.httpCode {
+                                Text("HTTP \(code)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if !testLogText.isEmpty {
+                    DisclosureGroup("Stream / Extraction Test Log", isExpanded: $showRawLog) {
+                        Text(testLogText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            Section("Cross-Source Title Overrides (\(KomaUserVaultStore.shared.titleOverrides.count))") {
+                if KomaUserVaultStore.shared.titleOverrides.isEmpty {
+                    Text("No custom title remappings yet. Use \"Remap\" on any media detail page.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(KomaUserVaultStore.shared.titleOverrides.values)) { ov in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ov.anilistTitle).font(.subheadline.weight(.semibold))
+                                Text("Mapped → \"\(ov.customSearchTitle)\"").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                KomaUserVaultStore.shared.removeTitleOverride(anilistId: ov.anilistId)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Sources & Health")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showServerConfig) {
+            NavigationStack {
+                LegacySettingsFormContent()
+                    .navigationTitle("Servers & KomaJS Repos")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showServerConfig = false }
+                        }
+                    }
+            }
+        }
+        .task {
+            if results.isEmpty {
+                await runHealthDiagnostics()
+            }
+        }
+    }
+
+    private func runHealthDiagnostics() async {
+        isChecking = true
+        defer { isChecking = false }
+
+        var targets: [(String, String)] = []
+        if store.seanimeConfig.isConfigured {
+            targets.append(("Seanime Server", store.seanimeConfig.baseURL))
+        }
+        if store.suwayomiConfig.isConfigured {
+            targets.append(("Suwayomi Server", store.suwayomiConfig.baseURL))
+        }
+        if !flareSolverrURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            targets.append(("FlareSolverr", flareSolverrURL))
+        }
+        if let lan = KomaAIEngine.shared.profiles.first(where: { $0.provider == .lanOpenAICompatible }), !lan.baseURL.isEmpty {
+            targets.append(("LAN LLM (\(lan.name))", "\(lan.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/models"))
+        }
+        for repo in store.directRepos.repos {
+            targets.append(("Repo: \(repo.name)", repo.url))
+        }
+
+        var collected: [EndpointHealthResult] = []
+        var logLines: [String] = ["[Health Inspector] Running \(targets.count) checks..."]
+
+        for (name, rawURL) in targets {
+            let start = Date()
+            guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                collected.append(EndpointHealthResult(name: name, url: rawURL, status: .down, latencyMs: 0, httpCode: nil, detail: "Invalid URL"))
+                logLines.append("✗ \(name): Invalid URL (\(rawURL))")
+                continue
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.5
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                let ms = Int((Date().timeIntervalSince(start) * 1000).rounded())
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let status: HealthStatus = (200...399).contains(code) ? (ms < 1200 ? .healthy : .warning) : .warning
+                collected.append(EndpointHealthResult(name: name, url: rawURL, status: status, latencyMs: ms, httpCode: code, detail: url.host ?? rawURL))
+                logLines.append("✓ \(name): HTTP \(code) in \(ms)ms")
+            } catch {
+                let ms = Int((Date().timeIntervalSince(start) * 1000).rounded())
+                collected.append(EndpointHealthResult(name: name, url: rawURL, status: .down, latencyMs: ms, httpCode: nil, detail: error.localizedDescription))
+                logLines.append("✗ \(name): \(error.localizedDescription) (\(ms)ms)")
+            }
+        }
+
+        results = collected
+        testLogText = logLines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Sub-Page (c): Anime Player & Audio
+
+private struct PlayerAndAudioSettingsPage: View {
+    @AppStorage("koma_auto_skip_oped") private var autoSkipOPED = false
+    @AppStorage(KomaMetalVideoEngine.sharedDefaultsModeKey) private var upscalerModeRaw = KomaUpscalerMode.off.rawValue
+    @AppStorage(KomaMetalVideoEngine.sharedDefaultsAmbientKey) private var ambientGlowEnabled = false
+    @State private var haptics = ImpactHapticsEngine.shared
+    @State private var prefs = PlayerPreferencesEngine.shared
+
+    var body: some View {
+        Form {
+            Section("Metal Video Engine") {
+                Picker("Anime4K Upscaler", selection: $upscalerModeRaw) {
+                    ForEach(KomaUpscalerMode.allCases) { m in
+                        Text(m.rawValue).tag(m.rawValue)
+                    }
+                }
+                Toggle("Ambient Cinema Glow", isOn: $ambientGlowEnabled)
+            }
+
+            Section("Playback & AniSkip") {
+                Toggle("Auto-Skip OP / ED / Recap (3s Countdown)", isOn: $autoSkipOPED)
+                Toggle("Warn on Filler Episodes", isOn: $prefs.warnOnFiller)
+                Stepper("Up-Next Countdown: \(prefs.upNextCountdownSeconds)s", value: $prefs.upNextCountdownSeconds, in: 3...20)
+            }
+
+            Section("Audio & 4D Haptics") {
+                Picker("Audio EQ Preset", selection: $prefs.audioEQPreset) {
+                    ForEach(KomaAudioEQPreset.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                Picker("4D CoreHaptics", selection: $haptics.intensity) {
+                    ForEach(ImpactHapticsIntensity.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        .navigationTitle("Anime Player & Audio")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Sub-Page (d): Manga & Manhwa Reader
+
+private struct MangaReaderSettingsPage: View {
+    @AppStorage("koma_webtoon_seamless") private var seamlessWebtoon = true
+    @AppStorage("koma_reader_autoscroll_speed") private var autoScrollSpeed = 1.0
+    @AppStorage("koma_airpods_reader_mode") private var airPodsModeRaw = AirPodsControlMode.off.rawValue
+    @AppStorage("koma_manga_shader_mode") private var mangaShaderRaw = KomaMangaShaderMode.off.rawValue
+    @AppStorage("koma_manga_auto_trim") private var autoTrimBorders = false
+    @AppStorage("koma_manga_tap_zone") private var tapZoneRaw = MangaTapZonePreset.standard.rawValue
+    @AppStorage("koma_manga_gaze_scroll") private var gazeScrollEnabled = false
+    @State private var showScrapbook = false
+
+    var body: some View {
+        Form {
+            Section("Metal Manga Shaders") {
+                Picker("Page Filter", selection: $mangaShaderRaw) {
+                    ForEach(KomaMangaShaderMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode.rawValue)
+                    }
+                }
+                Toggle("Auto-Trim White Borders", isOn: $autoTrimBorders)
+            }
+
+            Section("Webtoon & Hands-Free Controls") {
+                Toggle("Seamless Next-Chapter Transition", isOn: $seamlessWebtoon)
+                VStack(alignment: .leading) {
+                    Text(String(format: "Auto-Scroll Speed: %.2gx", autoScrollSpeed))
+                        .font(.subheadline)
+                    Slider(value: $autoScrollSpeed, in: 0.25...4.0, step: 0.25)
+                }
+                Picker("AirPods Controls", selection: $airPodsModeRaw) {
+                    ForEach(AirPodsControlMode.allCases) { m in
+                        Text(m.rawValue).tag(m.rawValue)
+                    }
+                }
+                if GazeScrollController.isSupportedOnDevice {
+                    Toggle("ARKit Gaze & Head-Tilt Auto-Scroll", isOn: $gazeScrollEnabled)
+                }
+            }
+
+            Section("Navigation & Scrapbook") {
+                Picker("Tap Zones", selection: $tapZoneRaw) {
+                    ForEach(MangaTapZonePreset.allCases) { zone in
+                        Text(zone.rawValue).tag(zone.rawValue)
+                    }
+                }
+                Button {
+                    showScrapbook = true
+                } label: {
+                    HStack {
+                        Label("Panel Scrapbook", systemImage: "photo.on.rectangle.angled")
+                        Spacer()
+                        Text("\(KomaUserVaultStore.shared.scrapbookClips.count) clips")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Manga & Manhwa Reader")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showScrapbook) {
+            PanelScrapbookView()
+        }
+    }
+}
+
+// MARK: - Sub-Page (e): Watch Party & LAN Sync
+
+private struct WatchPartyAndLANSettingsPage: View {
+    @EnvironmentObject var store: KomaStore
+    @State private var sync = LocalSyncService.shared
+    @State private var syncFeedback: String? = nil
+
+    var body: some View {
+        Form {
+            Section("Discovery & Identity") {
+                Toggle("Always-Ready Foreground Discovery", isOn: $sync.foregroundDiscoveryEnabled)
+                TextField("Device Name (defaults to iOS name)", text: $sync.customDeviceName)
+                Toggle("Auto-Accept Handoff Banners", isOn: $sync.autoAcceptHandoff)
+                LabeledContent("Local IPv4", value: sync.localIPv4Address ?? "Unavailable")
+                LabeledContent("Bonjour Service", value: LocalSyncService.bonjourServiceType)
+            }
+
+            Section {
+                if sync.discoveredPeers.isEmpty {
+                    Text("No nearby Koma devices discovered yet. Keep Koma open on your iPhone & iPad on the same Wi-Fi.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(sync.discoveredPeers) { peer in
+                        Button {
+                            if let data = try? KomaUserVaultStore.shared.exportBackupData(store: store, includeAPIKeys: false) {
+                                sync.sendProfileSync(backupData: data, to: peer)
+                                syncFeedback = "Sent full Koma profile to \(peer.name)"
+                                store.showToast("Synced profile to \(peer.name)")
+                            }
+                        } label: {
+                            HStack {
+                                Label("Sync Profile → \(peer.name)", systemImage: "ipad.and.iphone")
+                                Spacer()
+                                Text("Send")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                            }
+                        }
+                    }
+                }
+
+                if let syncFeedback {
+                    Text(syncFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            } header: {
+                Text("1-Tap LAN Profile Sync")
+            } footer: {
+                Text("Mirrors repos, server IPs, custom shelves, settings, and watch/read progress over Wi-Fi with zero iCloud.")
+            }
+        }
+        .navigationTitle("Watch Party & LAN Sync")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { sync.startBrowsing() }
+    }
+}
+
+// MARK: - Sub-Page (f): Koma AI Hub (Multi-Profile Manager + Fallback Chain)
+
+private struct KomaAIHubSettingsPage: View {
+    @State private var ai = KomaAIEngine.shared
+    @State private var editingProfile: KomaAIProfile? = nil
+
+    var body: some View {
+        Form {
+            Section("Smart Auto-Fallback Chain") {
+                Picker("Primary Profile", selection: $ai.primaryProfileId) {
+                    ForEach(ai.profiles) { p in
+                        Text("\(p.name) (\(p.provider.rawValue))").tag(Optional(p.id))
+                    }
+                }
+                Picker("Fallback (Away from Wi-Fi)", selection: $ai.fallbackProfileId) {
+                    Text("None").tag(Optional<UUID>.none)
+                    ForEach(ai.profiles) { p in
+                        Text("\(p.name) (\(p.provider.rawValue))").tag(Optional(p.id))
+                    }
+                }
+                if ai.lastLatencyMs > 0 {
+                    LabeledContent("Last Run", value: "\(ai.lastLatencyMs) ms · \(String(format: "%.1f", ai.lastTokensPerSecond)) tok/s")
+                }
+            }
+
+            Section("Saved AI Profiles") {
+                ForEach(ai.profiles) { profile in
+                    Button {
+                        editingProfile = profile
+                    } label: {
+                        HStack {
+                            Image(systemName: profile.provider.icon)
+                                .foregroundStyle(.pink)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(profile.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(profile.provider.rawValue) · \(profile.modelName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    for idx in offsets {
+                        ai.deleteProfile(id: ai.profiles[idx].id)
+                    }
+                }
+
+                Button {
+                    editingProfile = KomaAIProfile(
+                        id: UUID(),
+                        name: "Custom Profile",
+                        provider: .lanOpenAICompatible,
+                        baseURL: KomaAIProviderType.lanOpenAICompatible.defaultBaseURL,
+                        modelName: "local-model",
+                        keychainKeyId: "koma_ai_key_\(UUID().uuidString.prefix(8))"
+                    )
+                } label: {
+                    Label("Add AI Provider Profile", systemImage: "plus.circle.fill")
+                }
+            }
+
+            Section("Persona & Features") {
+                Picker("Persona", selection: $ai.persona) {
+                    ForEach(KomaAIPersona.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                VStack(alignment: .leading) {
+                    Text(String(format: "Temperature: %.2f", ai.temperature))
+                    Slider(value: $ai.temperature, in: 0.0...1.2, step: 0.05)
+                }
+                Toggle("Strict Zero-Spoiler Shield", isOn: $ai.strictSpoilerShield)
+                Toggle("Welcome Back 14-Day Recap Cards", isOn: $ai.enableWelcomeBackCards)
+                Toggle("Subtitle Slang & Nuance Explainer", isOn: $ai.enableSubtitleSlangExplainer)
+            }
+        }
+        .navigationTitle("Koma AI Hub")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $editingProfile) { prof in
+            AIProfileEditorSheet(profile: prof)
+        }
+    }
+}
+
+private struct AIProfileEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var profile: KomaAIProfile
+    @State private var apiKeyInput = ""
+    @State private var isDiscovering = false
+    @State private var discoveredModels: [String] = []
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Profile") {
+                    TextField("Profile Name", text: $profile.name)
+                    Picker("Provider", selection: $profile.provider) {
+                        ForEach(KomaAIProviderType.allCases) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+                    .onChange(of: profile.provider) { _, newProvider in
+                        if profile.baseURL.isEmpty { profile.baseURL = newProvider.defaultBaseURL }
+                        profile.modelName = newProvider.defaultModel
+                    }
+                }
+
+                if profile.provider != .appleOnDevice {
+                    Section("Endpoint & Credentials") {
+                        TextField("Base URL", text: $profile.baseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("API Key (stored in Keychain)", text: $apiKeyInput)
+                        TextField("Model ID", text: $profile.modelName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        if profile.provider == .lanOpenAICompatible || profile.provider == .cloudOpenAICompatible {
+                            Button {
+                                isDiscovering = true
+                                Task {
+                                    discoveredModels = await KomaAIEngine.shared.discoverModels(baseURL: profile.baseURL, apiKey: apiKeyInput)
+                                    isDiscovering = false
+                                }
+                            } label: {
+                                HStack {
+                                    Label("Discover /models", systemImage: "magnifyingglass")
+                                    Spacer()
+                                    if isDiscovering { ProgressView() }
+                                }
+                            }
+                            ForEach(discoveredModels, id: \.self) { m in
+                                Button(m) { profile.modelName = m }
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                    }
+                } else {
+                    Section {
+                        Text(KomaAIEngine.shared.isAppleFoundationModelAvailable
+                             ? "Apple On-Device Foundation Models are available on this device."
+                             : "Apple On-Device Foundation Models require iOS 26+ on an Apple Intelligence-eligible device.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Edit AI Profile")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        KomaAIEngine.shared.upsertProfile(profile)
+                        KomaAIEngine.shared.setAPIKey(apiKeyInput, for: profile)
+                        dismiss()
+                    }
+                    .fontWeight(.bold)
+                }
+            }
+            .onAppear {
+                apiKeyInput = KomaAIEngine.shared.apiKey(for: profile)
+            }
+        }
+    }
+}
+
+// MARK: - Sub-Page (g): Privacy & Vault
+
+private struct PrivacyAndVaultSettingsPage: View {
+    @EnvironmentObject var store: KomaStore
+    @State private var vault = PrivacyVaultManager.shared
+
+    var body: some View {
+        Form {
+            Section("Biometric Security") {
+                Toggle("Require Face ID to Open Koma", isOn: $vault.requireBiometricForApp)
+                Toggle("App Switcher Privacy Blur", isOn: $vault.blurInAppSwitcher)
+                Toggle("Hide NSFW Titles in Private Vault", isOn: $vault.hideNSFWInPrivateVault)
+            }
+
+            Section("Incognito & Vault State") {
+                Toggle("Incognito Mode (Pause Sync & History)", isOn: $vault.incognitoMode)
+                Toggle("Show NSFW Content", isOn: $store.showNSFWContent)
+
+                Button {
+                    if vault.isVaultUnlocked {
+                        vault.lockVault()
+                    } else {
+                        Task { _ = await vault.unlockVault() }
+                    }
+                } label: {
+                    Label(
+                        vault.isVaultUnlocked ? "Lock Private Vault Now" : "Unlock Private Vault with Face ID",
+                        systemImage: vault.isVaultUnlocked ? "lock.fill" : "faceid"
+                    )
+                }
+            }
+        }
+        .navigationTitle("Privacy & Vault")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Sub-Page (h): Downloads, Background Cache, Radar & Storage
+
+private struct DownloadsAndCacheSettingsPage: View {
+    @EnvironmentObject var store: KomaStore
+    @State private var bg = BackgroundDownloadManager.shared
+    @State private var cache = KomaCacheEngine.shared
+
+    var body: some View {
+        Form {
+            Section("Background Transfers") {
+                Toggle("Wi-Fi Only Downloads", isOn: $bg.wifiOnly)
+                Stepper("Max Concurrent Transfers: \(bg.maxConcurrency)", value: $bg.maxConcurrency, in: 1...3)
+                Toggle("Local Notification on Batch Completion", isOn: $bg.notifyOnBatchCompletion)
+            }
+
+            Section("Cache & Commute Pack") {
+                Picker("Disk Cache Cap", selection: $cache.diskCacheCapMB) {
+                    ForEach(KomaDiskCacheCapOption.allCases) { opt in
+                        Text(opt.label).tag(opt.rawValue)
+                    }
+                }
+                Stepper("Manga Prefetch Depth: \(cache.mangaPrefetchChapterDepth) ch", value: $cache.mangaPrefetchChapterDepth, in: 0...2)
+                Stepper("Commute Pack Anime: \(cache.commuteAnimeCount) eps", value: $cache.commuteAnimeCount, in: 1...10)
+                Stepper("Commute Pack Manga: \(cache.commuteMangaCount) ch", value: $cache.commuteMangaCount, in: 1...30)
+                Toggle("Auto-Purge Episodes at 90% Watched", isOn: $cache.autoPurgeAt90Percent)
+            }
+
+            Section("Storage Manager") {
+                NavigationLink("Open Downloads & Storage Breakdown") {
+                    DownloadsAndCommuteView()
+                }
+            }
+        }
+        .navigationTitle("Downloads & Storage")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Sub-Page (i): .komabackup Zero-Server Vault & Gist Sync
+
+private struct BackupVaultSettingsPage: View {
+    @EnvironmentObject var store: KomaStore
+    @State private var includeAPIKeys = false
+    @State private var exportDocument: KomaBackupDocument? = nil
+    @State private var showExporter = false
+    @State private var showImporter = false
+    @State private var statusMessage: String? = nil
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Include API Keys in Export (Opt-In)", isOn: $includeAPIKeys)
+
+                Button {
+                    do {
+                        let data = try KomaUserVaultStore.shared.exportBackupData(store: store, includeAPIKeys: includeAPIKeys)
+                        exportDocument = KomaBackupDocument(data: data)
+                        showExporter = true
+                    } catch {
+                        statusMessage = "Export failed: \(error.localizedDescription)"
+                    }
+                } label: {
+                    Label("Export .komabackup Vault", systemImage: "square.and.arrow.up")
+                        .fontWeight(.semibold)
+                }
+
+                Button {
+                    showImporter = true
+                } label: {
+                    Label("Import .komabackup Vault", systemImage: "square.and.arrow.down")
+                }
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text(".komabackup Zero-Server Vault")
+            } footer: {
+                Text("Exports settings, KomaJS repos, server URLs, title remappings, watch/read history, custom shelves, and Scrapbook metadata into a portable JSON file.")
+            }
+
+            Section("GitHub Gist Cloud Sync") {
+                Button {
+                    Task { await store.syncWithGitHubGist(manual: true) }
+                } label: {
+                    Label("Sync Private GitHub Gist Now", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(store.githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
+            }
+        }
+        .navigationTitle("Backup & Restore")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: "KomaBackup-\(KomaAppVersionInfo.marketingVersion).komabackup"
+        ) { result in
+            switch result {
+            case .success:
+                statusMessage = "Exported .komabackup successfully."
+                store.showToast("Exported .komabackup")
+            case .failure(let err):
+                statusMessage = "Export error: \(err.localizedDescription)"
+            }
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json, .komaBackup],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    Task {
+                        try await KomaUserVaultStore.shared.importBackupData(data, into: store)
+                        statusMessage = "Restored .komabackup successfully."
+                        store.showToast("Backup restored")
+                    }
+                } catch {
+                    statusMessage = "Import failed: \(error.localizedDescription)"
+                }
+            case .failure(let err):
+                statusMessage = "Import error: \(err.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - Sub-Page (j): Appearance & About
+
+private struct AppearanceAndAboutSettingsPage: View {
+    @EnvironmentObject var store: KomaStore
+    @Binding var showWhatsNew: Bool
+
+    var body: some View {
+        Form {
+            Section("Theme & Glass Mode") {
+                Picker("Color Scheme", selection: $store.themeMode) {
+                    ForEach(AppThemeMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Liquid Glass Theme", selection: $store.selectedTheme) {
+                    ForEach(KomaTheme.allCases) { theme in
+                        Text(theme.rawValue).tag(theme)
+                    }
+                }
+            }
+
+            Section("About Koma") {
+                LabeledContent("Version", value: KomaAppVersionInfo.marketingVersion)
+                LabeledContent("Build", value: KomaAppVersionInfo.buildNumber)
+                LabeledContent("Git Commit", value: KomaAppVersionInfo.gitSHA)
+
+                Button {
+                    showWhatsNew = true
+                } label: {
+                    Label("View What's New (v\(KomaAppVersionInfo.marketingVersion))", systemImage: "sparkles")
+                }
+            }
+        }
+        .navigationTitle("Appearance & About")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

@@ -90,6 +90,19 @@ final class KomaAppDelegate: NSObject, UIApplicationDelegate {
     ) -> UIInterfaceOrientationMask {
         OrientationManager.supportedMask
     }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            BackgroundDownloadManager.shared.handleBackgroundEvents(
+                identifier: identifier,
+                completionHandler: completionHandler
+            )
+        }
+    }
 }
 
 @main
@@ -98,6 +111,8 @@ struct KomaApp: App {
     @StateObject private var store = KomaStore()
     @State private var launchCoordinator = AppLaunchCoordinator()
     @State private var verificationManager = WebVerificationManager.shared
+    @State private var privacyVault = PrivacyVaultManager.shared
+    @State private var showWhatsNewOnUpgrade = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
@@ -109,6 +124,32 @@ struct KomaApp: App {
                     .scaleEffect((launchCoordinator.isSplashVisible && !launchCoordinator.isExiting && !reduceMotion) ? 0.97 : 1.0)
                     .animation(.easeOut(duration: 0.42), value: launchCoordinator.isExiting)
                     .animation(.easeOut(duration: 0.42), value: launchCoordinator.isSplashVisible)
+                    .blur(radius: (scenePhase != .active && privacyVault.blurInAppSwitcher) ? 24 : 0)
+
+                if !privacyVault.isAppUnlocked {
+                    VStack(spacing: 18) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 46, weight: .bold))
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                        Text("Koma is Locked")
+                            .font(.title2.weight(.bold))
+                        Button {
+                            Task { _ = await privacyVault.unlockApp() }
+                        } label: {
+                            Label("Unlock with Face ID", systemImage: "faceid")
+                                .font(.headline.weight(.bold))
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 13)
+                                .background(store.selectedTheme.accentColor, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.ultraThinMaterial)
+                    .ignoresSafeArea()
+                    .zIndex(25)
+                }
 
                 if launchCoordinator.isSplashVisible {
                     KomaLaunchOverlayView(coordinator: launchCoordinator)
@@ -120,13 +161,29 @@ struct KomaApp: App {
             .sheet(item: $verificationManager.activeRequest) { request in
                 WebVerificationSheet(request: request, manager: verificationManager)
             }
+            .sheet(isPresented: $showWhatsNewOnUpgrade) {
+                WhatsNewV2Sheet(accentColor: store.selectedTheme.accentColor)
+            }
             .onAppear {
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
+                if !privacyVault.isAppUnlocked {
+                    Task { _ = await privacyVault.unlockApp() }
+                }
+                let lastSeen = UserDefaults.standard.string(forKey: "koma_last_seen_whats_new")
+                if lastSeen != KomaAppVersionInfo.marketingVersion {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                        showWhatsNewOnUpgrade = true
+                    }
+                }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     Task { await store.autoPullCloudSyncIfNeeded(minInterval: 10) }
+                    if !privacyVault.isAppUnlocked {
+                        Task { _ = await privacyVault.unlockApp() }
+                    }
                 } else if newPhase == .background {
+                    privacyVault.lockAllOnBackground()
                     Task { await store.pushCloudSyncImmediately() }
                 }
             }

@@ -119,6 +119,20 @@ struct AnimePlayerView: View {
     @State private var isApplyingRemoteSync = false
     @State private var didApplyHandoffTimestamp = false
 
+    // v2.0.0 Player Powerhouse (Cast/VA, AI Lore, Ask Frame, EQ/Haptics/Sleep Timer, OP/ED, Slang, Subtitle Offset)
+    @State private var showCastSheet = false
+    @State private var showLoreSheet = false
+    @State private var showAudioEQSheet = false
+    @State private var showOPEDSheet = false
+    @State private var showSceneFinderSheet = false
+    @State private var askFrameImage: UIImage? = nil
+    @State private var slangSubtitleToExplain: String? = nil
+    @State private var subtitleSyncOffset: Double = 0.0
+    @State private var sleepTimerOption: KomaSleepTimerOption = .off
+    @State private var sleepTimerEndDate: Date? = nil
+    @State private var sleepTimerTask: Task<Void, Never>? = nil
+    @State private var preFadeBrightness: CGFloat = UIScreen.main.brightness
+
     // Subtitles & Appearance
     @State private var subtitles: [SeanimeSubtitle] = []
     @State private var selectedSubtitleId: String = "off"
@@ -262,8 +276,20 @@ struct AnimePlayerView: View {
 
     private var activeSubtitleText: String? {
         guard selectedSubtitleId != "off", !subtitleCues.isEmpty else { return nil }
-        let t = isScrubbing ? scrubTime : currentTime
+        let t = (isScrubbing ? scrubTime : currentTime) + subtitleSyncOffset
         return subtitleCues.first(where: { t >= $0.start && t <= $0.end })?.text
+    }
+
+    private var sleepTimerRemainingLabel: String? {
+        if sleepTimerOption == .endOfEpisode { return "End of Episode" }
+        guard let end = sleepTimerEndDate else { return nil }
+        let rem = max(0, Int(end.timeIntervalSinceNow.rounded()))
+        guard rem > 0 else { return nil }
+        return String(format: "%d:%02d", rem / 60, rem % 60)
+    }
+
+    private var currentEpisodeCanonTag: EpisodeCanonTag {
+        AnimeThemesAndFillerService.classifyEpisode(title: currentEpisodeTitle)
     }
 
     private var activeSkipInterval: AniSkipInterval? {
@@ -474,6 +500,97 @@ struct AnimePlayerView: View {
                     .tint(.white)
                     .scaleEffect(1.2)
                     .allowsHitTesting(false)
+            }
+
+            // Pause-Screen Quick Power Pills ("Who's That VA?", "Ask AI Frame", "AI Lore", "<1f / 1f>")
+            if !isPlaying && !isLoading && errorMessage == nil && !isScreenLocked && !showPostSeriesWatchNext {
+                VStack {
+                    Spacer()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button {
+                                player?.currentItem?.step(byCount: -1)
+                            } label: {
+                                Text("<1f")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                player?.currentItem?.step(byCount: 1)
+                            } label: {
+                                Text("1f>")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showCastSheet = true
+                            } label: {
+                                Label("Who's That VA?", systemImage: "person.wave.2.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                if let img = metalEngine.captureCleanFrameImage(subtitleText: activeSubtitleText, player: player) {
+                                    askFrameImage = img
+                                } else {
+                                    store.showToast("Frame not ready yet")
+                                }
+                            } label: {
+                                Label("Ask AI Frame", systemImage: "sparkles")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(Color.purple.opacity(0.65), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showLoreSheet = true
+                            } label: {
+                                Label("AI Lore", systemImage: "shield.checkered")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            if let subLine = activeSubtitleText, KomaAIEngine.shared.enableSubtitleSlangExplainer {
+                                Button {
+                                    slangSubtitleToExplain = subLine
+                                } label: {
+                                    Label("Explain Line", systemImage: "character.bubble.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                    }
+                    .padding(.bottom, showHUD ? 156 : 56)
+                }
+                .transition(.opacity)
             }
 
             // Frosted Cinema HUD
@@ -736,6 +853,35 @@ struct AnimePlayerView: View {
         .statusBarHidden(!showHUD || isScreenLocked)
         .komaUndoBanner()
         .environment(\.colorScheme, .dark)
+        .focusable()
+        .onKeyPress(.space) {
+            togglePlayPause()
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            performCumulativeSeek(-10)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            performCumulativeSeek(10)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            let next = min(1.0, volumeLevel + 0.1)
+            volumeLevel = next
+            volumeSetTrigger = next
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            let next = max(0.0, volumeLevel - 0.1)
+            volumeLevel = next
+            volumeSetTrigger = next
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
+            useFillGravity.toggle()
+            return .handled
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             configureAudioSession()
@@ -756,6 +902,7 @@ struct AnimePlayerView: View {
             store.watchTime.flushNow()
             store.scheduleCloudSyncPush()
             streamLoadTask?.cancel()
+            sleepTimerTask?.cancel()
             hudHideTask?.cancel()
             upNextTimerTask?.cancel()
             skipOverlayTask?.cancel()
@@ -796,6 +943,61 @@ struct AnimePlayerView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(externalAlertMessage ?? "")
+        }
+        .sheet(isPresented: $showCastSheet) {
+            VoiceActorCastSheet(animeTitle: activeItem.title, anilistId: activeItem.anilistId, accentColor: accentColor)
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showLoreSheet) {
+            SpoilerSafeLoreCompanionSheet(
+                title: activeItem.title,
+                isManga: false,
+                currentUnitNumber: currentEpisodeNumber,
+                accentColor: accentColor
+            )
+        }
+        .sheet(isPresented: $showAudioEQSheet) {
+            AudioEQAndSleepTimerSheet(
+                sleepTimerOption: $sleepTimerOption,
+                sleepTimerRemainingText: sleepTimerRemainingLabel,
+                accentColor: accentColor,
+                onSelectSleepTimer: { opt in
+                    configureSleepTimer(opt)
+                }
+            )
+        }
+        .sheet(isPresented: $showOPEDSheet) {
+            OPEDSongFinderSheet(animeTitle: activeItem.title, accentColor: accentColor)
+        }
+        .sheet(isPresented: $showSceneFinderSheet) {
+            SceneFinderSheet().environmentObject(store)
+        }
+        .sheet(isPresented: Binding(
+            get: { askFrameImage != nil },
+            set: { if !$0 { askFrameImage = nil } }
+        )) {
+            if let img = askFrameImage {
+                AskAIAboutFrameSheet(
+                    title: activeItem.title,
+                    episodeNumber: currentEpisodeNumber,
+                    frameImage: img,
+                    subtitleText: activeSubtitleText,
+                    accentColor: accentColor
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { slangSubtitleToExplain != nil },
+            set: { if !$0 { slangSubtitleToExplain = nil } }
+        )) {
+            if let line = slangSubtitleToExplain {
+                SubtitleSlangExplainerSheet(
+                    title: activeItem.title,
+                    episodeNumber: currentEpisodeNumber,
+                    subtitleLine: line,
+                    accentColor: accentColor
+                )
+            }
         }
         .sheet(isPresented: $showQuoteStudioSheet) {
             QuoteStudioCollageSheet(
@@ -850,6 +1052,7 @@ struct AnimePlayerView: View {
                 subtitleFontSize: $subtitleFontSize,
                 subtitleVerticalOffset: $subtitleVerticalOffset,
                 subtitleBackground: $subtitleBackground,
+                subtitleSyncOffset: $subtitleSyncOffset,
                 upscalerMode: Binding(
                     get: { metalEngine.upscalerMode },
                     set: { metalEngine.upscalerMode = $0 }
@@ -1282,6 +1485,20 @@ struct AnimePlayerView: View {
                             Label("Send to Nearby Device", systemImage: "iphone.and.arrow.forward")
                         }
 
+                        Button {
+                            minimizeToMiniPlayer()
+                        } label: {
+                            Label("Minimize to Mini-Player", systemImage: "pip.swap")
+                        }
+
+                        Divider()
+
+                        Button { showCastSheet = true } label: { Label("Who's That VA?", systemImage: "person.wave.2.fill") }
+                        Button { showLoreSheet = true } label: { Label("Spoiler-Safe AI Lore", systemImage: "sparkles") }
+                        Button { showAudioEQSheet = true } label: { Label("Audio EQ, 4D Haptics & Sleep Timer", systemImage: "slider.vertical.3") }
+                        Button { showOPEDSheet = true } label: { Label("OP / ED Song Finder", systemImage: "music.note") }
+                        Button { showSceneFinderSheet = true } label: { Label("Scene Finder (trace.moe)", systemImage: "viewfinder") }
+
                         Divider()
 
                         Button {
@@ -1455,6 +1672,26 @@ struct AnimePlayerView: View {
                     }
 
                     Button {
+                        showAudioEQSheet = true
+                    } label: {
+                        Image(systemName: "slider.vertical.3")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        minimizeToMiniPlayer()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
                         hudHideTask?.cancel()
                         showSettingsSheet = true
                     } label: {
@@ -1529,10 +1766,11 @@ struct AnimePlayerView: View {
                     Spacer()
 
                     if skipIntervals.isEmpty {
+                        let customSkip = Int(PlayerPreferencesEngine.shared.customSkipSeconds(for: activeItem.anilistId))
                         Button {
-                            performCumulativeSeek(85)
+                            performCumulativeSeek(customSkip)
                         } label: {
-                            Text("+85s")
+                            Text("+\(customSkip)s")
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -2636,6 +2874,10 @@ struct AnimePlayerView: View {
 
                 if !didTriggerPostWatchCleanup && duration > 10 && (currentTime / duration) >= 0.90 {
                     triggerPostWatchCleanupCheck()
+                    if let alId = activeItem.anilistId {
+                        let epKey = EpisodeCacheManager.episodeKey(anilistId: alId, episodeNumber: currentEpisodeNumber, isDub: activeAudioIsDub)
+                        KomaCacheEngine.shared.handlePlaybackReached90Percent(episodeKey: epKey, store: store)
+                    }
                 }
 
                 if duration > 30 && (duration - currentTime) <= 30 && hasNextEpisode && !upNextDismissed && !showUpNext {
@@ -2653,6 +2895,14 @@ struct AnimePlayerView: View {
                 endSpeedBoostIfNeeded()
                 lastWatchTickWallClock = nil
                 cancelAutoSkipCountdown()
+                if sleepTimerOption == .endOfEpisode {
+                    sleepTimerOption = .off
+                    sleepTimerEndDate = nil
+                    player?.pause()
+                    isPlaying = false
+                    store.showToast("Sleep Timer paused at end of episode")
+                    return
+                }
                 markCurrentEpisodeComplete()
                 store.scheduleCloudSyncPush()
                 if !didTriggerPostWatchCleanup {
@@ -2746,6 +2996,84 @@ struct AnimePlayerView: View {
         if let pending = pendingAutoSkipInterval {
             autoSkippedIntervalIds.insert(pending.id)
             pendingAutoSkipInterval = nil
+        }
+    }
+
+    private func minimizeToMiniPlayer() {
+        persistCurrentWatchPosition(force: true)
+        let ctx = AnimePlayerLaunchContext(
+            item: activeItem,
+            episodes: episodes,
+            initialEpisodeNumber: currentEpisodeNumber,
+            initialProvider: selectedProvider,
+            initialDub: activeAudioIsDub,
+            providers: context.providers,
+            directModule: activeDirectModule,
+            directMediaId: activeDirectMediaId,
+            directEpisodes: directEpisodes,
+            initialStartSeconds: currentTime,
+            handoffStreamURL: selectedSource?.url
+        )
+        GlobalOverlayCoordinator.shared.minimizeAnime(
+            item: activeItem,
+            episodeNumber: currentEpisodeNumber,
+            subtitle: formatTime(currentTime),
+            context: ctx
+        )
+        cleanupPlayer()
+        dismiss()
+    }
+
+    private func configureSleepTimer(_ option: KomaSleepTimerOption) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerOption = option
+
+        guard option != .off else {
+            sleepTimerEndDate = nil
+            player?.volume = 1.0
+            return
+        }
+
+        if option == .endOfEpisode {
+            sleepTimerEndDate = nil
+            store.showToast("Sleep Timer: pause at end of episode")
+            return
+        }
+
+        let totalSeconds = Double(option.rawValue * 60)
+        sleepTimerEndDate = Date().addingTimeInterval(totalSeconds)
+        preFadeBrightness = UIScreen.main.brightness
+        store.showToast("Sleep Timer set for \(option.label)")
+
+        sleepTimerTask = Task {
+            let fadeDuration = min(30.0, totalSeconds)
+            let waitBeforeFade = max(0, totalSeconds - fadeDuration)
+            if waitBeforeFade > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(waitBeforeFade * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+
+            let steps = 30
+            for step in 1...steps {
+                guard !Task.isCancelled else { return }
+                let ratio = 1.0 - (Double(step) / Double(steps))
+                await MainActor.run {
+                    player?.volume = Float(max(0.0, ratio))
+                    UIScreen.main.brightness = max(0.05, preFadeBrightness * CGFloat(ratio))
+                }
+                try? await Task.sleep(nanoseconds: UInt64((fadeDuration / Double(steps)) * 1_000_000_000))
+            }
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                player?.pause()
+                player?.volume = 1.0
+                isPlaying = false
+                sleepTimerOption = .off
+                sleepTimerEndDate = nil
+                store.showToast("Sleep Timer paused playback")
+            }
         }
     }
 
@@ -2859,6 +3187,7 @@ struct AnimePlayerView: View {
     }
 
     private func persistCurrentWatchPosition(force: Bool) {
+        guard !PrivacyVaultManager.shared.incognitoMode else { return }
         guard let activeEp = loadedPlayerEpisodeNumber,
               player != nil,
               !isLoading,
@@ -3791,6 +4120,7 @@ private struct PlayerSettingsSheet: View {
     @Binding var subtitleFontSize: SubtitleFontSizeOption
     @Binding var subtitleVerticalOffset: Double
     @Binding var subtitleBackground: SubtitleBackgroundOption
+    @Binding var subtitleSyncOffset: Double
     @Binding var upscalerMode: KomaUpscalerMode
     @Binding var splitScreenCompare: Bool
     @Binding var ambientGlowEnabled: Bool
@@ -3937,6 +4267,14 @@ private struct PlayerSettingsSheet: View {
                         ForEach(SubtitleBackgroundOption.allCases) { opt in
                             Text(opt.rawValue).tag(opt)
                         }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(format: "Subtitle Timing Offset: %+.1fs", subtitleSyncOffset))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Slider(value: $subtitleSyncOffset, in: -5.0...5.0, step: 0.1)
+                            .tint(accentColor)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {

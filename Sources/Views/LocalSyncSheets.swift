@@ -10,6 +10,10 @@ struct WatchPartySheet: View {
     let onSendReaction: (String) -> Void
 
     @State private var syncService = LocalSyncService.shared
+    @State private var manualHostIP = ""
+    @State private var manualPortText = ""
+    @State private var manualPIN = ""
+    @State private var manualJoinError: String? = nil
     private let quickEmojis = ["🔥", "😱", "😂", "😭", "❤️", "👏"]
 
     var body: some View {
@@ -42,6 +46,14 @@ struct WatchPartySheet: View {
                         }
                     } else {
                         if syncService.watchPartyRole == .host {
+                            if let ip = syncService.localIPv4Address, syncService.activeListenerPort > 0 {
+                                LabeledContent("Manual IP : Port", value: "\(ip):\(syncService.activeListenerPort)")
+                                    .font(.caption.monospaced())
+                            }
+                            if !syncService.activeRoomPIN.isEmpty {
+                                LabeledContent("4-Digit Room PIN", value: syncService.activeRoomPIN)
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                            }
                             Button {
                                 onBroadcastNow()
                             } label: {
@@ -116,6 +128,39 @@ struct WatchPartySheet: View {
                     Text("Nearby Koma Devices")
                 } footer: {
                     Text("Zero-server local sync over Bonjour (_komasync._tcp) with RTT drift compensation.")
+                }
+
+                Section {
+                    TextField("Host LAN IP (e.g. 192.168.1.42)", text: $manualHostIP)
+                        .keyboardType(.decimalPad)
+                        .autocorrectionDisabled()
+                    TextField("Port (shown on Host)", text: $manualPortText)
+                        .keyboardType(.numberPad)
+                    TextField("4-Digit Room PIN", text: $manualPIN)
+                        .keyboardType(.numberPad)
+
+                    Button {
+                        let port = UInt16(manualPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        if syncService.joinWatchPartyManually(hostIP: manualHostIP, port: port, pin: manualPIN) {
+                            manualJoinError = nil
+                        } else {
+                            manualJoinError = "Enter a valid IPv4 address and port."
+                        }
+                    } label: {
+                        Label("Join by IP + PIN", systemImage: "network")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(accentColor)
+                    }
+
+                    if let manualJoinError {
+                        Text(manualJoinError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("Strict-Router Manual Fallback")
+                } footer: {
+                    Text("Use this if your dorm or shared Wi-Fi blocks Bonjour multicast discovery.")
                 }
             }
             .navigationTitle("LAN Watch Party")

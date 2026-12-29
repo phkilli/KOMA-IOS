@@ -372,6 +372,8 @@ private struct IOS18TranslationBubbleCard: View {
 
     @State private var configuration: TranslationSession.Configuration? = nil
     @State private var translatedText: String? = nil
+    @State private var aiContextText: String? = nil
+    @State private var isLoadingAIContext = false
     @State private var statusMessage: String = "Translating on-device..."
     @State private var needsDownload = false
 
@@ -442,13 +444,27 @@ private struct IOS18TranslationBubbleCard: View {
                 .foregroundStyle(.white.opacity(0.68))
                 .lineLimit(3)
 
-            HStack(spacing: 10) {
+            if let aiContextText {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("AI Localization & Context", systemImage: "sparkles")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(accentColor)
+                    Text(aiContextText)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
                 Button {
                     onCopy(ocrResult.recognizedText)
                 } label: {
-                    Label("Copy Raw", systemImage: "doc.on.doc")
+                    Label("Raw", systemImage: "doc.on.doc")
                         .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(Color.white.opacity(0.14), in: Capsule())
                         .foregroundStyle(.white)
@@ -459,15 +475,35 @@ private struct IOS18TranslationBubbleCard: View {
                     Button {
                         onCopy(translatedText)
                     } label: {
-                        Label("Copy Translation", systemImage: "doc.on.doc.fill")
+                        Label("Copy", systemImage: "doc.on.doc.fill")
                             .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(accentColor.opacity(0.85), in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button {
+                    runAIContextTranslate()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isLoadingAIContext {
+                            ProgressView().tint(.white).scaleEffect(0.65)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text("AI Context")
+                    }
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.purple.opacity(0.85), in: Capsule())
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoadingAIContext)
             }
         }
         .padding(14)
@@ -523,6 +559,25 @@ private struct IOS18TranslationBubbleCard: View {
             statusMessage = "Offline translation for \(ocrResult.detectedLanguageCode.uppercased()) is not supported on this device."
         @unknown default:
             statusMessage = "Offline translation status unknown."
+        }
+    }
+
+    private func runAIContextTranslate() {
+        isLoadingAIContext = true
+        aiContextText = ""
+        let sys = "You are a manga localization specialist. Provide a natural English translation and briefly explain any idioms, honorifics, slang, or SFX nuance in 2-3 short lines."
+        Task {
+            do {
+                _ = try await KomaAIEngine.shared.streamResponse(
+                    systemPrompt: sys,
+                    userPrompt: "Manga bubble text (\(ocrResult.detectedLanguageCode)): \(ocrResult.recognizedText)"
+                ) { delta in
+                    aiContextText = (aiContextText ?? "") + delta
+                }
+            } catch {
+                aiContextText = error.localizedDescription
+            }
+            isLoadingAIContext = false
         }
     }
 }

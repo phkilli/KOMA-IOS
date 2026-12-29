@@ -18,6 +18,13 @@ struct MediaDetailView: View {
     @State private var showRatingSheet = false
     @State private var showCompletionRatePrompt = false
     @State private var dismissedRatePrompt = false
+    @State private var showCastSheet = false
+    @State private var showLoreSheet = false
+    @State private var showOPEDSheet = false
+    @State private var showShelfPickerSheet = false
+    @State private var showRemapAlert = false
+    @State private var remapInput = ""
+    @State private var dismissedWelcomeBack = false
 
     // Direct Hero Resume Launchers
     @State private var heroPlayerContext: AnimePlayerLaunchContext?
@@ -86,6 +93,113 @@ struct MediaDetailView: View {
 
                             primaryActionBlock
                                 .padding(.horizontal, 16)
+
+                            // v2.0.0 Sticky Liquid Glass Power Action Strip (Commute Pack, Shelf, Cast, Remap, AI Lore, Vault)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        Task {
+                                            let msg = await KomaCacheEngine.shared.buildCommutePack(for: liveItem, store: store)
+                                            store.showToast(msg)
+                                        }
+                                    } label: {
+                                        Label("Commute Pack", systemImage: "tram.fill")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .komaLiquidGlass(.floatingPill, tint: titlePalette.accent)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        showShelfPickerSheet = true
+                                    } label: {
+                                        Label("Shelf", systemImage: "folder.badge.plus")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .komaLiquidGlass(.floatingPill)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if item.category == .anime {
+                                        Button {
+                                            showCastSheet = true
+                                        } label: {
+                                            Label("Cast / VA", systemImage: "person.wave.2.fill")
+                                                .font(.caption.weight(.bold))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 8)
+                                                .komaLiquidGlass(.floatingPill)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            showOPEDSheet = true
+                                        } label: {
+                                            Label("OP / ED", systemImage: "music.note")
+                                                .font(.caption.weight(.bold))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 8)
+                                                .komaLiquidGlass(.floatingPill)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    Button {
+                                        remapInput = KomaUserVaultStore.shared.customTitle(for: item.anilistId) ?? item.title
+                                        showRemapAlert = true
+                                    } label: {
+                                        Label("Remap", systemImage: "arrow.triangle.swap")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .komaLiquidGlass(.floatingPill)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        showLoreSheet = true
+                                    } label: {
+                                        Label("AI Lore", systemImage: "sparkles")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .komaLiquidGlass(.floatingPill, tint: .purple)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        PrivacyVaultManager.shared.togglePrivateVault(for: item.id)
+                                        let locked = PrivacyVaultManager.shared.isInPrivateVault(item.id)
+                                        store.showToast(locked ? "Moved to Face ID Private Vault" : "Removed from Private Vault")
+                                    } label: {
+                                        let locked = PrivacyVaultManager.shared.isInPrivateVault(item.id)
+                                        Label(locked ? "Vaulted" : "Vault", systemImage: locked ? "lock.fill" : "lock.open")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .komaLiquidGlass(.floatingPill, tint: locked ? .orange : nil)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 16)
+                            }
+
+                            // Welcome Back 14-Day AI Memory Card
+                            if !dismissedWelcomeBack,
+                               KomaAIEngine.shared.enableWelcomeBackCards,
+                               progress > 0,
+                               Date().timeIntervalSince(liveItem.updatedAt) >= 14 * 86400 {
+                                let daysAway = max(14, Int(Date().timeIntervalSince(liveItem.updatedAt) / 86400))
+                                WelcomeBackRecapCard(
+                                    item: liveItem,
+                                    daysAway: daysAway,
+                                    accentColor: titlePalette.accent,
+                                    onDismiss: { dismissedWelcomeBack = true }
+                                )
+                                .padding(.horizontal, 16)
+                            }
 
                             if showCompletionRatePrompt && score == 0 && !dismissedRatePrompt {
                                 completionRatePromptCard
@@ -158,6 +272,47 @@ struct MediaDetailView: View {
         .sheet(isPresented: $showAIAssistant) {
             KomaAIAssistantView(focusedItem: liveItem)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $showCastSheet) {
+            VoiceActorCastSheet(animeTitle: item.title, anilistId: item.anilistId, accentColor: titlePalette.accent)
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showLoreSheet) {
+            SpoilerSafeLoreCompanionSheet(
+                title: item.title,
+                isManga: item.category == .manga,
+                currentUnitNumber: max(1, progress),
+                accentColor: titlePalette.accent
+            )
+        }
+        .sheet(isPresented: $showOPEDSheet) {
+            OPEDSongFinderSheet(animeTitle: item.title, accentColor: titlePalette.accent)
+        }
+        .sheet(isPresented: $showShelfPickerSheet) {
+            CustomShelfPickerSheet(item: liveItem, accentColor: titlePalette.accent)
+                .environmentObject(store)
+        }
+        .alert("Remap Source Title", isPresented: $showRemapAlert) {
+            TextField("Custom Seanime / Suwayomi / KomaJS title", text: $remapInput)
+            Button("Save Override") {
+                if let alId = item.anilistId {
+                    KomaUserVaultStore.shared.setTitleOverride(
+                        anilistId: alId,
+                        anilistTitle: item.title,
+                        customSearchTitle: remapInput
+                    )
+                    store.showToast("Saved source title override")
+                }
+            }
+            Button("Clear", role: .destructive) {
+                if let alId = item.anilistId {
+                    KomaUserVaultStore.shared.removeTitleOverride(anilistId: alId)
+                    store.showToast("Cleared source title override")
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Bind a custom search title locally for \"\(item.title)\" across Seanime, Suwayomi, and KomaJS repos.")
         }
         .sheet(isPresented: $showRatingSheet) {
             TitleRatingSheet(
@@ -1295,8 +1450,97 @@ private struct TitleRatingSheet: View {
     }
 }
 
-// MARK: - Settings Screen (Grouped Inset Sections + Health Dots + Local Watch History)
+// MARK: - Settings Screen (Multi-Layer v2.0.0 Wrapper + Legacy Form Content Bridge)
 struct SettingsView: View {
+    var body: some View {
+        MultiLayerSettingsView()
+    }
+}
+
+struct CustomShelfPickerSheet: View {
+    @EnvironmentObject var store: KomaStore
+    @Environment(\.dismiss) private var dismiss
+
+    let item: MediaItem
+    let accentColor: Color
+    @State private var vault = KomaUserVaultStore.shared
+    @State private var newShelfName = ""
+    @State private var selectedSymbol = "sparkles"
+    private let symbolChoices = ["sparkles", "flame.fill", "heart.fill", "star.fill", "bolt.fill", "moon.stars.fill", "bookmark.fill"]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Assign to Custom Shelves") {
+                    if vault.shelves.isEmpty {
+                        Text("Create your first custom shelf below.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(vault.shelves) { shelf in
+                            let contains = shelf.itemIds.contains(item.id)
+                            Button {
+                                vault.toggleItem(item.id, inShelf: shelf.id)
+                            } label: {
+                                HStack {
+                                    Label(shelf.name, systemImage: shelf.symbolName)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if contains {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(accentColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Create New Shelf") {
+                    TextField("Shelf name (e.g. Cozy Comfort, Peak Action)", text: $newShelfName)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(symbolChoices, id: \.self) { sym in
+                                Button {
+                                    selectedSymbol = sym
+                                } label: {
+                                    Image(systemName: sym)
+                                        .frame(width: 34, height: 34)
+                                        .background(selectedSymbol == sym ? accentColor : Color.secondary.opacity(0.16), in: Circle())
+                                        .foregroundStyle(selectedSymbol == sym ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    Button {
+                        vault.createShelf(name: newShelfName, symbolName: selectedSymbol)
+                        if let created = vault.shelves.last {
+                            vault.toggleItem(item.id, inShelf: created.id)
+                        }
+                        newShelfName = ""
+                    } label: {
+                        Label("Create & Add Title", systemImage: "plus.circle.fill")
+                            .fontWeight(.bold)
+                            .foregroundStyle(accentColor)
+                    }
+                    .disabled(newShelfName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("Custom Shelves")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct LegacySettingsFormContent: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
 

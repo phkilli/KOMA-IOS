@@ -18,14 +18,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.koma.tracker
         PRODUCT_NAME: Koma
-        MARKETING_VERSION: "1.0.0"
+        MARKETING_VERSION: "2.0.0"
         CURRENT_PROJECT_VERSION: "1"
+        KOMA_GIT_SHA: "dev"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Koma
+        KomaGitSHA: "$(KOMA_GIT_SHA)"
         LSRequiresIPhoneOS: true
         UIApplicationSupportsIndirectInputEvents: true
         UILaunchScreen:
@@ -49,12 +51,16 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UIBackgroundModes:
+          - fetch
           - audio
         NSMotionUsageDescription: "Koma uses AirPods head motion to toggle hands-free manga auto-scroll while reading."
-        NSLocalNetworkUsageDescription: "Koma uses your local network to sync LAN Watch Parties and beam episodes or chapters to your nearby iPhone or iPad."
+        NSCameraUsageDescription: "Koma uses the on-device TrueDepth camera strictly for hands-free gaze and head-tilt manga scrolling. No video is ever recorded or uploaded."
+        NSFaceIDUsageDescription: "Koma uses Face ID to unlock your Private Vault and optional app privacy lock."
+        NSLocalNetworkUsageDescription: "Koma uses your local network to sync LAN Watch Parties, beam episodes or chapters to nearby devices, and mirror profiles between iPhone and iPad."
         NSBonjourServices:
           - _komasync._tcp
-        NSPhotoLibraryAddUsageDescription: "Koma saves Quote Studio anime frame collages to your Photos library."
+        NSPhotoLibraryUsageDescription: "Koma accesses your photo library so you can select anime screenshots for Scene Finder."
+        NSPhotoLibraryAddUsageDescription: "Koma saves Quote Studio anime frame collages, Wrapped cards, and Panel Scrapbook exports to your Photos library."
         LSApplicationQueriesSchemes:
           - vlc-x-callback
           - vlc

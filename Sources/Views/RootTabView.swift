@@ -2,20 +2,20 @@ import SwiftUI
 
 enum KomaTab: String, CaseIterable, Identifiable {
     case home = "Home"
-    case anime = "Anime"
-    case manga = "Manga"
-    case schedule = "Schedule"
+    case library = "Library"
+    case radar = "Radar"
     case search = "Search"
+    case downloads = "Downloads"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
         case .home: return "house.fill"
-        case .anime: return "play.tv.fill"
-        case .manga: return "book.closed.fill"
-        case .schedule: return "calendar"
+        case .library: return "books.vertical.fill"
+        case .radar: return "antenna.radiowaves.left.and.right"
         case .search: return "magnifyingglass"
+        case .downloads: return "arrow.down.circle.fill"
         }
     }
 }
@@ -25,8 +25,10 @@ private enum IPadDestination: String, CaseIterable, Identifiable {
     case library = "Library"
     case anime = "Anime"
     case manga = "Manga"
+    case radar = "Radar"
     case schedule = "Schedule"
     case search = "Search"
+    case downloads = "Downloads"
     case settings = "Settings"
 
     var id: String { rawValue }
@@ -37,8 +39,10 @@ private enum IPadDestination: String, CaseIterable, Identifiable {
         case .library: return "books.vertical.fill"
         case .anime: return "play.tv.fill"
         case .manga: return "book.closed.fill"
+        case .radar: return "antenna.radiowaves.left.and.right"
         case .schedule: return "calendar"
         case .search: return "magnifyingglass"
+        case .downloads: return "arrow.down.circle.fill"
         case .settings: return "gearshape.fill"
         }
     }
@@ -54,7 +58,11 @@ struct RootTabView: View {
     @State private var showSettings = false
     @State private var showOfflineDownloads = false
     @State private var localSync = LocalSyncService.shared
+    @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
+    @State private var bgDownloads = BackgroundDownloadManager.shared
+    @State private var privacyVault = PrivacyVaultManager.shared
     @State private var handoffPlayerContext: AnimePlayerLaunchContext? = nil
+    @State private var resumedReaderContext: ReaderLaunchContext? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -67,15 +75,38 @@ struct RootTabView: View {
                 }
             }
 
-            if let handoff = localSync.incomingHandoff {
-                incomingHandoffBanner(handoff)
-                    .padding(.top, 10)
-                    .padding(.horizontal, 16)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(50)
+            // Layer 4: Global Persistent Banners (Watch Party Host / Device Handoff / LAN Profile Sync / Incognito)
+            VStack(spacing: 8) {
+                if let announcement = localSync.incomingHostAnnouncement {
+                    watchPartyHostBanner(announcement)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if let handoff = localSync.incomingHandoff {
+                    incomingHandoffBanner(handoff)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if let profileSync = localSync.incomingProfileSync {
+                    incomingProfileSyncBanner(profileSync)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
+            .padding(.top, 10)
+            .padding(.horizontal, 16)
+            .zIndex(50)
+
+            // Hidden ⌘K Universal Command Palette Keyboard Trigger
+            Button("") {
+                overlayCoordinator.showCommandPalette = true
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .opacity(0.001)
+            .frame(width: 1, height: 1)
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.84), value: localSync.incomingHandoff)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: localSync.incomingHostAnnouncement)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: localSync.incomingProfileSync)
         .sheet(item: $presentedQuickItem) { item in
             NavigationStack {
                 MediaDetailView(item: item)
@@ -87,13 +118,212 @@ struct RootTabView: View {
             }
         }
         .sheet(isPresented: $showOfflineDownloads) {
-            EpisodeDownloadsManagerSheet()
-                .environmentObject(store)
+            NavigationStack {
+                DownloadsAndCommuteView()
+                    .environmentObject(store)
+            }
+        }
+        .sheet(isPresented: $overlayCoordinator.showCommandPalette) {
+            UniversalCommandPaletteSheet(
+                onSelectMedia: { item in presentedQuickItem = item },
+                onOpenDownloads: {
+                    if KomaLayout.isPad { iPadDestination = .downloads } else { selectedTab = .downloads }
+                },
+                onOpenSettings: { showSettings = true },
+                onOpenScrapbook: { overlayCoordinator.showScrapbook = true },
+                onOpenWatchPartyHub: { overlayCoordinator.showWatchPartyHub = true },
+                onOpenAIConcierge: { overlayCoordinator.showAIConcierge = true },
+                onOpenWrapped: { overlayCoordinator.showWrapped = true },
+                onOpenRoulette: { overlayCoordinator.showRoulette = true },
+                onOpenSceneFinder: { overlayCoordinator.showSceneFinder = true }
+            )
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $overlayCoordinator.showWatchPartyHub) {
+            WatchPartySheet(
+                mediaTitle: overlayCoordinator.minimizedSession?.title ?? "Koma Watch Party",
+                episodeNumber: 1,
+                accentColor: store.selectedTheme.accentColor,
+                onBroadcastNow: {},
+                onSendReaction: { _ in }
+            )
+        }
+        .sheet(isPresented: $overlayCoordinator.showScrapbook) {
+            PanelScrapbookView().environmentObject(store)
+        }
+        .sheet(isPresented: $overlayCoordinator.showWrapped) {
+            KomaWrappedView().environmentObject(store)
+        }
+        .sheet(isPresented: $overlayCoordinator.showRoulette) {
+            HapticMoodRouletteSheet { item in
+                presentedQuickItem = item
+            }
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $overlayCoordinator.showSceneFinder) {
+            SceneFinderSheet { item, ep, ts in
+                handoffPlayerContext = AnimePlayerLaunchContext(
+                    item: item,
+                    episodes: [SeanimeEpisode(number: ep, title: nil, image: nil, description: nil)],
+                    initialEpisodeNumber: ep,
+                    initialProvider: "",
+                    initialDub: store.seanimePreferDub,
+                    providers: store.seanimeProviders,
+                    initialStartSeconds: ts
+                )
+            }
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $overlayCoordinator.showAIConcierge) {
+            AITasteConciergeSheet().environmentObject(store)
         }
         .fullScreenCover(item: $handoffPlayerContext) { ctx in
             AnimePlayerView(context: ctx)
                 .environmentObject(store)
         }
+        .fullScreenCover(item: $resumedReaderContext) { ctx in
+            MangaReaderView(context: ctx)
+                .environmentObject(store)
+        }
+    }
+
+    private func watchPartyHostBanner(_ announcement: WatchPartyHostAnnouncement) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.2.wave.2.fill")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(store.selectedTheme.accentGradient, in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("LIVE WATCH PARTY · \(announcement.hostName)")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundStyle(store.selectedTheme.accentColor)
+                Text("\(announcement.title) · Ep. \(announcement.episodeNumber)")
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+
+            Button("Join") {
+                joinWatchPartyAnnouncement(announcement)
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7)
+            .background(store.selectedTheme.accentColor, in: Capsule())
+            .foregroundStyle(.white)
+            .buttonStyle(.plain)
+
+            Button {
+                localSync.incomingHostAnnouncement = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .komaLiquidGlass(.elevatedCard, tint: store.selectedTheme.accentColor)
+    }
+
+    private func incomingProfileSyncBanner(_ sync: LANProfileSyncPayload) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "ipad.and.iphone")
+                .font(.headline)
+                .foregroundStyle(.mint)
+                .frame(width: 36, height: 36)
+                .background(Color.mint.opacity(0.18), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("LAN Profile Sync from \(sync.senderName)")
+                    .font(.caption.weight(.bold))
+                Text("Mirror repos, servers, shelves & progress")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+
+            Button("Apply") {
+                localSync.incomingProfileSync = nil
+                if let raw = Data(base64Encoded: sync.backupDataBase64) {
+                    Task {
+                        try? await KomaUserVaultStore.shared.importBackupData(raw, into: store)
+                        store.showToast("Synced profile from \(sync.senderName)")
+                    }
+                }
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.mint, in: Capsule())
+            .foregroundStyle(.black)
+            .buttonStyle(.plain)
+
+            Button {
+                localSync.incomingProfileSync = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .komaLiquidGlass(.elevatedCard, tint: .mint)
+    }
+
+    private func joinWatchPartyAnnouncement(_ ann: WatchPartyHostAnnouncement) {
+        localSync.incomingHostAnnouncement = nil
+        if let peer = localSync.discoveredPeers.first(where: { $0.name.localizedCaseInsensitiveContains(ann.hostName) }) ?? localSync.discoveredPeers.first {
+            localSync.joinWatchParty(peer: peer, pin: ann.roomPIN)
+        }
+        let targetItem = store.library.first(where: { $0.anilistId == ann.anilistId }) ?? MediaItem(
+            id: ann.anilistId.map { "al-\($0)" } ?? "party-\(ann.id)",
+            source: .anilist,
+            category: .anime,
+            anilistId: ann.anilistId,
+            traktId: nil,
+            tmdbId: nil,
+            title: ann.title,
+            subtitle: nil,
+            synopsis: "",
+            coverURL: nil,
+            bannerURL: nil,
+            accentHex: nil,
+            status: .current,
+            progress: ann.episodeNumber,
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: "TV",
+            countryOfOrigin: "JP",
+            genres: [],
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: []
+        )
+        let directMod = ann.providerId.flatMap { store.directRepos.module(byId: $0) }
+        handoffPlayerContext = AnimePlayerLaunchContext(
+            item: targetItem,
+            episodes: [SeanimeEpisode(number: ann.episodeNumber, title: nil, image: nil, description: nil)],
+            initialEpisodeNumber: ann.episodeNumber,
+            initialProvider: ann.providerId ?? "",
+            initialDub: ann.isDub,
+            providers: store.seanimeProviders,
+            directModule: directMod,
+            initialStartSeconds: ann.timestampSeconds,
+            handoffStreamURL: ann.streamURL
+        )
     }
 
     private func incomingHandoffBanner(_ payload: DeviceHandoffPayload) -> some View {
@@ -223,45 +453,180 @@ struct RootTabView: View {
         }
     }
 
-    // MARK: - iPhone Shell (Unchanged)
+    // MARK: - iPhone Shell (Independent Per-Tab Stacks + Layer 4 Mini-Player & Quick-Jump Bar)
     private var iPhoneShell: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                switch selectedTab {
-                case .home:
-                    HomeView(showSettings: $showSettings)
-                case .anime:
-                    AnimeHubView(showSettings: $showSettings)
-                case .manga:
-                    MangaHubView(showSettings: $showSettings)
-                case .schedule:
-                    ScheduleView(showSettings: $showSettings)
-                case .search:
-                    SearchView(showSettings: $showSettings)
+            ZStack {
+                HomeView(showSettings: $showSettings)
+                    .opacity(selectedTab == .home ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .home)
+
+                LibraryView(showSettings: $showSettings)
+                    .opacity(selectedTab == .library ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .library)
+
+                NavigationStack {
+                    DubSequelRadarView()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                globalHeaderUtilityCluster
+                            }
+                        }
                 }
+                .opacity(selectedTab == .radar ? 1 : 0)
+                .allowsHitTesting(selectedTab == .radar)
+
+                SearchView(showSettings: $showSettings)
+                    .opacity(selectedTab == .search ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .search)
+
+                NavigationStack {
+                    DownloadsAndCommuteView()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                globalHeaderUtilityCluster
+                            }
+                        }
+                }
+                .opacity(selectedTab == .downloads ? 1 : 0)
+                .allowsHitTesting(selectedTab == .downloads)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) {
-                if store.isEffectivelyOffline {
-                    offlineModeBanner
-                        .padding(.top, 6)
-                        .padding(.horizontal, 16)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                } else if store.sourceMode.allowsLocalServers && !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
-                    tailscaleOfflineBanner
-                        .padding(.top, 6)
-                        .padding(.horizontal, 16)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                VStack(spacing: 6) {
+                    if privacyVault.incognitoMode {
+                        HStack(spacing: 6) {
+                            Image(systemName: "eyeglasses")
+                            Text("Incognito Mode Active")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .komaLiquidGlass(.floatingPill, tint: .indigo)
+                    }
+
+                    if store.isEffectivelyOffline {
+                        offlineModeBanner
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    } else if store.sourceMode.allowsLocalServers && !store.unreachableServers.isEmpty && !store.offlineBannerDismissed {
+                        tailscaleOfflineBanner
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .padding(.top, 6)
             }
             .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.unreachableServers)
             .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.offlineBannerDismissed)
 
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
+                if bgDownloads.activeCount > 0 {
+                    BackgroundDownloadActivityPill(
+                        activeCount: bgDownloads.activeCount,
+                        speedMBps: bgDownloads.activeAggregateSpeedMBps,
+                        accentColor: store.selectedTheme.accentColor
+                    ) {
+                        selectedTab = .downloads
+                    }
+                }
+
+                if let minimized = overlayCoordinator.minimizedSession {
+                    MinimizedMediaFloatingBar(
+                        session: minimized,
+                        accentColor: store.selectedTheme.accentColor,
+                        onResume: {
+                            overlayCoordinator.clearMinimized()
+                            if let aCtx = minimized.animeContext {
+                                handoffPlayerContext = aCtx
+                            } else if let mCtx = minimized.mangaContext {
+                                resumedReaderContext = mCtx
+                            }
+                        },
+                        onDismiss: {
+                            overlayCoordinator.clearMinimized()
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        overlayCoordinator.showCommandPalette = true
+                    } label: {
+                        Label("Quick Jump", systemImage: "command")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .komaLiquidGlass(.floatingPill, tint: store.selectedTheme.accentColor)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        overlayCoordinator.showWatchPartyHub = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "person.2.wave.2.fill")
+                                    .font(.caption2.weight(.bold))
+                                if localSync.hasLiveNearbyHost {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 6, height: 6)
+                                        .offset(x: 2, y: -2)
+                                }
+                            }
+                            Text("Party")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .komaLiquidGlass(.floatingPill, tint: localSync.hasLiveNearbyHost ? .green : nil)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        overlayCoordinator.showAIConcierge = true
+                    } label: {
+                        Label("AI", systemImage: "sparkles")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .komaLiquidGlass(.floatingPill, tint: .purple)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 floatingStatusPills(showQuickTrack: true)
                 floatingGlassTabBar
             }
             .padding(.bottom, 6)
+        }
+    }
+
+    private var globalHeaderUtilityCluster: some View {
+        HStack(spacing: 10) {
+            Button {
+                overlayCoordinator.showWatchPartyHub = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "person.2.wave.2.fill")
+                    if localSync.hasLiveNearbyHost {
+                        Circle().fill(Color.green).frame(width: 7, height: 7).offset(x: 2, y: -2)
+                    }
+                }
+            }
+            Button {
+                overlayCoordinator.showCommandPalette = true
+            } label: {
+                Image(systemName: "command")
+            }
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+            }
         }
     }
 
@@ -371,10 +736,18 @@ struct RootTabView: View {
                 AnimeHubView(showSettings: $showSettings)
             case .manga:
                 MangaHubView(showSettings: $showSettings)
+            case .radar:
+                NavigationStack {
+                    DubSequelRadarView()
+                }
             case .schedule:
                 ScheduleView(showSettings: $showSettings)
             case .search:
                 SearchView(showSettings: $showSettings)
+            case .downloads:
+                NavigationStack {
+                    DownloadsAndCommuteView()
+                }
             case .settings:
                 NavigationStack {
                     SettingsView()

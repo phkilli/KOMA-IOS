@@ -76,6 +76,27 @@ struct MangaReaderView: View {
     @State private var activeBubbleOCR: BubbleOCRResult? = nil
     @State private var showHandoffSheet = false
 
+    // v2.0.0 Reader Powerhouse (Metal Shaders, ARKit Gaze Scroll, Cover Shift, Tap Zones, Scrapbook, AI Lore)
+    @AppStorage("koma_manga_shader_mode") private var mangaShaderRaw: String = KomaMangaShaderMode.off.rawValue
+    @AppStorage("koma_manga_auto_trim") private var autoTrimBorders: Bool = false
+    @AppStorage("koma_manga_tap_zone") private var tapZoneRaw: String = MangaTapZonePreset.standard.rawValue
+    @AppStorage("koma_manga_gaze_scroll") private var gazeScrollEnabled: Bool = false
+    @State private var coverOffsetShiftEnabled: Bool = false
+    @State private var processedPageImages: [Int: UIImage] = [:]
+    @State private var gazeController = GazeScrollController()
+    @State private var showLoreSheet = false
+
+    private var activeMangaShaderMode: KomaMangaShaderMode {
+        KomaMangaShaderMode(rawValue: mangaShaderRaw) ?? .off
+    }
+
+    private func displayedImage(for pageIndex: Int) -> UIImage? {
+        if activeMangaShaderMode == .off && !autoTrimBorders {
+            return pageImages[pageIndex]
+        }
+        return processedPageImages[pageIndex] ?? pageImages[pageIndex]
+    }
+
     private var selectedAirPodsMode: AirPodsControlMode {
         AirPodsControlMode(rawValue: airPodsModeRaw) ?? .off
     }
@@ -315,14 +336,35 @@ struct MangaReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             noteReaderInteraction()
             configureAirPodsController()
+            configureGazeScrollIfNeeded()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             isAutoScrolling = false
             airPodsController.deactivate()
+            gazeController.stop()
             saveCurrentReadingProgress()
             store.watchTime.flushNow()
             store.scheduleCloudSyncPush()
+        }
+        .onChange(of: gazeScrollEnabled) { _, _ in
+            configureGazeScrollIfNeeded()
+        }
+        .onChange(of: mangaShaderRaw) { _, _ in
+            processedPageImages.removeAll()
+            reprocessVisiblePages()
+        }
+        .onChange(of: autoTrimBorders) { _, _ in
+            processedPageImages.removeAll()
+            reprocessVisiblePages()
+        }
+        .sheet(isPresented: $showLoreSheet) {
+            SpoilerSafeLoreCompanionSheet(
+                title: context.item.title,
+                isManga: true,
+                currentUnitNumber: Int(floor(activeChapter?.chapterNumber ?? Double(currentChapterIndex + 1))),
+                accentColor: store.selectedTheme.accentColor
+            )
         }
         .onChange(of: airPodsModeRaw) { _, _ in
             configureAirPodsController()
@@ -423,6 +465,10 @@ struct MangaReaderView: View {
     private func buildPageSpreads() -> [[Int]] {
         var spreads: [[Int]] = []
         var i = 0
+        if coverOffsetShiftEnabled && pageCount > 1 && !isWideSpreadPage(0) {
+            spreads.append([0])
+            i = 1
+        }
         while i < pageCount {
             if isWideSpreadPage(i) || i + 1 >= pageCount || isWideSpreadPage(i + 1) {
                 spreads.append([i])
@@ -554,7 +600,7 @@ struct MangaReaderView: View {
             TabView(selection: $currentPage) {
                 ForEach(0..<pageCount, id: \.self) { index in
                     ReaderZoomablePage(
-                        image: pageImages[index],
+                        image: displayedImage(for: index),
                         isFailed: failedPages.contains(index),
                         pageNumber: index + 1,
                         guidedPanelRect: (guidedViewEnabled && index == currentPage)
@@ -596,6 +642,7 @@ struct MangaReaderView: View {
                     .onAppear {
                         ensurePageLoaded(index: index)
                         prefetchAround(index: index)
+                        processPageShaderIfNeeded(index: index)
                         if guidedViewEnabled {
                             Task { await ensurePanelsDetected(for: index) }
                         }
@@ -610,7 +657,7 @@ struct MangaReaderView: View {
 
     @ViewBuilder
     private func webtoonPageView(index: Int) -> some View {
-        if let image = pageImages[index] {
+        if let image = displayedImage(for: index) {
             GeometryReader { cellGeo in
                 let displayWidth = min(cellGeo.size.width, horizontalSizeClass == .regular ? 820 : cellGeo.size.width)
                 let aspect = max(image.size.height / max(image.size.width, 1), 0.1)
@@ -764,22 +811,30 @@ struct MangaReaderView: View {
 
                 Spacer()
 
-                // Vision Smart Guided View Toggle
-                if readerMode != .webtoon {
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            guidedViewEnabled.toggle()
-                        }
-                    } label: {
-                        Image(systemName: guidedViewEnabled ? "viewfinder.circle.fill" : "viewfinder")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                            .background(guidedViewEnabled ? store.selectedTheme.accentColor.opacity(0.65) : Color.clear, in: Circle())
-                            .background(.ultraThinMaterial, in: Circle())
-                            .foregroundStyle(.white)
-                    }
-                    .accessibilityLabel("Guided Panel View")
+                // ARKit Gaze Active Status Dot
+                if gazeController.isRunning {
+                    Circle()
+                        .fill(gazeController.isAttentive ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
                 }
+
+                // Guaranteed Vision Smart Guided View Toggle (Visible in BOTH Paged & Vertical Modes!)
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        if readerMode == .webtoon && !guidedViewEnabled {
+                            readerMode = .pagedLTR
+                        }
+                        guidedViewEnabled.toggle()
+                    }
+                } label: {
+                    Image(systemName: guidedViewEnabled ? "viewfinder.circle.fill" : "viewfinder")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 34, height: 34)
+                        .background(guidedViewEnabled ? store.selectedTheme.accentColor.opacity(0.65) : Color.clear, in: Circle())
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .accessibilityLabel("Guided Panel View")
 
                 // Offline Tap-to-Translate Toggle
                 Button {
@@ -792,7 +847,7 @@ struct MangaReaderView: View {
                 } label: {
                     Image(systemName: "character.bubble.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                         .background(translateModeEnabled ? store.selectedTheme.accentColor.opacity(0.65) : Color.clear, in: Circle())
                         .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
@@ -805,7 +860,7 @@ struct MangaReaderView: View {
                 } label: {
                     Image(systemName: "iphone.and.arrow.forward")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                         .background(.ultraThinMaterial, in: Circle())
                         .foregroundStyle(.white)
                 }
@@ -870,6 +925,54 @@ struct MangaReaderView: View {
                                 systemImage: dualPageSpreadEnabled ? "checkmark" : "rectangle.split.2x1"
                             )
                         }
+                        Button {
+                            coverOffsetShiftEnabled.toggle()
+                        } label: {
+                            Label(
+                                "Cover-Page Offset Shift",
+                                systemImage: coverOffsetShiftEnabled ? "checkmark" : "arrow.left.arrow.right"
+                            )
+                        }
+                    }
+                    Divider()
+                    Menu {
+                        ForEach(KomaMangaShaderMode.allCases) { mode in
+                            Button {
+                                mangaShaderRaw = mode.rawValue
+                            } label: {
+                                Label(mode.rawValue, systemImage: activeMangaShaderMode == mode ? "checkmark" : mode.icon)
+                            }
+                        }
+                        Divider()
+                        Button {
+                            autoTrimBorders.toggle()
+                        } label: {
+                            Label("Auto-Trim White Borders", systemImage: autoTrimBorders ? "checkmark" : "crop")
+                        }
+                    } label: {
+                        Label("Metal Manga Shaders", systemImage: "moon.stars.fill")
+                    }
+                    if GazeScrollController.isSupportedOnDevice {
+                        Button {
+                            gazeScrollEnabled.toggle()
+                        } label: {
+                            Label("ARKit Gaze Scroll", systemImage: gazeScrollEnabled ? "checkmark" : "eye")
+                        }
+                    }
+                    Button {
+                        clipCurrentPageToScrapbook()
+                    } label: {
+                        Label("Clip Page to Scrapbook", systemImage: "scissors")
+                    }
+                    Button {
+                        showLoreSheet = true
+                    } label: {
+                        Label("Spoiler-Safe AI Lore", systemImage: "sparkles")
+                    }
+                    Button {
+                        minimizeToNowReadingBar()
+                    } label: {
+                        Label("Minimize to Now-Reading Bar", systemImage: "chevron.down.circle")
                     }
                     Divider()
                     Button {
@@ -1108,6 +1211,90 @@ struct MangaReaderView: View {
                 }
             }
         }
+    }
+
+    private func configureGazeScrollIfNeeded() {
+        guard GazeScrollController.isSupportedOnDevice else { return }
+        if gazeScrollEnabled {
+            gazeController.onAttentionChanged = { attentive in
+                guard readerMode == .webtoon else { return }
+                if !attentive && isAutoScrolling {
+                    isAutoScrolling = false
+                    autoScrollPausedByDrag = true
+                } else if attentive && autoScrollPausedByDrag {
+                    autoScrollPausedByDrag = false
+                    isAutoScrolling = true
+                }
+            }
+            gazeController.onSpeedNudge = { delta in
+                autoScrollSpeed = min(max(autoScrollSpeed + delta, 0.25), 4.0)
+            }
+            gazeController.start()
+        } else {
+            gazeController.stop()
+        }
+    }
+
+    private func processPageShaderIfNeeded(index: Int) {
+        guard (activeMangaShaderMode != .off || autoTrimBorders),
+              processedPageImages[index] == nil,
+              let rawImg = pageImages[index] else { return }
+        let mode = activeMangaShaderMode
+        let trim = autoTrimBorders
+        let chId = activeChapter?.id ?? currentChapterIndex
+        Task {
+            let processed = await MangaMetalShaderEngine.shared.process(
+                image: rawImg,
+                cacheKey: "\(chId)-\(index)",
+                mode: mode,
+                autoTrimBorders: trim
+            )
+            processedPageImages[index] = processed
+        }
+    }
+
+    private func reprocessVisiblePages() {
+        for idx in max(0, currentPage - 1)...min(max(0, pageCount - 1), currentPage + 2) {
+            processPageShaderIfNeeded(index: idx)
+        }
+    }
+
+    private func clipCurrentPageToScrapbook() {
+        guard let img = displayedImage(for: currentPage) else {
+            store.showToast("Page not loaded yet")
+            return
+        }
+        let chLabel = activeChapter?.formattedChapterNumber ?? "\(currentChapterIndex + 1)"
+        if KomaUserVaultStore.shared.saveClip(
+            image: img,
+            title: context.item.title,
+            chapterLabel: chLabel,
+            pageNumber: currentPage + 1
+        ) != nil {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            store.showToast("Clipped p.\(currentPage + 1) to Panel Scrapbook")
+        }
+    }
+
+    private func minimizeToNowReadingBar() {
+        saveCurrentReadingProgress()
+        var ctx = context
+        ctx = ReaderLaunchContext(
+            item: context.item,
+            chapters: context.chapters,
+            initialIndex: currentChapterIndex,
+            initialPageIndex: currentPage,
+            directModule: context.directModule,
+            directChapters: context.directChapters,
+            directMangaId: context.directMangaId
+        )
+        GlobalOverlayCoordinator.shared.minimizeManga(
+            item: context.item,
+            chapterLabel: activeChapter?.formattedChapterNumber ?? "\(currentChapterIndex + 1)",
+            pageNumber: currentPage + 1,
+            context: ctx
+        )
+        dismiss()
     }
 
     // MARK: - AirPods & Loading

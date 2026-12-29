@@ -97,16 +97,19 @@ final class ImageCacheManager: @unchecked Sendable {
         }.value
     }
 
-    func formattedCacheSize() -> String {
+    func currentDiskCacheBytes() -> Int64 {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return "0 MB"
+            return 0
         }
-        let bytes = urls.reduce(Int64(0)) { sum, url in
+        return urls.reduce(Int64(0)) { sum, url in
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             return sum + Int64(size)
         }
-        let mb = Double(bytes) / (1024.0 * 1024.0)
+    }
+
+    func formattedCacheSize() -> String {
+        let mb = Double(currentDiskCacheBytes()) / (1024.0 * 1024.0)
         return String(format: "%.1f MB", mb)
     }
 
