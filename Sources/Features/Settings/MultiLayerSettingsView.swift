@@ -403,9 +403,8 @@ private struct SourcesAndHealthInspectorPage: View {
         if store.suwayomiConfig.isConfigured {
             targets.append(("Suwayomi Server", store.suwayomiServerURL))
         }
-        if let bridgeBase = pcBridge.activeBaseURL {
-            targets.append(("Koma PC Aniyomi Bridge", "\(bridgeBase)/api/v1/health"))
-        }
+        let hasConfiguredPCBridge = !pcBridge.manualBridgeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || pcBridge.resolvedBridgeBaseURL != nil
         if !flareSolverrURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             targets.append(("FlareSolverr", flareSolverrURL))
         }
@@ -416,8 +415,9 @@ private struct SourcesAndHealthInspectorPage: View {
             targets.append(("Repo: \(repo.name)", repo.url))
         }
 
+        let totalChecks = targets.count + (hasConfiguredPCBridge ? 1 : 0)
         var collected: [EndpointHealthResult] = []
-        var logLines: [String] = ["[Health Inspector] Running \(targets.count) checks..."]
+        var logLines: [String] = ["[Health Inspector] Running \(totalChecks) checks..."]
 
         for (name, rawURL) in targets {
             let start = Date()
@@ -439,6 +439,36 @@ private struct SourcesAndHealthInspectorPage: View {
                 let ms = Int((Date().timeIntervalSince(start) * 1000).rounded())
                 collected.append(EndpointHealthResult(name: name, url: rawURL, status: .down, latencyMs: ms, httpCode: nil, detail: error.localizedDescription))
                 logLines.append("✗ \(name): \(error.localizedDescription) (\(ms)ms)")
+            }
+        }
+
+        if hasConfiguredPCBridge {
+            let bridgeHealth = await pcBridge.checkHealth()
+            let normalizedHealthURL = pcBridge.endpointURL(path: "/api/v1/health")?.absoluteString
+                ?? pcBridge.activeBaseURL
+                ?? pcBridge.manualBridgeURL
+            let status: HealthStatus
+            if bridgeHealth.ok {
+                status = bridgeHealth.latencyMs < 1200 ? .healthy : .warning
+            } else if let code = bridgeHealth.httpCode, (400...499).contains(code) {
+                status = .warning
+            } else {
+                status = .down
+            }
+            collected.append(
+                EndpointHealthResult(
+                    name: "Koma PC Aniyomi Bridge",
+                    url: normalizedHealthURL,
+                    status: status,
+                    latencyMs: bridgeHealth.latencyMs,
+                    httpCode: bridgeHealth.httpCode,
+                    detail: bridgeHealth.detail
+                )
+            )
+            if bridgeHealth.ok {
+                logLines.append("✓ Koma PC Aniyomi Bridge: HTTP \(bridgeHealth.httpCode ?? 200) in \(bridgeHealth.latencyMs)ms (\(normalizedHealthURL))")
+            } else {
+                logLines.append("✗ Koma PC Aniyomi Bridge: \(bridgeHealth.detail) (\(bridgeHealth.latencyMs)ms)")
             }
         }
 

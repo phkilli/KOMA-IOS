@@ -52,7 +52,6 @@ targets:
               - koma
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
         UIBackgroundModes:
           - fetch
           - audio

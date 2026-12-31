@@ -61,6 +61,7 @@ struct PCBridgePage: Codable, Identifiable, Hashable, Sendable {
 @Observable
 final class KomaPCBridgeService {
     static let shared = KomaPCBridgeService()
+    static let defaultBridgePort: Int = 45821
 
     var manualBridgeURL: String {
         didSet { UserDefaults.standard.set(manualBridgeURL, forKey: "koma_pc_bridge_manual_url") }
@@ -87,15 +88,65 @@ final class KomaPCBridgeService {
         self.bridgePIN = KeychainHelper.read(for: "koma_pc_bridge_pin") ?? ""
     }
 
+    /// Normalizes a user-entered or discovered PC Bridge address into a valid base URL string
+    /// (trims whitespace, prepends `http://` if no scheme is present, appends the default port
+    /// when none is specified for `http`, and strips trailing slashes).
+    nonisolated static func normalizeBaseURL(_ raw: String, defaultPort: Int = defaultBridgePort) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lowered = trimmed.lowercased()
+        let withScheme: String
+        if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") {
+            withScheme = trimmed
+        } else {
+            withScheme = "http://\(trimmed)"
+        }
+
+        guard var comps = URLComponents(string: withScheme),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host,
+              !host.isEmpty else {
+            return nil
+        }
+
+        comps.scheme = scheme
+        if comps.port == nil && scheme == "http" {
+            comps.port = defaultPort
+        }
+
+        let cleanedPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        comps.path = cleanedPath.isEmpty ? "" : "/\(cleanedPath)"
+        comps.query = nil
+        comps.fragment = nil
+
+        guard let normalized = comps.url?.absoluteString else { return nil }
+        return normalized.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
     var activeBaseURL: String? {
-        let manual = manualBridgeURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !manual.isEmpty { return manual }
-        return resolvedBridgeBaseURL
+        if let manual = Self.normalizeBaseURL(manualBridgeURL) {
+            return manual
+        }
+        if let resolved = resolvedBridgeBaseURL {
+            return Self.normalizeBaseURL(resolved)
+        }
+        return nil
     }
 
     var isConfiguredOrDiscovered: Bool {
         activeBaseURL != nil
+    }
+
+    func endpointURL(path: String, queryItems: [URLQueryItem]? = nil) -> URL? {
+        guard let base = activeBaseURL else { return nil }
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard var comps = URLComponents(string: "\(base)\(cleanPath)") else { return nil }
+        if let queryItems, !queryItems.isEmpty {
+            comps.queryItems = queryItems
+        }
+        return comps.url
     }
 
     func handleDiscoveredBridgePeers(_ peers: [DiscoveredSyncPeer]) {
@@ -165,8 +216,8 @@ final class KomaPCBridgeService {
     }
 
     func checkHealth() async -> (ok: Bool, latencyMs: Int, httpCode: Int?, detail: String) {
-        guard let base = activeBaseURL, let url = URL(string: "\(base)/api/v1/health") else {
-            return (false, 0, nil, "No PC Bridge URL discovered or configured")
+        guard let base = activeBaseURL, let url = endpointURL(path: "/api/v1/health") else {
+            return (false, 0, nil, "Invalid or unconfigured PC Bridge URL")
         }
         let start = Date()
         var req = makeRequest(url: url)
@@ -189,71 +240,80 @@ final class KomaPCBridgeService {
     }
 
     func search(sourceId: String, query: String, page: Int = 1) async throws -> [PCBridgeMediaItem] {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/search")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "query", value: query),
-            URLQueryItem(name: "page", value: String(page))
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/search",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "query", value: query),
+                URLQueryItem(name: "page", value: String(page))
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
     func fetchDetails(sourceId: String, url mediaURL: String) async throws -> PCBridgeMediaDetail {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/details")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "url", value: mediaURL)
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/details",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "url", value: mediaURL)
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
     func fetchEpisodes(sourceId: String, url mediaURL: String) async throws -> [PCBridgeEpisode] {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/episodes")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "url", value: mediaURL)
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/episodes",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "url", value: mediaURL)
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
     func fetchVideos(sourceId: String, url episodeURL: String) async throws -> [PCBridgeVideo] {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/videos")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "url", value: episodeURL)
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/videos",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "url", value: episodeURL)
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
     func fetchChapters(sourceId: String, url mediaURL: String) async throws -> [PCBridgeChapter] {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/chapters")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "url", value: mediaURL)
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/chapters",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "url", value: mediaURL)
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
     func fetchPages(sourceId: String, url chapterURL: String) async throws -> [PCBridgePage] {
-        let base = try requireBaseURL()
-        var comps = URLComponents(string: "\(base)/api/v1/pages")!
-        comps.queryItems = [
-            URLQueryItem(name: "sourceId", value: sourceId),
-            URLQueryItem(name: "url", value: chapterURL)
-        ]
-        return try await performJSON(url: comps.url!)
+        let url = try requireEndpointURL(
+            path: "/api/v1/pages",
+            queryItems: [
+                URLQueryItem(name: "sourceId", value: sourceId),
+                URLQueryItem(name: "url", value: chapterURL)
+            ]
+        )
+        return try await performJSON(url: url)
     }
 
-    private func requireBaseURL() throws -> String {
-        guard let base = activeBaseURL else {
+    private func requireEndpointURL(path: String, queryItems: [URLQueryItem]? = nil) throws -> URL {
+        guard activeBaseURL != nil else {
             throw URLError(.cannotFindHost)
         }
-        return base
+        guard let url = endpointURL(path: path, queryItems: queryItems) else {
+            throw URLError(.badURL)
+        }
+        return url
     }
 
     private func makeRequest(url: URL) -> URLRequest {
@@ -267,8 +327,7 @@ final class KomaPCBridgeService {
     }
 
     private func getJSON<T: Decodable>(path: String) async throws -> T {
-        let base = try requireBaseURL()
-        guard let url = URL(string: "\(base)\(path)") else { throw URLError(.badURL) }
+        let url = try requireEndpointURL(path: path)
         return try await performJSON(url: url)
     }
 
