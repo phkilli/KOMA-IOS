@@ -313,7 +313,7 @@ struct MangaReaderView: View {
             }
         }
         .statusBarHidden(!showHUD)
-        .komaUndoBanner()
+        .komaUndoBanner(placement: .playerTop, topOffset: showHUD ? 62 : 14)
         .focusable()
         .onKeyPress(.rightArrow) {
             noteReaderInteraction()

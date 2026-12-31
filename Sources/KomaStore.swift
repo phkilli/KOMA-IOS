@@ -142,6 +142,7 @@ final class KomaStore: ObservableObject {
     @Published var isRetryingServers = false
     private var isSwitchingProfile = false
     private var cloudPushTask: Task<Void, Never>?
+    private var undoDismissTask: Task<Void, Never>?
     private var lastAutoPullAt: Date = .distantPast
 
     // Cross-Device GitHub Gist Sync
@@ -1191,15 +1192,25 @@ final class KomaStore: ObservableObject {
         }
     }
 
+    func dismissUndoBanner() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        withAnimation(.easeOut(duration: 0.2)) {
+            undoSnapshot = nil
+        }
+    }
+
     private func presentUndoBanner(_ snapshot: UndoSnapshot) {
+        undoDismissTask?.cancel()
         withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
             undoSnapshot = snapshot
         }
         let targetId = snapshot.id
-        Task {
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+        undoDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 3_800_000_000)
+            guard !Task.isCancelled else { return }
             if undoSnapshot?.id == targetId {
-                withAnimation(.easeOut) {
+                withAnimation(.easeOut(duration: 0.22)) {
                     undoSnapshot = nil
                 }
             }

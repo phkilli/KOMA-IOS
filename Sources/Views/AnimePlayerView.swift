@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import Combine
 import MediaPlayer
 import UIKit
 
@@ -159,6 +160,16 @@ struct AnimePlayerView: View {
 
     // Offline Cache, Rolling Pre-Cache & Watch Time Tracking
     @State private var isPlayingOfflineCache = false
+    @State private var activeOfflineRecord: CachedEpisodeRecord? = nil
+    @State private var activeHLSServerPort: UInt16 = 0
+    @State private var activeHLSServerGeneration: UInt64 = 0
+    @State private var savedLockScreenCMTime: CMTime? = nil
+    @State private var savedLockScreenWasPlaying: Bool = false
+    @State private var didCaptureLockScreenState: Bool = false
+    @State private var isRecoveringOfflineHLS: Bool = false
+    @State private var didAttemptAutoHLSServerRetry: Bool = false
+    @State private var pendingExactRecoveryCMTime: CMTime? = nil
+    @State private var pendingRecoveryShouldPlay: Bool = true
     @State private var didTriggerRollingPreCache = false
     @State private var didTriggerPostWatchCleanup = false
     @State private var cleanupPrompt: PendingCacheCleanupPrompt? = nil
@@ -851,7 +862,10 @@ struct AnimePlayerView: View {
             }
         }
         .statusBarHidden(!showHUD || isScreenLocked)
-        .komaUndoBanner()
+        .komaUndoBanner(
+            placement: .playerTop,
+            topOffset: (showHUD && !isScreenLocked && !showPostSeriesWatchNext) ? 62 : 14
+        )
         .environment(\.colorScheme, .dark)
         .focusable()
         .onKeyPress(.space) {
@@ -918,9 +932,24 @@ struct AnimePlayerView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
                 endSpeedBoostIfNeeded()
                 lastWatchTickWallClock = nil
+                captureOfflinePlaybackStateForSuspend()
                 persistCurrentWatchPosition(force: true)
                 store.watchTime.flushNow()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            captureOfflinePlaybackStateForSuspend()
+            persistCurrentWatchPosition(force: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            captureOfflinePlaybackStateForSuspend()
+            persistCurrentWatchPosition(force: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { await recoverOfflineHLSPlaybackOnForegroundIfNeeded() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await recoverOfflineHLSPlaybackOnForegroundIfNeeded() }
         }
         .task(id: loadTriggerKey) {
             await loadSources()
@@ -2044,7 +2073,7 @@ struct AnimePlayerView: View {
 
             HStack(spacing: 12) {
                 Button("Retry") {
-                    Task { await loadSources() }
+                    Task { await retryPlaybackFromErrorOverlay() }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(accentColor)
@@ -2099,7 +2128,11 @@ struct AnimePlayerView: View {
         }
     }
 
-    private func loadSources(skipOfflineCache: Bool = false) async {
+    private func loadSources(
+        skipOfflineCache: Bool = false,
+        forceHLSServerRestart: Bool = false,
+        overrideResumeSeconds: Double? = nil
+    ) async {
         cleanupPlayer()
         store.episodeCache.flushDeferredAutoDeletes()
         isLoading = true
@@ -2109,6 +2142,9 @@ struct AnimePlayerView: View {
         upNextDismissed = false
         showPostSeriesWatchNext = false
         isPlayingOfflineCache = false
+        activeOfflineRecord = nil
+        pendingExactRecoveryCMTime = nil
+        didAttemptAutoHLSServerRetry = forceHLSServerRestart
         didTriggerRollingPreCache = false
         didTriggerPostWatchCleanup = false
         cleanupPrompt = nil
@@ -2134,7 +2170,7 @@ struct AnimePlayerView: View {
             sources = [handoffSource]
             activeAudioIsDub = isDub
             isLoading = false
-            selectSource(handoffSource)
+            selectSource(handoffSource, preserveTime: overrideResumeSeconds)
             return
         }
 
@@ -2144,9 +2180,18 @@ struct AnimePlayerView: View {
             anilistId: activeItem.anilistId,
             episodeNumber: currentEpisodeNumber,
             preferredDub: isDub,
-            allowFallbackAudio: true
+            allowFallbackAudio: true,
+            forceServerRestart: forceHLSServerRestart
         ) {
             isPlayingOfflineCache = true
+            activeOfflineRecord = offline.record
+            if offline.record.isHLS {
+                activeHLSServerPort = LocalHLSServer.shared.currentPort
+                activeHLSServerGeneration = LocalHLSServer.shared.restartGeneration
+            } else {
+                activeHLSServerPort = 0
+                activeHLSServerGeneration = 0
+            }
             activeAudioIsDub = offline.record.isDub
             isDub = offline.record.isDub
             activeProviderName = offline.record.providerName.isEmpty ? "Offline" : offline.record.providerName
@@ -2176,6 +2221,10 @@ struct AnimePlayerView: View {
             )
             sources = [localSource]
             isLoading = false
+            if let overrideResumeSeconds, overrideResumeSeconds > 0.5 {
+                pendingExactRecoveryCMTime = CMTime(seconds: overrideResumeSeconds, preferredTimescale: 600)
+                pendingRecoveryShouldPlay = true
+            }
             selectSource(localSource)
 
             if !store.isEffectivelyOffline, (activeItem.malId != nil || activeItem.anilistId != nil) {
@@ -2743,7 +2792,25 @@ struct AnimePlayerView: View {
                         }
                     }
                     await applyHLSAudioTrack(to: observedItem, preferDub: activeAudioIsDub)
-                    if let resumeOffset = pendingResumeSeconds {
+                    if let recoveryCM = pendingExactRecoveryCMTime {
+                        let shouldPlayAfterRecovery = pendingRecoveryShouldPlay
+                        pendingExactRecoveryCMTime = nil
+                        pendingResumeSeconds = nil
+                        suppressResumeToastOnce = false
+                        let sec = recoveryCM.seconds
+                        if sec.isFinite && sec > 0.2 && (duration <= 0 || sec < duration) {
+                            _ = await avPlayer.seek(to: recoveryCM, toleranceBefore: .zero, toleranceAfter: .zero)
+                            currentTime = sec
+                        }
+                        if shouldPlayAfterRecovery {
+                            avPlayer.play()
+                            avPlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+                            isPlaying = true
+                        } else {
+                            avPlayer.pause()
+                            isPlaying = false
+                        }
+                    } else if let resumeOffset = pendingResumeSeconds {
                         let skipToast = suppressResumeToastOnce
                         pendingResumeSeconds = nil
                         suppressResumeToastOnce = false
@@ -2771,6 +2838,26 @@ struct AnimePlayerView: View {
                     let reason = primary?.localizedDescription ?? observedItem.error?.localizedDescription ?? "Stream playback failed."
                     let sourceURLDesc = selectedSource?.url ?? "nil"
                     print("[AnimePlayerView] AVPlayerItem failed (offline=\(isPlayingOfflineCache), url=\(sourceURLDesc), domain=\(domain), code=\(code)): \(reason)")
+
+                    if isPlayingOfflineCache, activeOfflineRecord?.isHLS == true {
+                        // If suspended/locked in background, wait for foreground recovery instead of flashing an error.
+                        if scenePhase != .active {
+                            return
+                        }
+                        // One automatic server restart + seamless item recreation before ever surfacing an error.
+                        if !didAttemptAutoHLSServerRetry {
+                            didAttemptAutoHLSServerRetry = true
+                            let savedTime = savedLockScreenCMTime
+                                ?? CMTime(seconds: max(0, currentTime), preferredTimescale: 600)
+                            await reloadCachedHLSItemSeamlessly(
+                                at: savedTime,
+                                autoPlay: true,
+                                forceServerRestart: true
+                            )
+                            return
+                        }
+                    }
+
                     if isPlayingOfflineCache {
                         let isLoopback = sourceURLDesc.hasPrefix("http://127.0.0.1")
                         let prefix = isLoopback ? "Cached HLS local server error" : "Cached file playback error"
@@ -2944,6 +3031,215 @@ struct AnimePlayerView: View {
         player?.pause()
         player = nil
         isPlaying = false
+    }
+
+    // MARK: - Lock-Screen / Background Loopback HLS Recovery & Retry
+
+    private func captureOfflinePlaybackStateForSuspend() {
+        guard isPlayingOfflineCache else { return }
+        let liveCM: CMTime = {
+            if let p = player {
+                let ct = p.currentTime()
+                if ct.seconds.isFinite && ct.seconds > 0.2 {
+                    return ct
+                }
+            }
+            return CMTime(seconds: max(0, currentTime), preferredTimescale: 600)
+        }()
+        let currentlyPlaying = isPlaying || ((player?.rate ?? 0) > 0) || (player?.timeControlStatus == .playing)
+
+        if !didCaptureLockScreenState {
+            didCaptureLockScreenState = true
+            savedLockScreenCMTime = liveCM
+            savedLockScreenWasPlaying = currentlyPlaying
+        } else {
+            if liveCM.seconds.isFinite && liveCM.seconds > (savedLockScreenCMTime?.seconds ?? 0) {
+                savedLockScreenCMTime = liveCM
+            }
+            savedLockScreenWasPlaying = savedLockScreenWasPlaying || currentlyPlaying
+        }
+    }
+
+    private func recoverOfflineHLSPlaybackOnForegroundIfNeeded() async {
+        guard !isRecoveringOfflineHLS else { return }
+        isRecoveringOfflineHLS = true
+        defer { isRecoveringOfflineHLS = false }
+
+        // 1. Unconditionally verify loopback socket health (restarts automatically if iOS suspended/killed it)
+        let verifiedPort: UInt16
+        if let p = try? await LocalHLSServer.shared.ensureRunning(forceRestart: false) {
+            verifiedPort = p
+        } else if let p = try? await LocalHLSServer.shared.ensureRunning(forceRestart: true) {
+            verifiedPort = p
+        } else {
+            verifiedPort = 0
+        }
+        let verifiedGen = LocalHLSServer.shared.restartGeneration
+
+        guard isPlayingOfflineCache,
+              let rec = activeOfflineRecord,
+              rec.isHLS,
+              !showPostSeriesWatchNext else {
+            didCaptureLockScreenState = false
+            return
+        }
+
+        let targetTime: CMTime = savedLockScreenCMTime
+            ?? (currentTime > 0.2 ? CMTime(seconds: currentTime, preferredTimescale: 600) : .zero)
+        let shouldResumePlay = didCaptureLockScreenState ? savedLockScreenWasPlaying : isPlaying
+
+        didCaptureLockScreenState = false
+        savedLockScreenCMTime = nil
+        savedLockScreenWasPlaying = false
+
+        let serverRestartedOrPortChanged = (verifiedPort == 0)
+            || (verifiedPort != activeHLSServerPort)
+            || (verifiedGen != activeHLSServerGeneration)
+
+        let item = player?.currentItem
+        let itemFailedOrMissing = (player == nil)
+            || (item == nil)
+            || (item?.status == .failed)
+            || (item?.error != nil)
+            || (errorMessage != nil)
+        let itemStalled = (item?.isPlaybackBufferEmpty == true && item?.isPlaybackLikelyToKeepUp == false)
+            || (player?.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+
+        if serverRestartedOrPortChanged || itemFailedOrMissing || itemStalled {
+            await reloadCachedHLSItemSeamlessly(
+                at: targetTime,
+                autoPlay: shouldResumePlay,
+                forceServerRestart: verifiedPort == 0
+            )
+            return
+        }
+
+        // Socket stayed alive on the same port — resume if user was playing before lock, then verify it doesn't stall on dead HTTP session.
+        if shouldResumePlay, let activePlayer = player {
+            configureAudioSession()
+            activePlayer.play()
+            activePlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+            isPlaying = true
+
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            if isPlayingOfflineCache,
+               activeOfflineRecord?.id == rec.id,
+               (player?.currentItem?.status == .failed
+                || player?.currentItem?.error != nil
+                || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) {
+                let latestTime = (currentTime > targetTime.seconds)
+                    ? CMTime(seconds: currentTime, preferredTimescale: 600)
+                    : targetTime
+                await reloadCachedHLSItemSeamlessly(
+                    at: latestTime,
+                    autoPlay: true,
+                    forceServerRestart: false
+                )
+            }
+        }
+    }
+
+    private func reloadCachedHLSItemSeamlessly(
+        at targetTime: CMTime,
+        autoPlay: Bool,
+        forceServerRestart: Bool
+    ) async {
+        guard let offline = await store.episodeCache.prepareOfflinePlayback(
+            anilistId: activeItem.anilistId,
+            episodeNumber: currentEpisodeNumber,
+            preferredDub: activeAudioIsDub,
+            allowFallbackAudio: true,
+            forceServerRestart: forceServerRestart
+        ) else {
+            return
+        }
+
+        isPlayingOfflineCache = true
+        activeOfflineRecord = offline.record
+        activeHLSServerPort = LocalHLSServer.shared.currentPort
+        activeHLSServerGeneration = LocalHLSServer.shared.restartGeneration
+        errorMessage = nil
+        isLoading = false
+        isBuffering = true
+
+        let localSource = SeanimeVideoSource(
+            server: offline.record.isPinnedDownload ? "Offline Download" : "Smart Cache",
+            url: offline.playbackURL.absoluteString,
+            quality: offline.record.formattedSize,
+            type: offline.record.isHLS ? "m3u8" : "mp4",
+            headers: nil,
+            subtitles: offline.subtitleTracks
+        )
+        sources = [localSource]
+        selectedSource = localSource
+
+        detachItemObservers()
+        metalEngine.detach()
+
+        configureAudioSession()
+        let asset = AVURLAsset(url: offline.playbackURL)
+        let newItem = AVPlayerItem(asset: asset)
+        newItem.preferredForwardBufferDuration = 120
+        metalEngine.attach(to: newItem)
+
+        pendingExactRecoveryCMTime = targetTime
+        pendingRecoveryShouldPlay = autoPlay
+        pendingResumeSeconds = nil
+        suppressResumeToastOnce = true
+        loadedPlayerEpisodeNumber = currentEpisodeNumber
+
+        if let existingPlayer = player {
+            existingPlayer.automaticallyWaitsToMinimizeStalling = true
+            existingPlayer.replaceCurrentItem(with: newItem)
+            attachObservers(to: existingPlayer, item: newItem)
+            if autoPlay {
+                existingPlayer.play()
+                existingPlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+                isPlaying = true
+            }
+        } else {
+            let newPlayer = AVPlayer(playerItem: newItem)
+            newPlayer.automaticallyWaitsToMinimizeStalling = true
+            attachObservers(to: newPlayer, item: newItem)
+            player = newPlayer
+            if autoPlay {
+                newPlayer.play()
+                newPlayer.rate = isSpeedBoosted ? 2.0 : playbackRate
+                isPlaying = true
+            }
+        }
+    }
+
+    private func retryPlaybackFromErrorOverlay() async {
+        let savedSeconds: Double = {
+            if currentTime.isFinite && currentTime > 0.5 {
+                return currentTime
+            }
+            if let lockSec = savedLockScreenCMTime?.seconds, lockSec.isFinite && lockSec > 0.5 {
+                return lockSec
+            }
+            return store.watchHistory
+                .record(for: activeItem.anilistId)?
+                .resumablePosition(for: currentEpisodeNumber) ?? 0
+        }()
+
+        // Force-restart loopback POSIX server first
+        _ = try? await LocalHLSServer.shared.ensureRunning(forceRestart: true)
+
+        if isPlayingOfflineCache, activeOfflineRecord?.isHLS == true {
+            didAttemptAutoHLSServerRetry = false
+            await reloadCachedHLSItemSeamlessly(
+                at: CMTime(seconds: max(0, savedSeconds), preferredTimescale: 600),
+                autoPlay: true,
+                forceServerRestart: false
+            )
+        } else {
+            await loadSources(
+                skipOfflineCache: false,
+                forceHLSServerRestart: true,
+                overrideResumeSeconds: savedSeconds > 0.5 ? savedSeconds : nil
+            )
+        }
     }
 
     private func togglePlayPause() {
@@ -3513,6 +3809,7 @@ struct AnimePlayerView: View {
     private var postSeriesWatchNextOverlay: some View {
         GeometryReader { geo in
             let isPad = KomaLayout.isPad
+            let isCompactHeader = (horizontalSizeClass == .compact) || (geo.size.width < 580)
             let minColWidth: CGFloat = isPad ? 176 : (geo.size.width > geo.size.height ? 156 : 150)
             let columns = [GridItem(.adaptive(minimum: minColWidth, maximum: 235), spacing: 14)]
 
@@ -3524,58 +3821,17 @@ struct AnimePlayerView: View {
 
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 20) {
-                        // Header Bar
-                        HStack(alignment: .top, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .foregroundStyle(accentColor)
-                                    Text("YOU FINISHED \(activeItem.title.uppercased())")
-                                        .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                        .tracking(0.6)
-                                        .foregroundStyle(accentColor)
-                                        .lineLimit(1)
-                                }
-                                Text("More Like \(activeItem.title)")
-                                    .font(.system(size: isPad ? 28 : 22, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(2)
+                        // Responsive Header Bar (Stacks cleanly into 2 rows in Portrait / Compact width)
+                        if isCompactHeader {
+                            VStack(alignment: .leading, spacing: 12) {
+                                watchNextTitleBlock(isPad: isPad)
+                                watchNextActionButtons(expandFullWidth: true)
                             }
-
-                            Spacer()
-
-                            HStack(spacing: 10) {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.22)) {
-                                        showPostSeriesWatchNext = false
-                                    }
-                                    seekTo(seconds: 0)
-                                    player?.play()
-                                    player?.rate = playbackRate
-                                    isPlaying = true
-                                } label: {
-                                    Label("Replay", systemImage: "arrow.counterclockwise")
-                                        .font(.caption.weight(.bold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
-                                        .background(Color.white.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    persistCurrentWatchPosition(force: true)
-                                    cleanupPlayer()
-                                    dismiss()
-                                } label: {
-                                    Label("Back to Details", systemImage: "xmark")
-                                        .font(.caption.weight(.bold))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
-                                        .background(Color.white.opacity(0.22), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
-                                .buttonStyle(.plain)
+                        } else {
+                            HStack(alignment: .center, spacing: 16) {
+                                watchNextTitleBlock(isPad: isPad)
+                                watchNextActionButtons(expandFullWidth: false)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
 
@@ -3625,6 +3881,79 @@ struct AnimePlayerView: View {
                     .padding(.bottom, 40)
                 }
             }
+        }
+    }
+
+    private func watchNextTitleBlock(isPad: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(accentColor)
+                Text("FINISHED WATCHING")
+                    .font(.system(size: 11, weight: .heavy, design: .rounded))
+                    .tracking(0.7)
+                    .foregroundStyle(accentColor)
+                    .lineLimit(1)
+            }
+            Text("More Like \(activeItem.title)")
+                .font(.system(size: isPad ? 28 : 22, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func watchNextActionButtons(expandFullWidth: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showPostSeriesWatchNext = false
+                }
+                seekTo(seconds: 0)
+                player?.play()
+                player?.rate = playbackRate
+                isPlaying = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.caption.weight(.bold))
+                    Text("Replay")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: expandFullWidth ? .infinity : nil)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                persistCurrentWatchPosition(force: true)
+                cleanupPlayer()
+                dismiss()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                    Text("Back to Details")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: expandFullWidth ? .infinity : nil)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.22), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -3680,12 +4009,18 @@ struct AnimePlayerView: View {
                     Button {
                         startWatchingNewShow(sequel)
                     } label: {
-                        Label("Start Watching E1", systemImage: "play.fill")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(store.selectedTheme.accentGradient, in: Capsule())
-                            .foregroundStyle(.white)
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Start Watching E1")
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(store.selectedTheme.accentGradient, in: Capsule())
+                        .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
 
@@ -3693,12 +4028,18 @@ struct AnimePlayerView: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         store.toggleSaved(sequel)
                     } label: {
-                        Label(isBookmarked ? "Saved" : "Watch Later", systemImage: isBookmarked ? "bookmark.fill" : "bookmark")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                            .foregroundStyle(isBookmarked ? accentColor : .white)
+                        HStack(spacing: 5) {
+                            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                                .font(.caption2.weight(.bold))
+                            Text(isBookmarked ? "Saved" : "Watch Later")
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .foregroundStyle(isBookmarked ? accentColor : .white)
                     }
                     .buttonStyle(.plain)
                 }
@@ -3755,7 +4096,8 @@ struct AnimePlayerView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.white)
                 .lineLimit(2)
-                .frame(height: 32, alignment: .topLeading)
+                .multilineTextAlignment(.leading)
+                .frame(height: 34, alignment: .topLeading)
 
             HStack(spacing: 6) {
                 if let avg = rec.averageScore, avg > 0 {
@@ -3785,6 +4127,7 @@ struct AnimePlayerView: View {
                     Text("Start Watching E1")
                         .font(.caption2.weight(.bold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import Observation
@@ -104,227 +105,401 @@ enum EpisodeCacheError: LocalizedError {
     }
 }
 
-// MARK: - Lightweight Localhost HTTP Server for Offline HLS & Media (NWListener)
+// MARK: - Retained Singleton POSIX IPv4 Loopback HTTP Server for Offline HLS & Media
 
-private final class LocalVideoLoopbackServer: @unchecked Sendable {
-    private let autoCacheRoot: URL
-    private let downloadsRoot: URL
-    private let queue = DispatchQueue(label: "com.koma.video.loopback", qos: .userInitiated)
-    private var listener: NWListener?
-    private var port: UInt16 = 0
-    private var isReady: Bool = false
-    private var isStarting: Bool = false
-    private var readyWaiters: [CheckedContinuation<UInt16?, Never>] = []
+enum LocalHLSServerError: LocalizedError {
+    case socketCreationFailed(Int32)
+    case bindFailed(Int32)
+    case listenFailed(Int32)
+    case invalidPort
+    case healthProbeFailed
 
-    init(autoCacheRoot: URL, downloadsRoot: URL) {
+    var errorDescription: String? {
+        switch self {
+        case .socketCreationFailed(let code):
+            return "Failed to create loopback socket (errno \(code))."
+        case .bindFailed(let code):
+            return "Failed to bind 127.0.0.1 loopback socket (errno \(code))."
+        case .listenFailed(let code):
+            return "Failed to listen on 127.0.0.1 loopback socket (errno \(code))."
+        case .invalidPort:
+            return "Loopback socket returned invalid port 0."
+        case .healthProbeFailed:
+            return "Local HLS server failed live loopback health check."
+        }
+    }
+}
+
+final class LocalHLSServer: @unchecked Sendable {
+    static let shared = LocalHLSServer()
+
+    private let controlQueue = DispatchQueue(label: "com.koma.hls.control", qos: .userInitiated)
+    private let acceptQueue = DispatchQueue(label: "com.koma.hls.accept", qos: .userInitiated)
+    private let connectionQueue = DispatchQueue(label: "com.koma.hls.connection", qos: .userInitiated, attributes: .concurrent)
+
+    private let stateLock = NSLock()
+    private var autoCacheRoot: URL
+    private var downloadsRoot: URL
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var boundPort: UInt16 = 0
+    private var preferredPortHint: UInt16 = 0
+    private var generationCounter: UInt64 = 0
+
+    private init() {
+        let fm = FileManager.default
+        let cachesBase = (try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+            ?? fm.temporaryDirectory
+        let appSupportBase = (try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+            ?? fm.temporaryDirectory
+
+        self.autoCacheRoot = cachesBase.appendingPathComponent("KomaVideoCache", isDirectory: true)
+        self.downloadsRoot = appSupportBase.appendingPathComponent("KomaDownloads", isDirectory: true)
+    }
+
+    func configureRoots(autoCacheRoot: URL, downloadsRoot: URL) {
+        stateLock.lock()
         self.autoCacheRoot = autoCacheRoot
         self.downloadsRoot = downloadsRoot
-        queue.async { [weak self] in
-            self?.startListenerLocked(forceRestart: false)
-        }
+        stateLock.unlock()
     }
 
-    func restartIfNeededOnForeground() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if !self.isReady || self.port == 0 || self.listener == nil {
-                self.startListenerLocked(forceRestart: true)
-            }
-        }
+    var currentPort: UInt16 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return boundPort
     }
 
-    func ensureReadyPort(forceRestart: Bool = false) async -> UInt16? {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                if !forceRestart, self.listener != nil, self.isReady, self.port > 0 {
-                    continuation.resume(returning: self.port)
-                    return
-                }
+    var restartGeneration: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generationCounter
+    }
 
-                self.readyWaiters.append(continuation)
-                if forceRestart || !self.isStarting {
-                    self.startListenerLocked(forceRestart: forceRestart)
-                }
-
-                // Failsafe timeout so callers never hang if NWListener cannot bind
-                self.queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                    guard let self, !self.readyWaiters.isEmpty else { return }
-                    let currentPort = (self.isReady && self.port > 0) ? self.port : nil
-                    self.resolveWaitersLocked(with: currentPort)
+    /// Guarantees a live POSIX IPv4 127.0.0.1 listener is bound, listening, and passing a real TCP HTTP health probe.
+    @discardableResult
+    func ensureRunning(forceRestart: Bool = false) async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+            controlQueue.async {
+                do {
+                    let verifiedPort = try self.ensureRunningOnControlQueue(forceRestart: forceRestart)
+                    continuation.resume(returning: verifiedPort)
+                } catch {
+                    continuation.resume(throwing: error)
                 }
             }
         }
     }
 
-    private func resolveWaitersLocked(with portValue: UInt16?) {
-        guard !readyWaiters.isEmpty else { return }
-        let waiters = readyWaiters
-        readyWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume(returning: portValue)
-        }
-    }
-
-    private func startListenerLocked(forceRestart: Bool) {
-        if !forceRestart, listener != nil, isReady, port > 0 {
-            resolveWaitersLocked(with: port)
-            return
-        }
-
-        if let existing = listener {
-            existing.stateUpdateHandler = nil
-            existing.newConnectionHandler = nil
-            existing.cancel()
-            listener = nil
-        }
-
-        isReady = false
-        port = 0
-        isStarting = true
-
-        let nwListener: NWListener?
+    func urlForCachedFile(
+        isPinned: Bool,
+        episodeId: String,
+        filename: String,
+        forceRestart: Bool = false
+    ) async -> URL? {
+        let activePort: UInt16
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
-                ipOptions.version = .v4
-            }
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-            nwListener = try NWListener(using: params)
+            activePort = try await ensureRunning(forceRestart: forceRestart)
         } catch {
-            print("[LocalVideoLoopbackServer] Primary IPv4 loopback bind failed (\(error.localizedDescription)); trying fallback.")
-            let fallbackParams = NWParameters.tcp
-            fallbackParams.allowLocalEndpointReuse = true
-            if let ipOptions = fallbackParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
-                ipOptions.version = .v4
+            // One immediate forced rebind attempt before failing
+            guard let recoveredPort = try? await ensureRunning(forceRestart: true) else {
+                print("[LocalHLSServer] Failed to start loopback listener for \(episodeId)/\(filename): \(error.localizedDescription)")
+                return nil
             }
-            nwListener = try? NWListener(using: fallbackParams, on: .any)
+            activePort = recoveredPort
         }
-
-        guard let nwListener else {
-            isStarting = false
-            print("[LocalVideoLoopbackServer] Failed to initialize NWListener.")
-            resolveWaitersLocked(with: nil)
-            return
-        }
-
-        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
-            guard let self, let nwListener, self.listener === nwListener else { return }
-            switch state {
-            case .ready:
-                let assigned = nwListener.port?.rawValue ?? 0
-                if assigned > 0 {
-                    self.port = assigned
-                    self.isReady = true
-                    self.isStarting = false
-                    self.resolveWaitersLocked(with: assigned)
-                } else {
-                    self.isReady = false
-                    self.port = 0
-                    self.isStarting = false
-                    self.resolveWaitersLocked(with: nil)
-                }
-            case .waiting(let err):
-                print("[LocalVideoLoopbackServer] Listener waiting (\(err.localizedDescription)); resetting for clean restart.")
-                self.isReady = false
-                self.port = 0
-                self.isStarting = false
-                nwListener.stateUpdateHandler = nil
-                nwListener.newConnectionHandler = nil
-                nwListener.cancel()
-                self.listener = nil
-                self.resolveWaitersLocked(with: nil)
-            case .failed(let err):
-                print("[LocalVideoLoopbackServer] Listener failed: \(err.localizedDescription)")
-                self.isReady = false
-                self.port = 0
-                self.isStarting = false
-                nwListener.stateUpdateHandler = nil
-                nwListener.newConnectionHandler = nil
-                self.listener = nil
-                self.resolveWaitersLocked(with: nil)
-            case .cancelled:
-                self.isReady = false
-                self.port = 0
-                self.isStarting = false
-                self.listener = nil
-                self.resolveWaitersLocked(with: nil)
-            default:
-                break
-            }
-        }
-
-        nwListener.newConnectionHandler = { [weak self] connection in
-            self?.handleConnection(connection)
-        }
-
-        self.listener = nwListener
-        nwListener.start(queue: self.queue)
-    }
-
-    func urlForCachedFile(isPinned: Bool, episodeId: String, filename: String) async -> URL? {
-        var currentPort = await ensureReadyPort(forceRestart: false)
-        if currentPort == nil || currentPort == 0 {
-            currentPort = await ensureReadyPort(forceRestart: true)
-        }
-        guard let activePort = currentPort, activePort > 0 else {
-            print("[LocalVideoLoopbackServer] Could not obtain ready loopback port for \(episodeId)/\(filename).")
-            return nil
-        }
+        guard activePort > 0 else { return nil }
         let bucket = isPinned ? "pinned" : "auto"
         let encodedId = episodeId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? episodeId
         let encodedFile = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? filename
         return URL(string: "http://127.0.0.1:\(activePort)/cached/\(bucket)/\(encodedId)/\(encodedFile)")
     }
 
-    private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, error in
-            guard let self, error == nil, let data, !data.isEmpty,
-                  let requestText = String(data: data, encoding: .utf8) else {
-                connection.cancel()
-                return
+    // MARK: - Control Queue Lifecycle & Live Health Probe
+
+    private func ensureRunningOnControlQueue(forceRestart: Bool) throws -> UInt16 {
+        if !forceRestart {
+            let existing = snapshotSocketState()
+            if existing.fd >= 0 && existing.port > 0 && Self.probeLoopbackHealth(port: existing.port) {
+                return existing.port
             }
-            self.respond(to: requestText, on: connection)
+        }
+
+        // Socket is not started, forceRestart was requested, or iOS suspended/reclaimed the socket during lock screen.
+        tearDownSocket()
+
+        // Attempt 1: Try re-binding previous port hint (keeps existing segment URLs valid if port is still free), else ephemeral 0.
+        let hint = getPreferredPortHint()
+        if let port = try? startNewListeningSocket(preferredPort: hint),
+           Self.probeLoopbackHealth(port: port) {
+            return port
+        }
+
+        // Attempt 2: Clean ephemeral port bind (port 0) + live probe verification.
+        tearDownSocket()
+        let freshPort = try startNewListeningSocket(preferredPort: 0)
+        guard Self.probeLoopbackHealth(port: freshPort) else {
+            tearDownSocket()
+            throw LocalHLSServerError.healthProbeFailed
+        }
+        return freshPort
+    }
+
+    private func snapshotSocketState() -> (fd: Int32, port: UInt16) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (listenFD, boundPort)
+    }
+
+    private func getPreferredPortHint() -> UInt16 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return preferredPortHint
+    }
+
+    private func tearDownSocket() {
+        stateLock.lock()
+        let oldSource = acceptSource
+        let oldFD = listenFD
+        acceptSource = nil
+        listenFD = -1
+        boundPort = 0
+        stateLock.unlock()
+
+        if let oldSource {
+            // Cancel handler owns closing oldFD safely after acceptQueue drains
+            oldSource.cancel()
+        } else if oldFD >= 0 {
+            _ = Darwin.close(oldFD)
         }
     }
 
-    private func respond(to requestText: String, on connection: NWConnection) {
+    private func startNewListeningSocket(preferredPort: UInt16) throws -> UInt16 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            throw LocalHLSServerError.socketCreationFailed(errno)
+        }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var didBind = false
+        if preferredPort > 0 {
+            didBind = Self.bindIPv4Loopback(fd: fd, port: preferredPort)
+        }
+        if !didBind {
+            didBind = Self.bindIPv4Loopback(fd: fd, port: 0)
+        }
+        guard didBind else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw LocalHLSServerError.bindFailed(err)
+        }
+
+        guard Darwin.listen(fd, SOMAXCONN) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw LocalHLSServerError.listenFailed(err)
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+        guard nameRes == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw LocalHLSServerError.bindFailed(err)
+        }
+
+        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
+        guard assignedPort > 0 else {
+            _ = Darwin.close(fd)
+            throw LocalHLSServerError.invalidPort
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingConnections(listenFD: fd)
+        }
+        source.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+
+        stateLock.lock()
+        self.listenFD = fd
+        self.acceptSource = source
+        self.boundPort = assignedPort
+        self.preferredPortHint = assignedPort
+        self.generationCounter &+= 1
+        stateLock.unlock()
+
+        source.resume()
+        return assignedPort
+    }
+
+    private static func bindIPv4Loopback(fd: Int32, port: UInt16) -> Bool {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
+    private static func probeLoopbackHealth(port: UInt16) -> Bool {
+        guard port > 0 else { return false }
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var timeout = timeval(tv_sec: 0, tv_usec: 450_000)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return false }
+
+        let probeReq = "GET /__health HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+        guard let reqData = probeReq.data(using: .utf8),
+              sendAll(fd: fd, data: reqData) else {
+            return false
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 128)
+        let n = Darwin.recv(fd, &buffer, buffer.count, 0)
+        guard n > 0 else { return false }
+        let responseHead = String(decoding: buffer.prefix(n), as: UTF8.self)
+        return responseHead.hasPrefix("HTTP/1.1 200")
+    }
+
+    // MARK: - Accept & HTTP Connection Handling
+
+    private func acceptPendingConnections(listenFD: Int32) {
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFD, sockPtr, &clientLen)
+                }
+            }
+
+            if clientFD < 0 {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                // EAGAIN / EWOULDBLOCK or closed listenFD
+                break
+            }
+
+            // Accepted BSD sockets inherit O_NONBLOCK from listenFD — restore clean blocking I/O with timeouts.
+            let cFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
+            if cFlags >= 0 {
+                _ = Darwin.fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
+            }
+            var yes: Int32 = 1
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var rcvTimeout = timeval(tv_sec: 5, tv_usec: 0)
+            var sndTimeout = timeval(tv_sec: 15, tv_usec: 0)
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+            connectionQueue.async { [weak self] in
+                self?.handleClientConnection(clientFD: clientFD)
+            }
+        }
+    }
+
+    private func handleClientConnection(clientFD: Int32) {
+        defer { _ = Darwin.close(clientFD) }
+
+        guard let requestText = Self.readHTTPRequestHeaders(fd: clientFD) else {
+            return
+        }
+
         let lines = requestText.components(separatedBy: "\r\n")
-        guard let firstLine = lines.first else {
-            connection.cancel()
-            return
-        }
+        guard let firstLine = lines.first else { return }
         let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else {
-            connection.cancel()
-            return
-        }
+        guard parts.count >= 2 else { return }
+
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
         let pathOnly = rawTarget.components(separatedBy: "?").first ?? rawTarget
-        let decodedPath = pathOnly.removingPercentEncoding ?? pathOnly
 
+        if pathOnly == "/__health" {
+            let body = Data("OK".utf8)
+            let header = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: text/plain; charset=utf-8",
+                "Content-Length: \(body.count)",
+                "Cache-Control: no-store",
+                "Connection: close",
+                "",
+                ""
+            ].joined(separator: "\r\n")
+            if let headerData = header.data(using: .utf8), Self.sendAll(fd: clientFD, data: headerData), method != "HEAD" {
+                _ = Self.sendAll(fd: clientFD, data: body)
+            }
+            return
+        }
+
+        guard method == "GET" || method == "HEAD" else {
+            Self.sendSimpleStatus(fd: clientFD, status: "405 Method Not Allowed")
+            return
+        }
+
+        let rawSegments = pathOnly.split(separator: "/").map { seg in
+            String(seg).removingPercentEncoding ?? String(seg)
+        }
         // Expected: /cached/<pinned|auto>/<episodeId>/<filename>
-        let segments = decodedPath.split(separator: "/").map(String.init)
-        guard segments.count >= 4, segments[0] == "cached" else {
-            sendSimpleStatus(connection, status: "404 Not Found")
+        guard rawSegments.count >= 4, rawSegments[0] == "cached" else {
+            Self.sendSimpleStatus(fd: clientFD, status: "404 Not Found")
             return
         }
 
-        let bucket = segments[1]
-        let episodeId = segments[2]
-        let filename = segments[3...].joined(separator: "/")
+        let bucket = rawSegments[1]
+        let episodeId = rawSegments[2]
+        let filename = rawSegments[3...].joined(separator: "/")
         guard !episodeId.contains(".."), !filename.contains("..") else {
-            sendSimpleStatus(connection, status: "403 Forbidden")
+            Self.sendSimpleStatus(fd: clientFD, status: "403 Forbidden")
             return
         }
 
+        stateLock.lock()
         let root = (bucket == "pinned") ? downloadsRoot : autoCacheRoot
+        stateLock.unlock()
+
         let fileURL = root
             .appendingPathComponent(episodeId, isDirectory: true)
             .appendingPathComponent(filename, isDirectory: false)
@@ -332,14 +507,13 @@ private final class LocalVideoLoopbackServer: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let totalSizeNum = attrs[.size] as? NSNumber else {
-            sendSimpleStatus(connection, status: "404 Not Found")
+            Self.sendSimpleStatus(fd: clientFD, status: "404 Not Found")
             return
         }
 
         let totalSize = totalSizeNum.int64Value
         let mime = Self.mimeType(for: filename)
 
-        // Check Range header
         var rangeHeader: String?
         for line in lines.dropFirst() {
             if line.lowercased().hasPrefix("range:") {
@@ -348,52 +522,61 @@ private final class LocalVideoLoopbackServer: @unchecked Sendable {
             }
         }
 
-        if method == "HEAD" {
-            let header = [
-                "HTTP/1.1 200 OK",
-                "Content-Type: \(mime)",
-                "Content-Length: \(totalSize)",
-                "Accept-Ranges: bytes",
-                "Access-Control-Allow-Origin: *",
-                "Connection: close",
-                "",
-                ""
-            ].joined(separator: "\r\n")
-            connection.send(content: header.data(using: .utf8), completion: .contentProcessed { _ in
-                connection.cancel()
-            })
-            return
-        }
-
         if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes="), totalSize > 0 {
-            let spec = String(rangeHeader.dropFirst(6)).components(separatedBy: ",").first ?? ""
+            let spec = String(rangeHeader.dropFirst(6)).components(separatedBy: ",").first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
             let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
             if bounds.count == 2 {
-                let start = Int64(bounds[0]) ?? 0
-                let requestedEnd = Int64(bounds[1]) ?? (totalSize - 1)
-                let clampedStart = min(max(0, start), max(0, totalSize - 1))
-                let clampedEnd = min(max(clampedStart, requestedEnd), totalSize - 1)
-                let length = clampedEnd - clampedStart + 1
+                let startToken = bounds[0]
+                let endToken = bounds[1]
+                let resolvedStart: Int64
+                let resolvedEnd: Int64
 
+                if startToken.isEmpty, let suffixLen = Int64(endToken), suffixLen > 0 {
+                    resolvedStart = max(0, totalSize - suffixLen)
+                    resolvedEnd = totalSize - 1
+                } else {
+                    let parsedStart = Int64(startToken) ?? 0
+                    if parsedStart >= totalSize {
+                        let invalidHeader = [
+                            "HTTP/1.1 416 Range Not Satisfiable",
+                            "Content-Range: bytes */\(totalSize)",
+                            "Content-Length: 0",
+                            "Connection: close",
+                            "",
+                            ""
+                        ].joined(separator: "\r\n")
+                        if let d = invalidHeader.data(using: .utf8) {
+                            _ = Self.sendAll(fd: clientFD, data: d)
+                        }
+                        return
+                    }
+                    resolvedStart = max(0, parsedStart)
+                    let parsedEnd = endToken.isEmpty ? (totalSize - 1) : (Int64(endToken) ?? (totalSize - 1))
+                    resolvedEnd = min(max(resolvedStart, parsedEnd), totalSize - 1)
+                }
+
+                let sliceLength = resolvedEnd - resolvedStart + 1
                 let header = [
                     "HTTP/1.1 206 Partial Content",
                     "Content-Type: \(mime)",
-                    "Content-Length: \(length)",
-                    "Content-Range: bytes \(clampedStart)-\(clampedEnd)/\(totalSize)",
+                    "Content-Length: \(sliceLength)",
+                    "Content-Range: bytes \(resolvedStart)-\(resolvedEnd)/\(totalSize)",
                     "Accept-Ranges: bytes",
+                    "Cache-Control: no-cache",
                     "Access-Control-Allow-Origin: *",
                     "Connection: close",
                     "",
                     ""
                 ].joined(separator: "\r\n")
 
-                connection.send(content: header.data(using: .utf8), completion: .contentProcessed { [weak self] err in
-                    guard err == nil else {
-                        connection.cancel()
-                        return
-                    }
-                    self?.streamFileSlice(fileURL: fileURL, offset: clampedStart, length: length, on: connection)
-                })
+                guard let headerData = header.data(using: .utf8),
+                      Self.sendAll(fd: clientFD, data: headerData) else {
+                    return
+                }
+                if method == "GET" {
+                    Self.streamFileSlice(fd: clientFD, fileURL: fileURL, offset: resolvedStart, length: sliceLength)
+                }
                 return
             }
         }
@@ -403,65 +586,116 @@ private final class LocalVideoLoopbackServer: @unchecked Sendable {
             "Content-Type: \(mime)",
             "Content-Length: \(totalSize)",
             "Accept-Ranges: bytes",
+            "Cache-Control: no-cache",
             "Access-Control-Allow-Origin: *",
             "Connection: close",
             "",
             ""
         ].joined(separator: "\r\n")
 
-        connection.send(content: header.data(using: .utf8), completion: .contentProcessed { [weak self] err in
-            guard err == nil else {
-                connection.cancel()
-                return
+        guard let headerData = header.data(using: .utf8),
+              Self.sendAll(fd: clientFD, data: headerData) else {
+            return
+        }
+        if method == "GET" && totalSize > 0 {
+            Self.streamFileSlice(fd: clientFD, fileURL: fileURL, offset: 0, length: totalSize)
+        }
+    }
+
+    private static func readHTTPRequestHeaders(fd: Int32) -> String? {
+        var accumulated = [UInt8]()
+        accumulated.reserveCapacity(1024)
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let maxHeaderBytes = 32_768
+
+        while accumulated.count < maxHeaderBytes {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
             }
-            self?.streamFileSlice(fileURL: fileURL, offset: 0, length: totalSize, on: connection)
-        })
-    }
-
-    private func streamFileSlice(fileURL: URL, offset: Int64, length: Int64, on connection: NWConnection) {
-        guard length > 0, let handle = try? FileHandle(forReadingFrom: fileURL) else {
-            connection.cancel()
-            return
-        }
-        try? handle.seek(toOffset: UInt64(max(0, offset)))
-        sendNextChunk(handle: handle, remaining: length, on: connection)
-    }
-
-    private func sendNextChunk(handle: FileHandle, remaining: Int64, on connection: NWConnection) {
-        guard remaining > 0 else {
-            try? handle.close()
-            connection.cancel()
-            return
-        }
-        let chunkSize = Int(min(262_144, remaining))
-        guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-            try? handle.close()
-            connection.cancel()
-            return
-        }
-        let nextRemaining = remaining - Int64(chunk.count)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            if error != nil || nextRemaining <= 0 {
-                try? handle.close()
-                connection.cancel()
-            } else {
-                self?.sendNextChunk(handle: handle, remaining: nextRemaining, on: connection)
+            if n == 0 {
+                break
             }
-        })
+            accumulated.append(contentsOf: chunk.prefix(n))
+            if hasHeaderTerminator(accumulated) {
+                break
+            }
+        }
+
+        guard !accumulated.isEmpty else { return nil }
+        return String(decoding: accumulated, as: UTF8.self)
     }
 
-    private func sendSimpleStatus(_ connection: NWConnection, status: String) {
+    private static func hasHeaderTerminator(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 4 else { return false }
+        for i in 0...(bytes.count - 4) {
+            if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func streamFileSlice(fd: Int32, fileURL: URL, offset: Int64, length: Int64) {
+        guard length > 0, let handle = try? FileHandle(forReadingFrom: fileURL) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: UInt64(max(0, offset)))
+        } catch {
+            return
+        }
+
+        var remaining = length
+        while remaining > 0 {
+            let toRead = Int(min(262_144, remaining))
+            guard let chunk = try? handle.read(upToCount: toRead), !chunk.isEmpty else {
+                break
+            }
+            if !sendAll(fd: fd, data: chunk) {
+                break
+            }
+            remaining -= Int64(chunk.count)
+        }
+    }
+
+    @discardableResult
+    private static func sendAll(fd: Int32, data: Data) -> Bool {
+        let total = data.count
+        if total == 0 { return true }
+        return data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let base = rawBuffer.baseAddress else { return false }
+            var sent = 0
+            while sent < total {
+                let ptr = base.advanced(by: sent)
+                let written = Darwin.send(fd, ptr, total - sent, 0)
+                if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                }
+                if written == 0 {
+                    return false
+                }
+                sent += written
+            }
+            return true
+        }
+    }
+
+    private static func sendSimpleStatus(fd: Int32, status: String) {
         let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        connection.send(content: resp.data(using: .utf8), completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+        if let data = resp.data(using: .utf8) {
+            _ = sendAll(fd: fd, data: data)
+        }
     }
 
     private static func mimeType(for filename: String) -> String {
         let lower = filename.lowercased()
         if lower.hasSuffix(".m3u8") { return "application/vnd.apple.mpegurl" }
         if lower.hasSuffix(".ts") { return "video/MP2T" }
-        if lower.hasSuffix(".m4s") || lower.hasSuffix(".mp4") { return "video/mp4" }
+        if lower.hasSuffix(".mp4") || lower.hasSuffix(".m4s") { return "video/mp4" }
         if lower.hasSuffix(".vtt") { return "text/vtt; charset=utf-8" }
         if lower.hasSuffix(".srt") || lower.hasSuffix(".ass") { return "text/plain; charset=utf-8" }
         if lower.hasSuffix(".key") { return "application/octet-stream" }
@@ -633,7 +867,7 @@ final class EpisodeCacheManager {
     // Internal Runtime
     @ObservationIgnored private let autoCacheDir: URL
     @ObservationIgnored private let pinnedDownloadsDir: URL
-    @ObservationIgnored private let loopbackServer: LocalVideoLoopbackServer
+    @ObservationIgnored private let loopbackServer: LocalHLSServer = LocalHLSServer.shared
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private let monitorQueue = DispatchQueue(label: "com.koma.epcache.netmonitor")
 
@@ -697,18 +931,31 @@ final class EpisodeCacheManager {
 
         self.autoCacheDir = autoDir
         self.pinnedDownloadsDir = pinDir
-        self.loopbackServer = LocalVideoLoopbackServer(autoCacheRoot: autoDir, downloadsRoot: pinDir)
+        LocalHLSServer.shared.configureRoots(autoCacheRoot: autoDir, downloadsRoot: pinDir)
 
         loadManifestsFromDisk()
         startNetworkMonitor()
+
+        Task.detached(priority: .utility) {
+            _ = try? await LocalHLSServer.shared.ensureRunning(forceRestart: false)
+        }
 
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.loopbackServer.restartIfNeededOnForeground()
+        ) { _ in
+            Task.detached(priority: .userInitiated) {
+                _ = try? await LocalHLSServer.shared.ensureRunning(forceRestart: false)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task.detached(priority: .userInitiated) {
+                _ = try? await LocalHLSServer.shared.ensureRunning(forceRestart: false)
             }
         }
     }
@@ -883,7 +1130,8 @@ final class EpisodeCacheManager {
         anilistId: Int?,
         episodeNumber: Int,
         preferredDub: Bool,
-        allowFallbackAudio: Bool = true
+        allowFallbackAudio: Bool = true,
+        forceServerRestart: Bool = false
     ) async -> OfflinePlaybackDescriptor? {
         let matched = allowFallbackAudio
             ? anyAudioRecord(anilistId: anilistId, episodeNumber: episodeNumber, preferredDub: preferredDub)
@@ -899,10 +1147,11 @@ final class EpisodeCacheManager {
 
         let playbackURL: URL
         if rec.isHLS {
-            guard let hlsURL = await loopbackServer.urlForCachedFile(
+            guard let hlsURL = await LocalHLSServer.shared.urlForCachedFile(
                 isPinned: rec.isPinnedDownload,
                 episodeId: rec.id,
-                filename: rec.mainFilename
+                filename: rec.mainFilename,
+                forceRestart: forceServerRestart
             ) else {
                 print("[EpisodeCacheManager] Failed to obtain active loopback URL for cached HLS episode \(rec.id).")
                 return nil

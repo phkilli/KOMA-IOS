@@ -266,47 +266,93 @@ struct UndoSnapshot: Identifiable {
     let summaryText: String
 }
 
+enum KomaUndoBannerPlacement: Equatable {
+    case bottomTabBar
+    case playerTop
+}
+
 struct KomaUndoBannerModifier: ViewModifier {
     @EnvironmentObject var store: KomaStore
+    let placement: KomaUndoBannerPlacement
+    let topOffset: CGFloat
 
     func body(content: Content) -> some View {
-        content.overlay(alignment: .bottom) {
+        let isTop = (placement == .playerTop)
+        return content.overlay(alignment: isTop ? .top : .bottom) {
             if let snapshot = store.undoSnapshot {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(store.selectedTheme.accentColor)
+
                     Text(snapshot.summaryText)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 4)
+                        .truncationMode(.middle)
+                        .foregroundStyle(isTop ? Color.white : Color.primary)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            store.dismissUndoBanner()
+                        }
+
                     Button {
                         Task { await store.undoLastIncrement() }
                     } label: {
                         Text("Undo")
                             .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 5.5)
                             .background(store.selectedTheme.accentGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlass(cornerRadius: 22)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 152)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .padding(.horizontal, 15)
+                .padding(.vertical, 9)
+                .background {
+                    Capsule(style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    isTop ? Color.white.opacity(0.24) : Color.primary.opacity(0.16),
+                                    lineWidth: 0.8
+                                )
+                        )
+                        .shadow(color: .black.opacity(isTop ? 0.42 : 0.24), radius: 10, x: 0, y: 4)
+                }
+                .frame(maxWidth: 420)
+                .padding(.horizontal, 16)
+                .padding(.top, isTop ? topOffset : 0)
+                .padding(.bottom, isTop ? 0 : 104)
+                .gesture(
+                    DragGesture(minimumDistance: 8)
+                        .onEnded { value in
+                            if isTop && value.translation.height < -8 {
+                                store.dismissUndoBanner()
+                            } else if !isTop && value.translation.height > 8 {
+                                store.dismissUndoBanner()
+                            } else if abs(value.translation.width) > 32 {
+                                store.dismissUndoBanner()
+                            }
+                        }
+                )
+                .transition(.move(edge: isTop ? .top : .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.34, dampingFraction: 0.85), value: store.undoSnapshot?.id)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: store.undoSnapshot?.id)
+        .animation(.easeInOut(duration: 0.2), value: topOffset)
     }
 }
 
 extension View {
-    func komaUndoBanner() -> some View {
-        modifier(KomaUndoBannerModifier())
+    func komaUndoBanner(
+        placement: KomaUndoBannerPlacement = .bottomTabBar,
+        topOffset: CGFloat = 14
+    ) -> some View {
+        modifier(KomaUndoBannerModifier(placement: placement, topOffset: topOffset))
     }
 }
 
