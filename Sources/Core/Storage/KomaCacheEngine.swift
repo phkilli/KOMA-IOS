@@ -94,15 +94,6 @@ final class KomaCacheEngine {
 
         self.memoryCache.countLimit = 120
         self.memoryCache.totalCostLimit = 48 * 1_048_576
-        self.memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.memoryCache.removeAllObjects()
-            }
-        }
 
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
@@ -118,6 +109,16 @@ final class KomaCacheEngine {
 
         self.offlineCacheRoot = offlineRoot
         self.diskLRURoot = lruRoot
+
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.memoryCache.removeAllObjects()
+            }
+        }
     }
 
     // MARK: - Two-Tier Memory + Disk LRU Cache
