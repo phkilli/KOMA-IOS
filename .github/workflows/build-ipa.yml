@@ -81,17 +81,74 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v${{ steps.version.outputs.marketing }}-b${{ steps.version.outputs.build }}"
+          TAG="build-${{ steps.version.outputs.build }}"
           NOTES=$(git log -n 10 --pretty=format:"- %s (%h)" || echo "Koma v${{ steps.version.outputs.marketing }}")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.version.outputs.ipa_name }}" --clobber
+            gh release upload "$TAG" Koma.ipa "${{ steps.version.outputs.ipa_name }}" --clobber
           else
-            gh release create "$TAG" "${{ steps.version.outputs.ipa_name }}" \
+            gh release create "$TAG" Koma.ipa "${{ steps.version.outputs.ipa_name }}" \
               --title "Koma v${{ steps.version.outputs.marketing }} (Build ${{ steps.version.outputs.build }})" \
               --notes "## Koma v${{ steps.version.outputs.marketing }} (Build ${{ steps.version.outputs.build }} · ${{ steps.version.outputs.sha }})
 
           ### Recent Changes
           ${NOTES}"
+          fi
+
+      - name: Update SideStore Source Feed
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="build-${{ steps.version.outputs.build }}"
+          COMMIT_MSG=$(git log -1 --pretty=%s || echo "Automated build")
+          STAGE_DIR="${RUNNER_TEMP}/sidestore-branch"
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" sidestore >/dev/null 2>&1; then
+            git clone --branch sidestore --single-branch --depth 1 "$REPO_URL" "$STAGE_DIR"
+          else
+            git -C "$STAGE_DIR" init -b sidestore
+            git -C "$STAGE_DIR" remote add origin "$REPO_URL"
+          fi
+
+          if [ -f "Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" ]; then
+            cp "Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" "$STAGE_DIR/icon.png"
+          else
+            ICON_SRC=$(find . -maxdepth 1 \( -iname 'appicon.*' -o -iname 'icon.*' \) | head -n 1 || true)
+            if [ -n "$ICON_SRC" ]; then
+              sips -s format png -z 1024 1024 "$ICON_SRC" --out "$STAGE_DIR/icon.png"
+            fi
+          fi
+
+          python3 scripts/update_sidestore_source.py \
+            --plist "build/Build/Products/Release-iphoneos/Koma.app/Info.plist" \
+            --ipa "Koma.ipa" \
+            --source "$STAGE_DIR/sidestore.json" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch "sidestore" \
+            --tag "$TAG" \
+            --asset-name "Koma.ipa" \
+            --commit-message "$COMMIT_MSG" \
+            --commit-sha "${{ steps.version.outputs.sha }}"
+
+          python3 -m json.tool "$STAGE_DIR/sidestore.json" > /dev/null
+
+          git -C "$STAGE_DIR" config user.name "github-actions[bot]"
+          git -C "$STAGE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STAGE_DIR" add sidestore.json
+          if [ -f "$STAGE_DIR/icon.png" ]; then
+            git -C "$STAGE_DIR" add icon.png
+          fi
+
+          if ! git -C "$STAGE_DIR" diff --cached --quiet; then
+            git -C "$STAGE_DIR" commit -m "chore(sidestore): publish v${{ steps.version.outputs.marketing }} build ${{ steps.version.outputs.build }} (${{ steps.version.outputs.sha }})"
+            git -C "$STAGE_DIR" push origin HEAD:refs/heads/sidestore
+          else
+            echo "No changes to sidestore branch."
           fi
 
   simulator-tests:
@@ -100,6 +157,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Prepare App Icon
+        run: |
+          ICON_SRC=$(find . -maxdepth 1 \( -iname 'appicon.*' -o -iname 'icon.*' \) | head -n 1 || true)
+          if [ -n "$ICON_SRC" ]; then
+            mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+            sips -s format png -z 1024 1024 "$ICON_SRC" --out Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+            printf '{"info":{"author":"xcode","version":1}}\n' > Sources/Assets.xcassets/Contents.json
+            printf '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          fi
 
       - name: Install XcodeGen
         run: brew install xcodegen

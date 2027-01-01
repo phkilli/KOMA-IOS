@@ -76,8 +76,11 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.koma.tracker.tests
+        GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Koma.app/Koma"
+        BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: Koma
   KomaUITests:
@@ -88,6 +91,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.koma.tracker.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Koma
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
     dependencies:
