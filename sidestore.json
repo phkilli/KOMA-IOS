@@ -1,0 +1,42 @@
+{
+  "$schema": "https://github.com/SideStore/SideStore-source-types/raw/main/schema.json",
+  "name": "Koma Repo",
+  "identifier": "com.koma.tracker.source",
+  "subtitle": "Official SideStore source for Koma — Anime, Manga & Media Tracker",
+  "sourceURL": "https://raw.githubusercontent.com/phkilli/KOMA-IOS/sidestore/sidestore.json",
+  "apps": [
+    {
+      "name": "Koma",
+      "bundleIdentifier": "com.koma.tracker",
+      "developerName": "phkilli",
+      "subtitle": "Anime, manga & media tracker, player, and reader for iOS.",
+      "localizedDescription": "Koma is a native SwiftUI tracker, player, and reader for anime, manga, manhwa, TV shows, and movies. Sync with AniList, Trakt, TMDB, Seanime, and Suwayomi with offline chapter and episode downloads.",
+      "iconURL": "https://raw.githubusercontent.com/phkilli/KOMA-IOS/sidestore/icon.png",
+      "tintColor": "#5E5CE6",
+      "category": "entertainment",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Koma uses the on-device TrueDepth camera strictly for hands-free gaze and head-tilt manga scrolling. No video is ever recorded or uploaded.",
+          "NSFaceIDUsageDescription": "Koma uses Face ID to unlock your Private Vault and optional app privacy lock.",
+          "NSLocalNetworkUsageDescription": "Koma uses your home Wi-Fi to automatically find Koma on your PC, watch together, and send shows or settings to nearby devices.",
+          "NSMotionUsageDescription": "Koma uses AirPods head motion to toggle hands-free manga auto-scroll while reading.",
+          "NSPhotoLibraryAddUsageDescription": "Koma saves Quote Studio anime frame collages, Wrapped cards, and Panel Scrapbook exports to your Photos library.",
+          "NSPhotoLibraryUsageDescription": "Koma accesses your photo library so you can select anime screenshots for Scene Finder."
+        }
+      },
+      "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "110",
+          "date": "2027-01-01T22:33:46Z",
+          "localizedDescription": "ci: add SideStore auto-updating source feed (9f06746)",
+          "downloadURL": "https://github.com/phkilli/KOMA-IOS/releases/download/build-110/Koma.ipa",
+          "size": 11968814,
+          "minOSVersion": "17.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
