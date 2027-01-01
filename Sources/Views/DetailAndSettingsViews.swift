@@ -3847,70 +3847,106 @@ private struct SuwayomiMangaSection: View {
         }
     }
 
-    @ViewBuilder
+    private var hasAnyMangaSource: Bool {
+        if store.canUseSuwayomi { return true }
+        if KomaPCBridgeService.shared.isConfiguredOrDiscovered { return true }
+        return !store.directRepos.enabledMangaModules.isEmpty
+    }
+
+    private var isUnconfiguredAndEmpty: Bool {
+        if store.suwayomiConfig.isConfigured { return false }
+        if !store.directRepos.enabledMangaModules.isEmpty { return false }
+        if KomaPCBridgeService.shared.isConfiguredOrDiscovered { return false }
+        return offlineRecords.isEmpty
+    }
+
+    private var headerSubtitle: (text: String, isOffline: Bool)? {
+        if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
+            return ("PC · \(bridgeName)", false)
+        }
+        if let directMod = activeDirectModule {
+            return (directMod.name, false)
+        }
+        if let matchedManga {
+            if let sourceName = matchedManga.sourceName, !sourceName.isEmpty {
+                return ("\(matchedManga.title) · \(sourceName)", false)
+            }
+            return (matchedManga.title, false)
+        }
+        if !offlineRecords.isEmpty {
+            return ("\(offlineRecords.count) chapter(s) downloaded offline", true)
+        }
+        return nil
+    }
+
+    private var sourceChipLabel: String {
+        if let bridgeName = activePCBridgeSourceName, !bridgeName.isEmpty {
+            return "PC · \(bridgeName)"
+        }
+        if let directName = activeDirectModule?.name, !directName.isEmpty {
+            return directName
+        }
+        if let mappedName = store.sourceMappings.mangaMapping(for: item)?.sourceName, !mappedName.isEmpty {
+            return mappedName
+        }
+        if let matchedName = matchedManga?.sourceName, !matchedName.isEmpty {
+            return matchedName
+        }
+        return "Auto"
+    }
+
     private var headerView: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Chapters")
-                    .font(.headline)
-                if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
-                    Text("PC · \(bridgeName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let directMod = activeDirectModule {
-                    Text(directMod.name)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let matchedManga {
-                    Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if !offlineRecords.isEmpty {
-                    Text("\(offlineRecords.count) chapter(s) downloaded offline")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                }
-            }
-
+            headerTitleStack
             Spacer()
-
-            if store.canUseSuwayomi || KomaPCBridgeService.shared.isConfiguredOrDiscovered || !store.directRepos.enabledMangaModules.isEmpty {
-                let sourceChipLabel = activePCBridgeSourceName.map { "PC · \($0)" }
-                    ?? activeDirectModule?.name
-                    ?? store.sourceMappings.mangaMapping(for: item)?.sourceName
-                    ?? matchedManga?.sourceName
-                    ?? "Auto"
-                Button {
-                    showMatchPicker = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Source: \(sourceChipLabel)")
-                            .lineLimit(1)
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    Task { await loadChapters(refreshOnline: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 28, height: 28)
-                        .background(Color.primary.opacity(0.08), in: Circle())
-                }
-                .disabled(isLoading)
+            if hasAnyMangaSource {
+                sourceActionButtons
             }
         }
+    }
+
+    private var headerTitleStack: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Chapters")
+                .font(.headline)
+            if let subtitle = headerSubtitle {
+                Text(subtitle.text)
+                    .font(.caption)
+                    .foregroundStyle(subtitle.isOffline ? Color.green : Color.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sourceActionButtons: some View {
+        let chipText: String = "Source: \(sourceChipLabel)"
+        Button {
+            showMatchPicker = true
+        } label: {
+            HStack(spacing: 4) {
+                Text(chipText)
+                    .lineLimit(1)
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+        }
+        .buttonStyle(.plain)
+
+        Button {
+            Task { await loadChapters(refreshOnline: true) }
+        } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.caption.weight(.bold))
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.08), in: Circle())
+        }
+        .disabled(isLoading)
     }
 
     @ViewBuilder
@@ -3921,7 +3957,7 @@ private struct SuwayomiMangaSection: View {
                     KomaShimmerBlock(height: 46, cornerRadius: 12)
                 }
             }
-        } else if !store.suwayomiConfig.isConfigured && store.directRepos.enabledMangaModules.isEmpty && !KomaPCBridgeService.shared.isConfiguredOrDiscovered && offlineRecords.isEmpty {
+        } else if isUnconfiguredAndEmpty {
             Text("Add an add-on source, connect Suwayomi, or open Koma on your PC on home Wi-Fi.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -3967,23 +4003,7 @@ private struct SuwayomiMangaSection: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(chapterRanges.indices, id: \.self) { idx in
-                            let active = selectedRangeIndex == idx
-                            Button {
-                                selectedRangeIndex = idx
-                            } label: {
-                                Text(chapterRanges[idx].label)
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        active
-                                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                                            : AnyShapeStyle(Color.primary.opacity(0.07)),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(active ? .white : .primary)
-                            }
-                            .buttonStyle(.plain)
+                            chapterRangeChip(index: idx, label: chapterRanges[idx].label)
                         }
                     }
                 }
@@ -3995,6 +4015,25 @@ private struct SuwayomiMangaSection: View {
                 }
             }
         }
+    }
+
+    private func chapterRangeChip(index: Int, label: String) -> some View {
+        let active: Bool = selectedRangeIndex == index
+        let bgStyle: AnyShapeStyle = active
+            ? AnyShapeStyle(store.selectedTheme.accentGradient)
+            : AnyShapeStyle(Color.primary.opacity(0.07))
+        let fgColor: Color = active ? .white : .primary
+        return Button {
+            selectedRangeIndex = index
+        } label: {
+            Text(label)
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(bgStyle, in: Capsule())
+                .foregroundStyle(fgColor)
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
