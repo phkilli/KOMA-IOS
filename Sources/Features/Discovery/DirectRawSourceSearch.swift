@@ -229,7 +229,12 @@ final class RawSourceSearchController {
         // 4. Windows PC Bridge sources (when discovered or configured)
         let pcBridge = KomaPCBridgeService.shared
         if pcBridge.isConfiguredOrDiscovered {
-            let pcSources = (try? await pcBridge.fetchSources()) ?? pcBridge.cachedSources
+            let pcSources: [PCBridgeSource]
+            if let fetched = try? await pcBridge.fetchSources() {
+                pcSources = fetched
+            } else {
+                pcSources = pcBridge.cachedSources
+            }
             for src in pcSources {
                 if !allowNsfw && src.isNsfw == true { continue }
                 let kind: RawSourceMediaKind = src.kind.lowercased() == "anime" ? .anime : .manga

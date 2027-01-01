@@ -330,13 +330,18 @@ struct SeanimeProviderSearchSheet: View {
                 // 3. Query Windows PC Bridge anime sources (local folder, seanimejs, komajs, PC extensions)
                 let pcBridge = KomaPCBridgeService.shared
                 let targetAniListId = item.anilistId
+                let allowNSFW = store.showNSFWContent
                 if pcBridge.isConfiguredOrDiscovered, let primaryTitle = candidateTitles.first {
                     topGroup.addTask {
-                        let pcSources: [PCBridgeSource]
-                        if !pcBridge.cachedSources.isEmpty {
-                            pcSources = pcBridge.cachedSources.filter { $0.kind.lowercased() == "anime" && (store.showNSFWContent || $0.isNsfw != true) }
+                        let cached = await pcBridge.cachedSources
+                        let allPCSources: [PCBridgeSource]
+                        if !cached.isEmpty {
+                            allPCSources = cached
                         } else {
-                            pcSources = ((try? await pcBridge.fetchSources()) ?? []).filter { $0.kind.lowercased() == "anime" && (store.showNSFWContent || $0.isNsfw != true) }
+                            allPCSources = (try? await pcBridge.fetchSources()) ?? []
+                        }
+                        let pcSources = allPCSources.filter {
+                            $0.kind.lowercased() == "anime" && (allowNSFW || $0.isNsfw != true)
                         }
                         guard !pcSources.isEmpty, !Task.isCancelled else { return }
 
@@ -348,7 +353,12 @@ struct SeanimeProviderSearchSheet: View {
                             guard !Task.isCancelled else { break }
                             var pcEps: [PCBridgeEpisode] = []
                             if src.id == "local:anime" {
-                                let localItems = (try? await pcBridge.fetchLocalLibrary()) ?? pcBridge.cachedLocalLibrary
+                                let localItems: [PCBridgeLocalItem]
+                                if let fetchedLocal = try? await pcBridge.fetchLocalLibrary() {
+                                    localItems = fetchedLocal
+                                } else {
+                                    localItems = await pcBridge.cachedLocalLibrary
+                                }
                                 let matchingLocal = localItems.filter { localItem in
                                     guard localItem.mediaType == "anime" else { return false }
                                     if let targetId = targetAniListId, localItem.anilistId == targetId { return true }

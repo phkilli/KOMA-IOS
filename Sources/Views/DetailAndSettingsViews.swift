@@ -3827,146 +3827,9 @@ private struct SuwayomiMangaSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Chapters")
-                        .font(.headline)
-                    if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
-                        Text("PC · \(bridgeName)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if let directMod = activeDirectModule {
-                        Text(directMod.name)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if let matchedManga {
-                        Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if !offlineRecords.isEmpty {
-                        Text("\(offlineRecords.count) chapter(s) downloaded offline")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                Spacer()
-
-                if store.canUseSuwayomi || KomaPCBridgeService.shared.isConfiguredOrDiscovered || !store.directRepos.enabledMangaModules.isEmpty {
-                    let sourceChipLabel = activePCBridgeSourceName.map { "PC · \($0)" }
-                        ?? activeDirectModule?.name
-                        ?? store.sourceMappings.mangaMapping(for: item)?.sourceName
-                        ?? matchedManga?.sourceName
-                        ?? "Auto"
-                    Button {
-                        showMatchPicker = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Source: \(sourceChipLabel)")
-                                .lineLimit(1)
-                            Image(systemName: "arrow.left.arrow.right")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        Task { await loadChapters(refreshOnline: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption.weight(.bold))
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                    }
-                    .disabled(isLoading)
-                }
-            }
-
-            if isLoading {
-                VStack(spacing: 8) {
-                    ForEach(0..<4, id: \.self) { _ in
-                        KomaShimmerBlock(height: 46, cornerRadius: 12)
-                    }
-                }
-            } else if !store.suwayomiConfig.isConfigured && store.directRepos.enabledMangaModules.isEmpty && !KomaPCBridgeService.shared.isConfiguredOrDiscovered && offlineRecords.isEmpty {
-                Text("Add an add-on source, connect Suwayomi, or open Koma on your PC on home Wi-Fi.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if let errorMessage, effectiveChaptersDescending.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    if store.suwayomiConfig.isConfigured {
-                        Button("Search Suwayomi Manually") {
-                            showMatchPicker = true
-                        }
-                        .font(.caption.weight(.bold))
-                    }
-                }
-            }
-
-            if !effectiveChaptersDescending.isEmpty {
-                HStack {
-                    Text("\(effectiveChaptersDescending.count) Chapters")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            sortDescending.toggle()
-                            selectedRangeIndex = 0
-                        }
-                    } label: {
-                        Label(sortDescending ? "Newest" : "Oldest", systemImage: "arrow.up.arrow.down")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if !chapterRanges.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(chapterRanges.indices, id: \.self) { idx in
-                                let active = selectedRangeIndex == idx
-                                Button {
-                                    selectedRangeIndex = idx
-                                } label: {
-                                    Text(chapterRanges[idx].label)
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            active
-                                                ? AnyShapeStyle(store.selectedTheme.accentGradient)
-                                                : AnyShapeStyle(Color.primary.opacity(0.07)),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(active ? .white : .primary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-                LazyVStack(spacing: 8) {
-                    ForEach(displayedChapters) { ch in
-                        chapterRow(ch)
-                    }
-                }
-            }
+            headerView
+            statusView
+            chaptersListView
         }
         .padding(16)
         .komaEditorialCard(cornerRadius: 18)
@@ -3976,71 +3839,234 @@ private struct SuwayomiMangaSection: View {
             }
         }
         .sheet(isPresented: $showMatchPicker) {
-            let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
-            SuwayomiMatchPickerSheet(
-                initialQuery: item.title,
-                alternativeTitles: altTitles,
-                onSelect: { selected in
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    activePCBridgeSourceId = nil
-                    activePCBridgeSourceName = nil
-                    pcBridgeChapters = []
-                    activeDirectModule = nil
-                    activeDirectChapters = []
-                    store.saveSuwayomiMangaId(selected.id, for: item.id)
-                    store.sourceMappings.pinMangaSource(
-                        for: item,
-                        sourceId: selected.sourceId ?? "suwayomi",
-                        sourceName: selected.sourceName ?? "Suwayomi",
-                        suwayomiMangaId: selected.id,
-                        mangaTitle: selected.title
-                    )
-                    store.scheduleCloudSyncPush()
-                    matchedManga = selected
-                    Task { await loadChapters(refreshOnline: true) }
-                },
-                onSelectPCBridge: { source, media in
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    isLoading = true
-                    errorMessage = nil
-                    Task {
-                        defer { isLoading = false }
-                        do {
-                            let chs = try await KomaPCBridgeService.shared.fetchChapters(sourceId: source.id, url: media.url)
-                                .sorted { $0.chapterNumber > $1.chapterNumber }
-                            activePCBridgeSourceId = source.id
-                            activePCBridgeSourceName = source.name
-                            pcBridgeChapters = chs
-                            activeDirectModule = nil
-                            activeDirectChapters = []
-                            chapters = chs.enumerated().map { idx, ch in
-                                SuwayomiChapter(
-                                    id: -(idx + 1),
-                                    mangaId: 0,
-                                    name: ch.name,
-                                    chapterNumber: ch.chapterNumber,
-                                    isRead: false,
-                                    isDownloaded: false,
-                                    pageCount: 0,
-                                    scanlator: source.name,
-                                    uploadDate: nil,
-                                    lastPageRead: 0
-                                )
-                            }
-                            if chs.isEmpty {
-                                errorMessage = "No chapters found on \(source.name)."
-                            }
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
-                    }
-                }
-            )
-            .environmentObject(store)
+            matchPickerSheetView
         }
         .fullScreenCover(item: $readerContext) { ctx in
             MangaReaderView(context: ctx)
                 .environmentObject(store)
+        }
+    }
+
+    @ViewBuilder
+    private var headerView: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Chapters")
+                    .font(.headline)
+                if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
+                    Text("PC · \(bridgeName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let directMod = activeDirectModule {
+                    Text(directMod.name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let matchedManga {
+                    Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !offlineRecords.isEmpty {
+                    Text("\(offlineRecords.count) chapter(s) downloaded offline")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
+
+            Spacer()
+
+            if store.canUseSuwayomi || KomaPCBridgeService.shared.isConfiguredOrDiscovered || !store.directRepos.enabledMangaModules.isEmpty {
+                let sourceChipLabel = activePCBridgeSourceName.map { "PC · \($0)" }
+                    ?? activeDirectModule?.name
+                    ?? store.sourceMappings.mangaMapping(for: item)?.sourceName
+                    ?? matchedManga?.sourceName
+                    ?? "Auto"
+                Button {
+                    showMatchPicker = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Source: \(sourceChipLabel)")
+                            .lineLimit(1)
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await loadChapters(refreshOnline: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .disabled(isLoading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusView: some View {
+        if isLoading {
+            VStack(spacing: 8) {
+                ForEach(0..<4, id: \.self) { _ in
+                    KomaShimmerBlock(height: 46, cornerRadius: 12)
+                }
+            }
+        } else if !store.suwayomiConfig.isConfigured && store.directRepos.enabledMangaModules.isEmpty && !KomaPCBridgeService.shared.isConfiguredOrDiscovered && offlineRecords.isEmpty {
+            Text("Add an add-on source, connect Suwayomi, or open Koma on your PC on home Wi-Fi.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if let errorMessage, effectiveChaptersDescending.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                if store.suwayomiConfig.isConfigured {
+                    Button("Search Suwayomi Manually") {
+                        showMatchPicker = true
+                    }
+                    .font(.caption.weight(.bold))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chaptersListView: some View {
+        if !effectiveChaptersDescending.isEmpty {
+            HStack {
+                Text("\(effectiveChaptersDescending.count) Chapters")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        sortDescending.toggle()
+                        selectedRangeIndex = 0
+                    }
+                } label: {
+                    Label(sortDescending ? "Newest" : "Oldest", systemImage: "arrow.up.arrow.down")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !chapterRanges.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(chapterRanges.indices, id: \.self) { idx in
+                            let active = selectedRangeIndex == idx
+                            Button {
+                                selectedRangeIndex = idx
+                            } label: {
+                                Text(chapterRanges[idx].label)
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        active
+                                            ? AnyShapeStyle(store.selectedTheme.accentGradient)
+                                            : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(active ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            LazyVStack(spacing: 8) {
+                ForEach(displayedChapters) { ch in
+                    chapterRow(ch)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var matchPickerSheetView: some View {
+        let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+        SuwayomiMatchPickerSheet(
+            initialQuery: item.title,
+            alternativeTitles: altTitles,
+            onSelect: { selected in
+                handleSuwayomiSelection(selected)
+            },
+            onSelectPCBridge: { source, media in
+                handlePCBridgeSelection(source: source, media: media)
+            }
+        )
+        .environmentObject(store)
+    }
+
+    private func handleSuwayomiSelection(_ selected: SuwayomiManga) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        activePCBridgeSourceId = nil
+        activePCBridgeSourceName = nil
+        pcBridgeChapters = []
+        activeDirectModule = nil
+        activeDirectChapters = []
+        store.saveSuwayomiMangaId(selected.id, for: item.id)
+        store.sourceMappings.pinMangaSource(
+            for: item,
+            sourceId: selected.sourceId ?? "suwayomi",
+            sourceName: selected.sourceName ?? "Suwayomi",
+            suwayomiMangaId: selected.id,
+            mangaTitle: selected.title
+        )
+        store.scheduleCloudSyncPush()
+        matchedManga = selected
+        Task { await loadChapters(refreshOnline: true) }
+    }
+
+    private func handlePCBridgeSelection(source: PCBridgeSource, media: PCBridgeMediaItem) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isLoading = true
+        errorMessage = nil
+        Task {
+            defer { isLoading = false }
+            do {
+                let chs = try await KomaPCBridgeService.shared.fetchChapters(sourceId: source.id, url: media.url)
+                    .sorted { $0.chapterNumber > $1.chapterNumber }
+                activePCBridgeSourceId = source.id
+                activePCBridgeSourceName = source.name
+                pcBridgeChapters = chs
+                activeDirectModule = nil
+                activeDirectChapters = []
+                chapters = chs.enumerated().map { idx, ch in
+                    SuwayomiChapter(
+                        id: -(idx + 1),
+                        mangaId: 0,
+                        name: ch.name,
+                        chapterNumber: ch.chapterNumber,
+                        isRead: false,
+                        isDownloaded: false,
+                        pageCount: 0,
+                        scanlator: source.name,
+                        uploadDate: nil,
+                        lastPageRead: 0
+                    )
+                }
+                if chs.isEmpty {
+                    errorMessage = "No chapters found on \(source.name)."
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -4534,7 +4560,12 @@ private struct SuwayomiMatchPickerSheet: View {
                 if canQueryPC {
                     group.addTask { @MainActor in
                         let pcBridge = KomaPCBridgeService.shared
-                        let allSources = (try? await pcBridge.fetchSources()) ?? pcBridge.cachedSources
+                        let allSources: [PCBridgeSource]
+                        if let fetched = try? await pcBridge.fetchSources() {
+                            allSources = fetched
+                        } else {
+                            allSources = pcBridge.cachedSources
+                        }
                         let mangaSources = allSources.filter {
                             $0.kind.lowercased() == "manga" && (includeNsfw || $0.isNsfw != true)
                         }

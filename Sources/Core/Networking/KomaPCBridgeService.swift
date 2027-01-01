@@ -95,7 +95,7 @@ struct DiscoveredPCBridgePeer: Identifiable, Hashable, Sendable {
 @Observable
 final class KomaPCBridgeService {
     static let shared = KomaPCBridgeService()
-    static let defaultBridgePort: Int = 45821
+    nonisolated static let defaultBridgePort: Int = 45821
 
     var manualBridgeURL: String {
         didSet {
@@ -576,7 +576,12 @@ final class KomaPCBridgeService {
 
         for src in sources {
             if src.id == "local:manga" {
-                let localItems = (try? await fetchLocalLibrary()) ?? cachedLocalLibrary
+                let localItems: [PCBridgeLocalItem]
+                if let fetchedLocal = try? await fetchLocalLibrary() {
+                    localItems = fetchedLocal
+                } else {
+                    localItems = cachedLocalLibrary
+                }
                 let matchingLocal = localItems.filter { item in
                     guard item.mediaType == "manga" else { return false }
                     if let alId = anilistId, item.anilistId == alId { return true }
