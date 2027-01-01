@@ -473,7 +473,7 @@ struct SearchView: View {
     @State private var showStudio = false
     @State private var showPCBridgeBrowser = false
     @State private var showRawSourcePicker = false
-    @State private var selectedRawItem: RawSourceResultItem? = nil
+    @State private var selectedRawNav: RawMediaNavigationTarget? = nil
     @State private var rawController = RawSourceSearchController()
     @State private var browsingDirectModule: DirectSourceModule? = nil
     @State private var browsingInitialCategory: DirectRepoCategory? = nil
@@ -507,6 +507,7 @@ struct SearchView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .accessibilityIdentifier("koma_search_mode_picker")
                         .padding(.horizontal, 16)
                         .onChange(of: searchMode) { _, newMode in
                             if newMode == .directSources {
@@ -643,8 +644,8 @@ struct SearchView: View {
                 }
                 .environmentObject(store)
             }
-            .sheet(item: $selectedRawItem) { rawItem in
-                RawMediaDetailSheet(item: rawItem)
+            .navigationDestination(item: $selectedRawNav) { nav in
+                MediaDetailView(item: nav.item, pinnedRawSource: nav.pinnedSource)
                     .environmentObject(store)
             }
             .sheet(item: $browsingDirectModule) { mod in
@@ -740,6 +741,7 @@ struct SearchView: View {
             Spacer()
         }
         .padding(.horizontal, 16)
+        .accessibilityIdentifier("koma_direct_sources_bar")
         .task(id: selectedSingleDirectModule?.id ?? "") {
             await refreshInlineDirectTaxonomy()
         }
@@ -1032,7 +1034,7 @@ struct SearchView: View {
 
     private func rawResultRow(_ rawItem: RawSourceResultItem) -> some View {
         Button {
-            selectedRawItem = rawItem
+            selectedRawNav = rawItem.makeNavigationTarget(store: store)
         } label: {
             HStack(spacing: 12) {
                 PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)

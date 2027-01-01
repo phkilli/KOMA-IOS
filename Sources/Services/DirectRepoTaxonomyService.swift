@@ -233,7 +233,7 @@ actor DirectRepoTaxonomyService {
 
     // MARK: - HTML Parsers (DooPlay / Madara / WordPress / Generic Anime & Manga Sites)
 
-    private static func parseHomepageTaxonomy(html: String, baseURL: URL) -> (sections: [DirectRepoCategory], genres: [DirectRepoCategory]) {
+    static func parseHomepageTaxonomy(html: String, baseURL: URL) -> (sections: [DirectRepoCategory], genres: [DirectRepoCategory]) {
         extractTaxonomyLinks(html: html, baseURL: baseURL, genresOnly: false)
     }
 
@@ -311,7 +311,7 @@ actor DirectRepoTaxonomyService {
         return (Array(sections.prefix(12)), Array(sortedGenres.prefix(80)))
     }
 
-    private static func parseListingCards(html: String, baseURL: URL, module: DirectSourceModule) -> [DirectMediaResult] {
+    static func parseListingCards(html: String, baseURL: URL, module: DirectSourceModule) -> [DirectMediaResult] {
         var blocks: [String] = matchBlocks(in: html, pattern: #"<article\b[^>]*>[\s\S]*?</article>"#)
         if blocks.isEmpty {
             blocks = matchBlocks(in: html, pattern: #"<div\b[^>]*class=["'][^"']*\b(?:bsx|item|post-item|page-item-detail|utao|card)\b[^"']*["'][^>]*>[\s\S]{30,1800}?</div>\s*</div>"#)

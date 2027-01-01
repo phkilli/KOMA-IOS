@@ -8,6 +8,7 @@ struct MediaDetailView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let item: MediaItem
     let preferDubOverride: Bool?
+    let pinnedRawSource: PinnedRawSourceContext?
 
     @State private var status: TrackStatus
     @State private var progress: Int
@@ -25,6 +26,14 @@ struct MediaDetailView: View {
     @State private var showRemapAlert = false
     @State private var remapInput = ""
     @State private var dismissedWelcomeBack = false
+    @State private var rawSynopsis: String?
+    @State private var rawGenres: [DirectRepoCategory] = []
+    @State private var browsingGenreCategory: DirectRepoCategory?
+    @State private var showAniListLinker = false
+    @State private var linkSearchQuery = ""
+    @State private var linkSearchResults: [MediaItem] = []
+    @State private var isSearchingAniListLink = false
+    @State private var linkedAniListItem: MediaItem?
 
     // Direct Hero Resume Launchers
     @State private var heroPlayerContext: AnimePlayerLaunchContext?
@@ -33,13 +42,19 @@ struct MediaDetailView: View {
     @State private var showHeroAskPlayer = false
     @State private var heroAskEpisode = 1
 
-    init(item: MediaItem, preferDubOverride: Bool? = nil) {
+    init(
+        item: MediaItem,
+        preferDubOverride: Bool? = nil,
+        pinnedRawSource: PinnedRawSourceContext? = nil
+    ) {
         self.item = item
         self.preferDubOverride = preferDubOverride
+        self.pinnedRawSource = pinnedRawSource
         _status = State(initialValue: item.status ?? .planning)
         _progress = State(initialValue: item.progress)
         _score = State(initialValue: Double(item.score))
         _titlePalette = State(initialValue: TitleThemePalette.fromHex(item.accentHex, fallback: .pink))
+        _rawGenres = State(initialValue: pinnedRawSource?.categoryLinks ?? [])
     }
 
     private var liveItem: MediaItem {
@@ -208,12 +223,19 @@ struct MediaDetailView: View {
                             }
 
                             if item.category == .anime {
-                                SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
+                                SeanimeAnimeSection(
+                                    item: liveItem,
+                                    preferDubOverride: preferDubOverride,
+                                    pinnedRawSource: pinnedRawSource
+                                )
                                     .padding(.horizontal, 16)
                             }
 
                             if item.category == .manga {
-                                SuwayomiMangaSection(item: liveItem)
+                                SuwayomiMangaSection(
+                                    item: liveItem,
+                                    pinnedRawSource: pinnedRawSource
+                                )
                                     .padding(.horizontal, 16)
                             }
 
@@ -291,6 +313,24 @@ struct MediaDetailView: View {
         .sheet(isPresented: $showShelfPickerSheet) {
             CustomShelfPickerSheet(item: liveItem, accentColor: titlePalette.accent)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $showAniListLinker) {
+            aniListLinkerSheet
+        }
+        .sheet(item: $browsingGenreCategory) { genreCat in
+            if let pinned = pinnedRawSource,
+               pinned.sourceType == .directAddon,
+               let mod = store.directRepos.module(byId: pinned.sourceId) {
+                DirectRepoBrowseSheet(module: mod, initialCategory: genreCat)
+                    .environmentObject(store)
+            }
+        }
+        .navigationDestination(item: $linkedAniListItem) { linked in
+            MediaDetailView(item: linked, pinnedRawSource: pinnedRawSource)
+                .environmentObject(store)
+        }
+        .task(id: item.id) {
+            await loadPinnedRawMetadataIfNeeded()
         }
         .alert("Remap Source Title", isPresented: $showRemapAlert) {
             TextField("Custom Seanime / Suwayomi / KomaJS title", text: $remapInput)
@@ -491,11 +531,18 @@ struct MediaDetailView: View {
                     }
 
                     if item.category == .anime {
-                        SeanimeAnimeSection(item: liveItem, preferDubOverride: preferDubOverride)
+                        SeanimeAnimeSection(
+                            item: liveItem,
+                            preferDubOverride: preferDubOverride,
+                            pinnedRawSource: pinnedRawSource
+                        )
                     }
 
                     if item.category == .manga {
-                        SuwayomiMangaSection(item: liveItem)
+                        SuwayomiMangaSection(
+                            item: liveItem,
+                            pinnedRawSource: pinnedRawSource
+                        )
                     }
 
                     synopsisAndGenresCard
@@ -585,6 +632,16 @@ struct MediaDetailView: View {
                                 .padding(.vertical, 3.5)
                                 .background(Color.white.opacity(0.14), in: Capsule())
                             }
+
+                            if let pinned = pinnedRawSource {
+                                Text(pinned.sourceName)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(Color.white.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
                         }
 
                         Text(item.title)
@@ -610,6 +667,7 @@ struct MediaDetailView: View {
             .offset(y: offsetY)
         }
         .frame(height: 340)
+        .accessibilityIdentifier("koma_media_detail_hero")
     }
 
     // MARK: - Primary CTA & Quick Actions
@@ -916,30 +974,166 @@ struct MediaDetailView: View {
     }
 
     private var synopsisAndGenresCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let displayedSynopsis: String = {
+            if let rawSynopsis, !rawSynopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return rawSynopsis
+            }
+            return item.synopsis
+        }()
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Synopsis")
                 .font(.headline)
-            Text(item.synopsis)
+            Text(displayedSynopsis)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !item.genres.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(item.genres, id: \.self) { genre in
-                            Text(genre)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.07), in: Capsule())
-                        }
-                    }
+            if !rawGenres.isEmpty {
+                clickableRawGenresStrip
+            } else if !item.genres.isEmpty {
+                staticGenresStrip
+            }
+
+            if item.anilistId == nil {
+                Button {
+                    linkSearchQuery = item.title
+                    showAniListLinker = true
+                    Task { await searchAniListForLink() }
+                } label: {
+                    Label("Link to AniList", systemImage: "link")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(titlePalette.accent.opacity(0.18), in: Capsule())
+                        .foregroundStyle(titlePalette.accent)
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(16)
         .komaEditorialCard(cornerRadius: 18)
+    }
+
+    private var clickableRawGenresStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(rawGenres.prefix(16)) { cat in
+                    Button {
+                        if pinnedRawSource?.sourceType == .directAddon {
+                            browsingGenreCategory = cat
+                        }
+                    } label: {
+                        Text(cat.title)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(titlePalette.accent.opacity(0.16), in: Capsule())
+                            .foregroundStyle(titlePalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var staticGenresStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(item.genres, id: \.self) { genre in
+                    Text(genre)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+            }
+        }
+    }
+
+    private var aniListLinkerSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("Search AniList...", text: $linkSearchQuery)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await searchAniListForLink() } }
+                        Button("Search") {
+                            Task { await searchAniListForLink() }
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+                if isSearchingAniListLink {
+                    Section { ProgressView("Searching AniList...") }
+                } else {
+                    Section("Matches (\(linkSearchResults.count))") {
+                        ForEach(linkSearchResults) { match in
+                            Button {
+                                showAniListLinker = false
+                                linkedAniListItem = match
+                            } label: {
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: match.coverURL, cornerRadius: 8)
+                                        .frame(width: 40, height: 56)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(match.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text([match.format, match.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Link to AniList")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close") { showAniListLinker = false }
+                }
+            }
+        }
+    }
+
+    private func loadPinnedRawMetadataIfNeeded() async {
+        guard let pinned = pinnedRawSource else { return }
+        if pinned.sourceType == .directAddon,
+           let mod = store.directRepos.module(byId: pinned.sourceId) {
+            let meta = await DirectRepoTaxonomyService.shared.fetchItemGenres(
+                itemURL: pinned.rawUrl.isEmpty ? pinned.rawMediaId : pinned.rawUrl,
+                module: mod,
+                runtime: store.jsRuntime
+            )
+            if let desc = meta.synopsis, !desc.isEmpty {
+                rawSynopsis = desc
+            }
+            if !meta.genres.isEmpty {
+                rawGenres = meta.genres
+            }
+        } else if pinned.sourceType == .pcBridge {
+            if let detail = try? await KomaPCBridgeService.shared.fetchDetails(sourceId: pinned.sourceId, url: pinned.rawUrl) {
+                if let desc = detail.description, !desc.isEmpty {
+                    rawSynopsis = desc
+                }
+                if let g = detail.genres, !g.isEmpty {
+                    rawGenres = g.map { DirectRepoCategory(id: $0.lowercased(), title: $0, url: $0, kind: .genre) }
+                }
+            }
+        }
+    }
+
+    private func searchAniListForLink() async {
+        let q = linkSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearchingAniListLink = true
+        defer { isSearchingAniListLink = false }
+        let cat: MediaCategory = item.category == .manga ? .manga : .anime
+        linkSearchResults = (try? await store.aniList.search(query: q, category: cat, includeAdult: store.showNSFWContent)) ?? []
     }
 
     private var relationsSection: some View {
@@ -1047,6 +1241,46 @@ struct MediaDetailView: View {
     private func launchHeroInternalAnime(episodeNumber: Int, dub: Bool, provider: String) async {
         isLaunchingHeroMedia = true
         defer { isLaunchingHeroMedia = false }
+
+        if let pinned = pinnedRawSource, pinned.mediaCategory == .anime {
+            if pinned.sourceType == .directAddon,
+               let mod = store.directRepos.module(byId: pinned.sourceId) {
+                let directEps = (try? await store.jsRuntime.getEpisodes(module: mod, mediaId: pinned.rawMediaId)) ?? []
+                let mappedEps = directEps.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                let eps = mappedEps.isEmpty
+                    ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
+                    : mappedEps
+                heroPlayerContext = AnimePlayerLaunchContext(
+                    item: liveItem,
+                    episodes: eps,
+                    initialEpisodeNumber: episodeNumber,
+                    initialProvider: mod.id,
+                    initialDub: dub,
+                    providers: store.seanimeProviders,
+                    directModule: mod,
+                    directMediaId: pinned.rawMediaId,
+                    directEpisodes: directEps
+                )
+                return
+            } else if pinned.sourceType == .pcBridge {
+                let pcEps = (try? await KomaPCBridgeService.shared.fetchEpisodes(sourceId: pinned.sourceId, url: pinned.rawUrl))?
+                    .sorted { $0.episodeNumber < $1.episodeNumber } ?? []
+                let mappedEps = pcEps.map {
+                    SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+                }
+                heroPlayerContext = AnimePlayerLaunchContext(
+                    item: liveItem,
+                    episodes: mappedEps.isEmpty ? [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)] : mappedEps,
+                    initialEpisodeNumber: episodeNumber,
+                    initialProvider: pinned.sourceId,
+                    initialDub: false,
+                    providers: [],
+                    pcBridgeSourceId: pinned.sourceId,
+                    pcBridgeEpisodes: pcEps
+                )
+                return
+            }
+        }
 
         let boundDirect = store.sourceMode.allowsDirectRepos ? store.directAnimeBinding(for: item.id) : nil
         let explicitDirectMod = store.sourceMode.allowsDirectRepos
@@ -1180,6 +1414,60 @@ struct MediaDetailView: View {
     }
 
     private func launchHeroMangaReader() async {
+        if let pinned = pinnedRawSource, pinned.mediaCategory == .manga {
+            isLaunchingHeroMedia = true
+            defer { isLaunchingHeroMedia = false }
+            if pinned.sourceType == .directAddon,
+               let mod = store.directRepos.module(byId: pinned.sourceId),
+               let fetched = try? await store.jsRuntime.getChapters(module: mod, mediaId: pinned.rawMediaId),
+               !fetched.isEmpty {
+                let ascDirect = fetched.sorted { $0.number < $1.number }
+                let mapped = ascDirect.map { $0.asSuwayomiChapter() }
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: mapped,
+                    initialIndex: 0,
+                    directModule: mod,
+                    directChapters: ascDirect,
+                    directMangaId: pinned.rawMediaId
+                )
+                return
+            } else if pinned.sourceType == .pcBridge,
+                      let fetched = try? await KomaPCBridgeService.shared.fetchChapters(sourceId: pinned.sourceId, url: pinned.rawUrl),
+                      !fetched.isEmpty {
+                let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
+                let mapped = asc.enumerated().map { offset, ch in
+                    SuwayomiChapter(
+                        id: -(offset + 1),
+                        mangaId: 0,
+                        name: ch.name,
+                        chapterNumber: ch.chapterNumber,
+                        isRead: false,
+                        isDownloaded: false,
+                        pageCount: 0,
+                        scanlator: pinned.sourceName,
+                        uploadDate: nil,
+                        lastPageRead: 0
+                    )
+                }
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: mapped,
+                    initialIndex: 0,
+                    pcBridgeSourceId: pinned.sourceId,
+                    pcBridgeChapterURLs: asc.map(\.url)
+                )
+                return
+            } else if pinned.sourceType == .suwayomi,
+                      let swId = pinned.suwayomiMangaId,
+                      let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: swId, refreshOnline: true),
+                      !fetched.isEmpty {
+                let asc = fetched.sorted { $0.chapterNumber < $1.chapterNumber }
+                heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: 0)
+                return
+            }
+        }
+
         let offline = store.offlineChapters.chapters(for: item.id)
         let hasDirectManga = !store.directRepos.enabledMangaModules.isEmpty
 
@@ -2593,6 +2881,7 @@ private struct SeanimeAnimeSection: View {
     @EnvironmentObject var store: KomaStore
     let item: MediaItem
     var preferDubOverride: Bool? = nil
+    var pinnedRawSource: PinnedRawSourceContext? = nil
 
     @State private var selectedProvider: String = ""
     @State private var isDub: Bool = false
@@ -3059,7 +3348,10 @@ private struct SeanimeAnimeSection: View {
         let watched = ep.number <= currentProgress || (localEp?.isCompleted == true)
         let rich = richMetadata[ep.number]
         let thumbURL = rich?.thumbnailURL ?? ep.image ?? item.bannerURL ?? item.coverURL
-        let epTitle = (rich?.title?.isEmpty == false ? rich?.title : ep.title) ?? "Episode \(ep.number)"
+        let epTitle = SeanimeService.formattedEpisodeTitle(
+            number: ep.number,
+            rawTitle: (rich?.title?.isEmpty == false) ? rich?.title : ep.title
+        )
         let shouldBlur = blurUnwatchedThumbnails && !watched
 
         return HStack(spacing: 12) {
@@ -3432,6 +3724,52 @@ private struct SeanimeAnimeSection: View {
         revertProviderOnEmpty: String? = nil
     ) async {
         guard !store.isEffectivelyOffline else { return }
+
+        if let pinned = pinnedRawSource, pinned.mediaCategory == .anime {
+            isLoading = true
+            errorMessage = nil
+            defer { isLoading = false }
+            if pinned.sourceType == .directAddon,
+               let mod = store.directRepos.module(byId: pinned.sourceId) {
+                do {
+                    let fetched = try await store.jsRuntime.getEpisodes(module: mod, mediaId: pinned.rawMediaId)
+                    activeDirectModule = mod
+                    activeDirectMediaId = pinned.rawMediaId
+                    directEpisodes = fetched
+                    selectedProvider = mod.id
+                    episodes = fetched.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
+                    if fetched.isEmpty {
+                        errorMessage = "No episodes returned by \(mod.name)."
+                    }
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+                return
+            } else if pinned.sourceType == .pcBridge {
+                do {
+                    let pcEps = try await KomaPCBridgeService.shared.fetchEpisodes(sourceId: pinned.sourceId, url: pinned.rawUrl)
+                        .sorted { $0.episodeNumber < $1.episodeNumber }
+                    activePCBridgeSourceId = pinned.sourceId
+                    activePCBridgeSourceName = pinned.sourceName
+                    pcBridgeEpisodes = pcEps
+                    selectedProvider = "pcbridge:\(pinned.sourceId)"
+                    episodes = pcEps.map {
+                        SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+                    }
+                    if pcEps.isEmpty {
+                        errorMessage = "No episodes returned by \(pinned.sourceName)."
+                    }
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+                return
+            } else if pinned.sourceType == .seanime, !pinned.preloadedSeanimeEpisodes.isEmpty {
+                selectedProvider = pinned.sourceId
+                episodes = pinned.preloadedSeanimeEpisodes
+                return
+            }
+        }
+
         let boundDirect = store.sourceMode.allowsDirectRepos ? store.directAnimeBinding(for: item.id) : nil
         let explicitDirectMod = store.sourceMode.allowsDirectRepos
             ? (activeDirectModule
@@ -3631,6 +3969,7 @@ private struct SeanimeAnimeSection: View {
 private struct SuwayomiMangaSection: View {
     @EnvironmentObject var store: KomaStore
     let item: MediaItem
+    var pinnedRawSource: PinnedRawSourceContext? = nil
 
     @State private var matchedManga: SuwayomiManga?
     @State private var chapters: [SuwayomiChapter] = []
@@ -4134,6 +4473,53 @@ private struct SuwayomiMangaSection: View {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
+
+        if let pinned = pinnedRawSource, pinned.mediaCategory == .manga {
+            if pinned.sourceType == .directAddon,
+               let mod = store.directRepos.module(byId: pinned.sourceId),
+               let fetched = try? await store.jsRuntime.getChapters(module: mod, mediaId: pinned.rawMediaId),
+               !fetched.isEmpty {
+                let descDirect = fetched.sorted { $0.number > $1.number }
+                activeDirectModule = mod
+                activeDirectChapters = descDirect
+                activeDirectMangaId = pinned.rawMediaId
+                activePCBridgeSourceId = nil
+                activePCBridgeSourceName = nil
+                pcBridgeChapters = []
+                chapters = descDirect.map { $0.asSuwayomiChapter() }
+                return
+            } else if pinned.sourceType == .pcBridge,
+                      let fetched = try? await KomaPCBridgeService.shared.fetchChapters(sourceId: pinned.sourceId, url: pinned.rawUrl),
+                      !fetched.isEmpty {
+                let descChs = fetched.sorted { $0.chapterNumber > $1.chapterNumber }
+                activePCBridgeSourceId = pinned.sourceId
+                activePCBridgeSourceName = pinned.sourceName
+                pcBridgeChapters = descChs
+                activeDirectModule = nil
+                activeDirectChapters = []
+                chapters = descChs.enumerated().map { idx, ch in
+                    SuwayomiChapter(
+                        id: -(idx + 1),
+                        mangaId: 0,
+                        name: ch.name,
+                        chapterNumber: ch.chapterNumber,
+                        isRead: false,
+                        isDownloaded: false,
+                        pageCount: 0,
+                        scanlator: pinned.sourceName,
+                        uploadDate: nil,
+                        lastPageRead: 0
+                    )
+                }
+                return
+            } else if pinned.sourceType == .suwayomi,
+                      let swId = pinned.suwayomiMangaId,
+                      let fetched = try? await store.suwayomi.fetchChapters(config: store.suwayomiConfig, mangaId: swId, refreshOnline: true),
+                      !fetched.isEmpty {
+                chapters = fetched
+                return
+            }
+        }
 
         if store.canUseSuwayomi {
             do {

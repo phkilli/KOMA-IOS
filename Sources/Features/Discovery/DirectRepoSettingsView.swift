@@ -106,6 +106,7 @@ struct DirectRepoSettingsView: View {
         }
         .padding(16)
         .komaLiquidGlass(.elevatedCard, tint: accent)
+        .accessibilityIdentifier("koma_direct_repos_hero")
     }
 
     private func heroHeaderRow(accent: Color, dotColor: Color) -> some View {
@@ -576,7 +577,7 @@ struct DirectRepoBrowseSheet: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String? = nil
     @State private var showFilterSheet = false
-    @State private var selectedRawItem: RawSourceResultItem? = nil
+    @State private var selectedRawNav: RawMediaNavigationTarget? = nil
 
     private var activeFilterCount: Int {
         selectedFilters.values.reduce(0) { $0 + $1.count }
@@ -648,8 +649,8 @@ struct DirectRepoBrowseSheet: View {
                     .environmentObject(store)
                 }
             }
-            .sheet(item: $selectedRawItem) { raw in
-                RawMediaDetailSheet(item: raw)
+            .navigationDestination(item: $selectedRawNav) { nav in
+                MediaDetailView(item: nav.item, pinnedRawSource: nav.pinnedSource)
                     .environmentObject(store)
             }
         }
@@ -748,7 +749,7 @@ struct DirectRepoBrowseSheet: View {
         let kind: RawSourceMediaKind = module.mediaType == .anime ? .anime : .manga
         let isAdult: Bool = KomaPCBridgeService.isLikelyAdultSource(name: module.name, id: module.id, isNsfwFlag: module.isNsfw)
         return Button {
-            selectedRawItem = RawSourceResultItem(
+            let raw = RawSourceResultItem(
                 id: "komajs:\(module.id)::\(entry.id)",
                 sourceDescriptorId: "komajs:\(module.id)",
                 sourceName: module.name,
@@ -760,6 +761,7 @@ struct DirectRepoBrowseSheet: View {
                 isNsfw: isAdult,
                 payload: .komaJS(module: module, result: entry)
             )
+            selectedRawNav = raw.makeNavigationTarget(store: store)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .topTrailing) {

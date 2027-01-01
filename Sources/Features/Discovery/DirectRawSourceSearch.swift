@@ -688,539 +688,123 @@ struct RawSourcePickerSheet: View {
     }
 }
 
-// MARK: - Direct Raw Media Detail Sheet (Watch/Read Immediately + Optional AniList Link)
+// MARK: - Unified Navigation Target (Pushes Real MediaDetailView)
 
-struct RawMediaDetailSheet: View {
-    @EnvironmentObject var store: KomaStore
-    @Environment(\.dismiss) private var dismiss
+struct RawMediaNavigationTarget: Identifiable, Hashable, Sendable {
+    let id: String
+    let item: MediaItem
+    let pinnedSource: PinnedRawSourceContext
+}
 
-    let item: RawSourceResultItem
+extension RawSourceResultItem {
+    @MainActor
+    func makeNavigationTarget(store: KomaStore) -> RawMediaNavigationTarget {
+        let cat: MediaCategory = mediaKind == .anime ? .anime : .manga
+        let pinned: PinnedRawSourceContext
+        var resolvedItem: MediaItem
 
-    @State private var isLoading = true
-    @State private var errorMessage: String? = nil
-    @State private var synopsis: String? = nil
-    @State private var genres: [String] = []
-    @State private var clickableGenres: [DirectRepoCategory] = []
-    @State private var browsingCategory: DirectRepoCategory? = nil
-
-    @State private var directEpisodes: [DirectEpisode] = []
-    @State private var seanimeEpisodes: [SeanimeEpisode] = []
-    @State private var pcEpisodes: [PCBridgeEpisode] = []
-
-    @State private var directChapters: [DirectChapter] = []
-    @State private var suwayomiChapters: [SuwayomiChapter] = []
-    @State private var pcChapters: [PCBridgeChapter] = []
-
-    @State private var playerContext: AnimePlayerLaunchContext? = nil
-    @State private var readerContext: ReaderLaunchContext? = nil
-
-    @State private var showAniListLinker = false
-    @State private var linkSearchQuery = ""
-    @State private var linkResults: [MediaItem] = []
-    @State private var isSearchingLink = false
-    @State private var linkedMediaItem: MediaItem? = nil
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack(alignment: .top, spacing: 14) {
-                        PosterImage(urlString: item.coverURL, cornerRadius: 12)
-                            .frame(width: 82, height: 118)
-                            .clipped()
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(item.title)
-                                .font(.headline.weight(.bold))
-                                .lineLimit(3)
-
-                            Label("\(item.sourceName) · \(item.backend.rawValue)", systemImage: item.backend.icon)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(store.selectedTheme.accentColor)
-
-                            if !clickableGenres.isEmpty {
-                                clickableGenresStrip
-                            } else if !genres.isEmpty {
-                                Text(genres.prefix(4).joined(separator: " · "))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-
-                            Button {
-                                linkSearchQuery = item.title
-                                showAniListLinker = true
-                                Task { await searchAniListForLink() }
-                            } label: {
-                                Label("Link to AniList", systemImage: "link")
-                                    .font(.caption.weight(.bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.primary.opacity(0.08), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
-                    if let synopsis, !synopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(synopsis)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if isLoading {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading from \(item.sourceName)...")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                } else if item.mediaKind == .anime {
-                    episodesSection
-                } else {
-                    chaptersSection
-                }
-            }
-            .navigationTitle(item.mediaKind == .anime ? "Episodes" : "Chapters")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
-                }
-            }
-            .task {
-                await loadItems()
-            }
-            .fullScreenCover(item: $playerContext) { ctx in
-                AnimePlayerView(context: ctx).environmentObject(store)
-            }
-            .fullScreenCover(item: $readerContext) { ctx in
-                MangaReaderView(context: ctx).environmentObject(store)
-            }
-            .sheet(isPresented: $showAniListLinker) {
-                aniListLinkSheet
-            }
-            .sheet(item: $linkedMediaItem) { linked in
-                NavigationStack {
-                    MediaDetailView(item: linked)
-                        .environmentObject(store)
-                }
-            }
-            .sheet(item: $browsingCategory) { genreCat in
-                if case .komaJS(let module, _) = item.payload {
-                    DirectRepoBrowseSheet(module: module, initialCategory: genreCat)
-                        .environmentObject(store)
-                }
-            }
-        }
-    }
-
-    private var clickableGenresStrip: some View {
-        let accent: Color = store.selectedTheme.accentColor
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(clickableGenres.prefix(12)) { cat in
-                    Button {
-                        if case .komaJS = item.payload {
-                            browsingCategory = cat
-                        }
-                    } label: {
-                        Text(cat.title)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(accent.opacity(0.16), in: Capsule())
-                            .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var episodesSection: some View {
-        switch item.payload {
+        switch payload {
         case .komaJS(let module, let result):
-            Section("Episodes (\(directEpisodes.count))") {
-                ForEach(directEpisodes) { ep in
-                    Button {
-                        let mapped = directEpisodes.map { SeanimeEpisode(number: $0.number, title: $0.title, image: nil, description: nil) }
-                        playerContext = AnimePlayerLaunchContext(
-                            item: item.asTemporaryMediaItem,
-                            episodes: mapped,
-                            initialEpisodeNumber: ep.number,
-                            initialProvider: module.id,
-                            initialDub: !ep.hasSub && ep.hasDub,
-                            providers: [],
-                            directModule: module,
-                            directMediaId: result.id,
-                            directEpisodes: directEpisodes
-                        )
-                    } label: {
-                        HStack {
-                            Text("Episode \(ep.number)" + (ep.title.map { " · \($0)" } ?? ""))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            if ep.hasDub {
-                                Text("DUB")
-                                    .font(.system(size: 9, weight: .heavy))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.green.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.green)
-                            }
-                            Image(systemName: "play.circle.fill")
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                    }
+            pinned = PinnedRawSourceContext(
+                sourceId: module.id,
+                sourceName: module.name,
+                sourceType: .directAddon,
+                rawMediaId: result.id,
+                rawUrl: result.id,
+                mediaCategory: cat,
+                isNsfw: isNsfw,
+                genres: result.genres,
+                categoryLinks: result.genres.map {
+                    DirectRepoCategory(id: $0.lowercased(), title: $0, url: $0, kind: .genre)
                 }
-            }
-
-        case .seanime(let provider, let anilistItem, _):
-            Section("Episodes (\(seanimeEpisodes.count))") {
-                ForEach(seanimeEpisodes) { ep in
-                    Button {
-                        playerContext = AnimePlayerLaunchContext(
-                            item: anilistItem,
-                            episodes: seanimeEpisodes,
-                            initialEpisodeNumber: ep.number,
-                            initialProvider: provider.id,
-                            initialDub: false,
-                            providers: store.seanimeProviders
-                        )
-                    } label: {
-                        HStack {
-                            Text("Episode \(ep.number)" + (ep.title.map { " · \($0)" } ?? ""))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "play.circle.fill")
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                    }
-                }
-            }
-
-        case .pcBridge(let source, _):
-            Section("Episodes (\(pcEpisodes.count))") {
-                ForEach(pcEpisodes) { ep in
-                    Button {
-                        launchPCEpisode(source: source, episode: ep)
-                    } label: {
-                        HStack {
-                            Text(ep.name.isEmpty ? "Episode \(Int(ep.episodeNumber))" : ep.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "play.circle.fill")
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                    }
-                }
-            }
-
-        case .suwayomi:
-            EmptyView()
+            )
+            resolvedItem = makeTemporaryMediaItem(category: cat, genres: result.genres)
+        case .seanime(let provider, let anilistItem, let eps):
+            pinned = PinnedRawSourceContext(
+                sourceId: provider.id,
+                sourceName: provider.name,
+                sourceType: .seanime,
+                rawMediaId: String(anilistItem.anilistId ?? 0),
+                rawUrl: "",
+                mediaCategory: .anime,
+                isNsfw: false,
+                genres: anilistItem.genres,
+                preloadedSeanimeEpisodes: eps
+            )
+            resolvedItem = anilistItem
+        case .suwayomi(let manga, let sourceId, let sourceName):
+            pinned = PinnedRawSourceContext(
+                sourceId: sourceId,
+                sourceName: sourceName,
+                sourceType: .suwayomi,
+                rawMediaId: String(manga.id),
+                rawUrl: "",
+                mediaCategory: .manga,
+                isNsfw: isNsfw,
+                suwayomiMangaId: manga.id
+            )
+            resolvedItem = makeTemporaryMediaItem(category: .manga, genres: [])
+        case .pcBridge(let source, let media):
+            pinned = PinnedRawSourceContext(
+                sourceId: source.id,
+                sourceName: source.name,
+                sourceType: .pcBridge,
+                rawMediaId: media.url,
+                rawUrl: media.url,
+                mediaCategory: cat,
+                isNsfw: isNsfw
+            )
+            resolvedItem = makeTemporaryMediaItem(category: cat, genres: [])
         }
-    }
 
-    @ViewBuilder
-    private var chaptersSection: some View {
-        switch item.payload {
-        case .komaJS(let module, let result):
-            Section("Chapters (\(directChapters.count))") {
-                ForEach(Array(directChapters.enumerated()), id: \.element.id) { idx, ch in
-                    HStack {
-                        Button {
-                            let ascDirect = directChapters.sorted { $0.number < $1.number }
-                            let mapped = ascDirect.map { $0.asSuwayomiChapter() }
-                            let ascIdx = ascDirect.firstIndex(where: { $0.id == ch.id }) ?? idx
-                            readerContext = ReaderLaunchContext(
-                                item: item.asTemporaryMediaItem,
-                                chapters: mapped,
-                                initialIndex: ascIdx,
-                                directModule: module,
-                                directChapters: ascDirect,
-                                directMangaId: result.id
-                            )
-                        } label: {
-                            HStack {
-                                Text(ch.name.isEmpty ? "Chapter \(ch.formattedChapterNumber)" : ch.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Task {
-                                _ = try? await store.offlineChapters.downloadDirectChapter(
-                                    item: item.asTemporaryMediaItem,
-                                    module: module,
-                                    mangaId: result.id,
-                                    chapter: ch,
-                                    runtime: store.jsRuntime
-                                )
-                                store.showToast("Saved Chapter \(ch.formattedChapterNumber)")
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down.circle")
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-        case .suwayomi(let manga, _, _):
-            Section("Chapters (\(suwayomiChapters.count))") {
-                ForEach(suwayomiChapters) { ch in
-                    HStack {
-                        Button {
-                            let asc = suwayomiChapters.sorted { $0.chapterNumber < $1.chapterNumber }
-                            let idx = asc.firstIndex(where: { $0.id == ch.id }) ?? 0
-                            readerContext = ReaderLaunchContext(
-                                item: item.asTemporaryMediaItem,
-                                chapters: asc,
-                                initialIndex: idx
-                            )
-                        } label: {
-                            HStack {
-                                Text(ch.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if store.suwayomiConfig.isConfigured {
-                            Button {
-                                Task {
-                                    await store.downloadChapter(item: item.asTemporaryMediaItem, suwayomiMangaId: manga.id, chapter: ch)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.down.circle")
-                                    .foregroundStyle(store.selectedTheme.accentColor)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-
-        case .pcBridge(let source, _):
-            Section("Chapters (\(pcChapters.count))") {
-                ForEach(Array(pcChapters.enumerated()), id: \.element.id) { idx, ch in
-                    Button {
-                        let asc = pcChapters.sorted { $0.chapterNumber < $1.chapterNumber }
-                        let mapped = asc.enumerated().map { offset, c in
-                            SuwayomiChapter(
-                                id: -(offset + 1),
-                                mangaId: 0,
-                                name: c.name,
-                                chapterNumber: c.chapterNumber,
-                                isRead: false,
-                                isDownloaded: false,
-                                pageCount: 0,
-                                scanlator: source.name,
-                                uploadDate: nil,
-                                lastPageRead: 0
-                            )
-                        }
-                        let ascIdx = asc.firstIndex(where: { $0.id == ch.id }) ?? idx
-                        readerContext = ReaderLaunchContext(
-                            item: item.asTemporaryMediaItem,
-                            chapters: mapped,
-                            initialIndex: ascIdx,
-                            pcBridgeSourceId: source.id,
-                            pcBridgeChapterURLs: asc.map(\.url)
-                        )
-                    } label: {
-                        HStack {
-                            Text(ch.name.isEmpty ? "Chapter \(ch.chapterNumber)" : ch.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "book.circle.fill")
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                    }
-                }
-            }
-
-        case .seanime:
-            EmptyView()
-        }
-    }
-
-    private var aniListLinkSheet: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack {
-                        TextField("Search AniList...", text: $linkSearchQuery)
-                            .submitLabel(.search)
-                            .onSubmit { Task { await searchAniListForLink() } }
-                        Button("Search") {
-                            Task { await searchAniListForLink() }
-                        }
-                        .fontWeight(.semibold)
-                    }
-                }
-                if isSearchingLink {
-                    Section { ProgressView("Searching AniList...") }
-                } else {
-                    Section("Matches (\(linkResults.count))") {
-                        ForEach(linkResults) { match in
-                            Button {
-                                showAniListLinker = false
-                                linkedMediaItem = match
-                            } label: {
-                                HStack(spacing: 12) {
-                                    PosterImage(urlString: match.coverURL, cornerRadius: 8)
-                                        .frame(width: 40, height: 56)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(match.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text([match.format, match.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Link to AniList")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { showAniListLinker = false }
-                }
+        if resolvedItem.anilistId == nil {
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty,
+               let libraryMatch = store.library.first(where: {
+                   $0.category == cat && $0.title.caseInsensitiveCompare(trimmedTitle) == .orderedSame
+               }) {
+                resolvedItem = libraryMatch
             }
         }
+
+        return RawMediaNavigationTarget(
+            id: "\(pinned.sourceType.rawValue):\(pinned.sourceId)::\(pinned.rawMediaId)",
+            item: resolvedItem,
+            pinnedSource: pinned
+        )
     }
 
-    private func loadItems() async {
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-
-        do {
-            switch item.payload {
-            case .komaJS(let module, let result):
-                if !result.genres.isEmpty {
-                    genres = result.genres
-                    clickableGenres = result.genres.map {
-                        DirectRepoCategory(id: $0.lowercased(), title: $0, url: $0, kind: .genre)
-                    }
-                }
-                Task { @MainActor in
-                    let meta = await DirectRepoTaxonomyService.shared.fetchItemGenres(
-                        itemURL: result.id,
-                        module: module,
-                        runtime: store.jsRuntime
-                    )
-                    if synopsis == nil, let desc = meta.synopsis, !desc.isEmpty {
-                        synopsis = desc
-                    }
-                    if !meta.genres.isEmpty {
-                        clickableGenres = meta.genres
-                    }
-                }
-                if module.mediaType == .anime {
-                    directEpisodes = try await store.jsRuntime.getEpisodes(module: module, mediaId: result.id)
-                } else {
-                    directChapters = try await store.jsRuntime.getChapters(module: module, mediaId: result.id)
-                        .sorted { $0.number > $1.number }
-                }
-            case .seanime(_, _, let eps):
-                seanimeEpisodes = eps
-            case .suwayomi(let manga, _, _):
-                suwayomiChapters = try await store.suwayomi.fetchChapters(
-                    config: store.suwayomiConfig,
-                    mangaId: manga.id,
-                    refreshOnline: true
-                )
-            case .pcBridge(let source, let media):
-                if let detail = try? await KomaPCBridgeService.shared.fetchDetails(sourceId: source.id, url: media.url) {
-                    synopsis = detail.description
-                    genres = detail.genres ?? []
-                }
-                if source.kind.lowercased() == "anime" {
-                    pcEpisodes = try await KomaPCBridgeService.shared.fetchEpisodes(sourceId: source.id, url: media.url)
-                        .sorted { $0.episodeNumber < $1.episodeNumber }
-                } else {
-                    pcChapters = try await KomaPCBridgeService.shared.fetchChapters(sourceId: source.id, url: media.url)
-                        .sorted { $0.chapterNumber > $1.chapterNumber }
-                }
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func launchPCEpisode(source: PCBridgeSource, episode: PCBridgeEpisode) {
-        Task {
-            do {
-                let pcBridge = KomaPCBridgeService.shared
-                let videos = try await pcBridge.fetchVideos(sourceId: source.id, url: episode.url)
-                guard let first = videos.first,
-                      let proxied = pcBridge.proxiedURL(pathOrURL: first.url)?.absoluteString else {
-                    errorMessage = "No video stream returned by this PC source."
-                    return
-                }
-                let mapped = pcEpisodes.map {
-                    SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
-                }
-                playerContext = AnimePlayerLaunchContext(
-                    item: item.asTemporaryMediaItem,
-                    episodes: mapped,
-                    initialEpisodeNumber: max(1, Int(episode.episodeNumber.rounded())),
-                    initialProvider: source.id,
-                    initialDub: false,
-                    providers: [],
-                    handoffStreamURL: proxied,
-                    pcBridgeSourceId: source.id,
-                    pcBridgeEpisodes: pcEpisodes
-                )
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func searchAniListForLink() async {
-        let q = linkSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        isSearchingLink = true
-        defer { isSearchingLink = false }
-        let cat: MediaCategory = item.mediaKind == .anime ? .anime : .manga
-        linkResults = (try? await store.aniList.search(query: q, category: cat, includeAdult: store.showNSFWContent)) ?? []
+    private func makeTemporaryMediaItem(category: MediaCategory, genres: [String]) -> MediaItem {
+        MediaItem(
+            id: "raw-\(id)",
+            source: .anilist,
+            category: category,
+            anilistId: nil,
+            traktId: nil,
+            tmdbId: nil,
+            title: title,
+            subtitle: subtitle ?? sourceName,
+            synopsis: "Loaded from \(sourceName).",
+            coverURL: coverURL,
+            bannerURL: coverURL,
+            accentHex: nil,
+            status: nil,
+            progress: 0,
+            totalCount: nil,
+            currentSeason: nil,
+            currentEpisodeInSeason: nil,
+            score: 0,
+            averageScore: nil,
+            year: nil,
+            format: category == .anime ? "TV" : "MANGA",
+            countryOfOrigin: nil,
+            genres: genres,
+            updatedAt: Date(),
+            nextAiringEpisode: nil,
+            nextAiringAt: nil,
+            relations: [],
+            isAdult: isNsfw
+        )
     }
 }
+

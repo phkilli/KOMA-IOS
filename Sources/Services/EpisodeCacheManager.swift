@@ -145,6 +145,13 @@ final class LocalHLSServer: @unchecked Sendable {
     private var boundPort: UInt16 = 0
     private var preferredPortHint: UInt16 = 0
     private var generationCounter: UInt64 = 0
+    private var openClientCount: Int = 0
+
+    var activeConnectionCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return openClientCount
+    }
 
     private init() {
         let fm = FileManager.default
@@ -442,7 +449,15 @@ final class LocalHLSServer: @unchecked Sendable {
     }
 
     private func handleClientConnection(clientFD: Int32) {
-        defer { _ = Darwin.close(clientFD) }
+        stateLock.lock()
+        openClientCount += 1
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            openClientCount = max(0, openClientCount - 1)
+            stateLock.unlock()
+            _ = Darwin.close(clientFD)
+        }
 
         guard let requestText = Self.readHTTPRequestHeaders(fd: clientFD) else {
             return

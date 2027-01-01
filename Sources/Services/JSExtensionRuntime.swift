@@ -529,6 +529,7 @@ final class JSExtensionRuntime: @unchecked Sendable {
         let queue = self.jsQueue
         let logBuffer = externalLogBuffer ?? JSLogBuffer()
         let fetchTracker = JSFetchTaskTracker()
+        KomaDiagnosticsLog.shared.incrementJSInvocation()
 
         var guardRef: OneShotContinuation<String>?
 
@@ -934,6 +935,30 @@ final class JSExtensionRuntime: @unchecked Sendable {
         return pages
     }
 
+    /// Sanitizes raw stream or subtitle URLs returned by JS modules (HTML entities, JSON escapes, protocol-relative).
+    nonisolated static func sanitizeStreamURL(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        s = s
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&#038;", with: "&")
+            .replacingOccurrences(of: "&#38;", with: "&")
+            .replacingOccurrences(of: "&#x2F;", with: "/", options: .caseInsensitive)
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "\\/", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
+        if s.hasPrefix("//") {
+            s = "https:" + s
+        }
+        let lower = s.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+              let url = URL(string: s),
+              url.host != nil else {
+            return nil
+        }
+        return s
+    }
+
     private func decodeEpisodes(from json: String) throws -> [DirectEpisode] {
         guard let data = json.data(using: .utf8),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -959,14 +984,22 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 epNumber = 1
             }
 
-            let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeNum = max(1, epNumber)
+            let rawTitle = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanTitle: String?
+            if let rawTitle, !rawTitle.isEmpty {
+                let formatted = SeanimeService.formattedEpisodeTitle(number: safeNum, rawTitle: rawTitle)
+                cleanTitle = (formatted == "Episode \(safeNum)") ? nil : formatted
+            } else {
+                cleanTitle = nil
+            }
             let hasSub = (dict["hasSub"] as? Bool) ?? true
             let hasDub = (dict["hasDub"] as? Bool) ?? false
 
             return DirectEpisode(
                 id: id,
-                number: max(1, epNumber),
-                title: (title?.isEmpty == false) ? title : nil,
+                number: safeNum,
+                title: cleanTitle,
                 hasSub: hasSub,
                 hasDub: hasDub
             )
@@ -989,9 +1022,11 @@ final class JSExtensionRuntime: @unchecked Sendable {
             throw JSExtensionError.invalidReturnValue("Expected stream object or array from getStream()", logs: [])
         }
 
-        return dicts.compactMap { dict in
-            guard let urlStr = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !urlStr.isEmpty else {
+        var seenURLs = Set<String>()
+        let parsed: [DirectStreamSource] = dicts.compactMap { dict in
+            guard let rawUrl = dict["url"] as? String,
+                  let urlStr = Self.sanitizeStreamURL(rawUrl),
+                  seenURLs.insert(urlStr).inserted else {
                 return nil
             }
 
@@ -1005,8 +1040,8 @@ final class JSExtensionRuntime: @unchecked Sendable {
             var subtitles: [DirectSubtitle] = []
             if let rawSubs = dict["subtitles"] as? [[String: Any]] {
                 for sub in rawSubs {
-                    guard let subUrl = (sub["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !subUrl.isEmpty else { continue }
+                    guard let rawSubUrl = sub["url"] as? String,
+                          let subUrl = Self.sanitizeStreamURL(rawSubUrl) else { continue }
                     let lang = (sub["lang"] as? String) ?? "en"
                     let label = (sub["label"] as? String) ?? lang.uppercased()
                     subtitles.append(DirectSubtitle(url: subUrl, lang: lang, label: label))
@@ -1021,6 +1056,32 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 quality: quality.isEmpty ? "auto" : quality
             )
         }
+
+        func score(_ src: DirectStreamSource) -> Int {
+            let lowerURL = src.url.lowercased()
+            let lowerQ = src.quality.lowercased()
+            let isPreview = lowerURL.contains("preview")
+                || lowerURL.contains("trailer")
+                || lowerURL.contains("teaser")
+                || lowerURL.contains("sample")
+                || lowerQ.contains("preview")
+            let previewPenalty = isPreview ? -1000 : 0
+            let resScore: Int
+            if lowerQ.contains("1080") || lowerURL.contains("1080") {
+                resScore = 100
+            } else if lowerQ.contains("720") || lowerURL.contains("720") {
+                resScore = 70
+            } else if lowerQ.contains("480") || lowerURL.contains("480") {
+                resScore = 40
+            } else if lowerQ.contains("360") || lowerURL.contains("360") {
+                resScore = 20
+            } else {
+                resScore = 50
+            }
+            return previewPenalty + resScore
+        }
+
+        return parsed.sorted { score($0) > score($1) }
     }
 
     private static func performNativeFetch(

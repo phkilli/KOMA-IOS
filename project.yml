@@ -68,3 +68,38 @@ targets:
           - vlc
           - infuse
           - outplayer
+  KomaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/KomaTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.koma.tracker.tests
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+    dependencies:
+      - target: Koma
+  KomaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/KomaUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.koma.tracker.uitests
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+    dependencies:
+      - target: Koma
+schemes:
+  Koma:
+    build:
+      targets:
+        Koma: all
+        KomaTests: [test]
+        KomaUITests: [test]
+    test:
+      targets:
+        - KomaTests
+        - KomaUITests

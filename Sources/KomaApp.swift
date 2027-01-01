@@ -165,6 +165,7 @@ struct KomaApp: App {
                 WhatsNewV2Sheet(accentColor: store.selectedTheme.accentColor)
             }
             .onAppear {
+                KomaDiagnosticsLog.shared.installUncaughtExceptionHandler()
                 LocalSyncService.shared.ensureDiscoveryActive()
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
                 if !privacyVault.isAppUnlocked {
@@ -191,6 +192,7 @@ struct KomaApp: App {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                KomaDiagnosticsLog.shared.recordMemoryWarning()
                 Task {
                     await TitleThemePaletteCache.shared.clearMemoryCache()
                     await DirectRepoTaxonomyService.shared.clearMemoryCache()

@@ -1214,6 +1214,23 @@ private struct AppearanceAndAboutSettingsPage: View {
                     Label("View What's New (\(KomaAppVersionInfo.shortTag))", systemImage: "sparkles")
                 }
             }
+
+            Section("Diagnostics") {
+                Button {
+                    let report = KomaDiagnosticsLog.shared.exportReport(
+                        activeHLSSockets: LocalHLSServer.shared.activeConnectionCount
+                    )
+                    UIPasteboard.general.string = report
+                    store.showToast("Copied diagnostics log")
+                } label: {
+                    Label("Copy Diagnostics Log", systemImage: "doc.on.doc")
+                }
+
+                Button("Clear Diagnostics Log", role: .destructive) {
+                    KomaDiagnosticsLog.shared.clear()
+                    store.showToast("Cleared diagnostics log")
+                }
+            }
         }
         .navigationTitle("Appearance & About")
         .navigationBarTitleDisplayMode(.inline)

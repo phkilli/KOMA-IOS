@@ -429,3 +429,24 @@ struct PersistedAIDailyPicksPayload: Codable, Sendable {
     var pickedForYou: [AIDailyRecommendationItem]
     var worthARewatch: [AIDailyRecommendationItem]
 }
+
+enum PinnedRawSourceKind: String, Codable, Hashable, Sendable {
+    case directAddon
+    case seanime
+    case suwayomi
+    case pcBridge
+}
+
+struct PinnedRawSourceContext: Hashable, Sendable {
+    let sourceId: String
+    let sourceName: String
+    let sourceType: PinnedRawSourceKind
+    let rawMediaId: String
+    let rawUrl: String
+    let mediaCategory: MediaCategory
+    let isNsfw: Bool
+    var genres: [String] = []
+    var categoryLinks: [DirectRepoCategory] = []
+    var suwayomiMangaId: Int? = nil
+    var preloadedSeanimeEpisodes: [SeanimeEpisode] = []
+}

@@ -5,6 +5,15 @@ import Combine
 import MediaPlayer
 import UIKit
 
+enum AnimeStreamFailoverHelper {
+    static func nextCandidate(
+        from sources: [SeanimeVideoSource],
+        excluding failedURLs: Set<String>
+    ) -> SeanimeVideoSource? {
+        sources.first { !failedURLs.contains($0.url) }
+    }
+}
+
 struct AnimePlayerLaunchContext: Identifiable {
     let id = UUID()
     let item: MediaItem
@@ -70,6 +79,7 @@ struct AnimePlayerView: View {
 
     @State private var sources: [SeanimeVideoSource] = []
     @State private var selectedSource: SeanimeVideoSource?
+    @State private var failedSourceURLs: Set<String> = []
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var isBuffering = true
@@ -294,7 +304,9 @@ struct AnimePlayerView: View {
     }
 
     private var currentEpisodeTitle: String? {
-        episodes.first(where: { $0.number == currentEpisodeNumber })?.title
+        guard let raw = episodes.first(where: { $0.number == currentEpisodeNumber })?.title else { return nil }
+        let formatted = SeanimeService.formattedEpisodeTitle(number: currentEpisodeNumber, rawTitle: raw)
+        return (formatted == "Episode \(currentEpisodeNumber)") ? nil : formatted
     }
 
     private var activeSubtitleText: String? {
@@ -2150,6 +2162,7 @@ struct AnimePlayerView: View {
         isLoading = true
         isBuffering = true
         errorMessage = nil
+        failedSourceURLs = []
         showUpNext = false
         upNextDismissed = false
         showPostSeriesWatchNext = false
@@ -2949,6 +2962,21 @@ struct AnimePlayerView: View {
                                 at: savedTime,
                                 autoPlay: true,
                                 forceServerRestart: true
+                            )
+                            return
+                        }
+                    }
+
+                    if !isPlayingOfflineCache,
+                       let currentURL = selectedSource?.url,
+                       !currentURL.isEmpty {
+                        failedSourceURLs.insert(currentURL)
+                        if let nextMirror = AnimeStreamFailoverHelper.nextCandidate(from: sources, excluding: failedSourceURLs) {
+                            store.showToast("Stream failed — trying \(nextMirror.displayLabel)...")
+                            selectSource(
+                                nextMirror,
+                                preserveTime: currentTime > 2 ? currentTime : nil,
+                                useReplaceCurrentItem: player != nil
                             )
                             return
                         }

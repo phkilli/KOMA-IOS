@@ -15,13 +15,7 @@ struct PCBridgeBrowserSheet: View {
     @State private var isLoading = false
     @State private var errorMessage: String? = nil
 
-    @State private var selectedMedia: PCBridgeMediaItem? = nil
-    @State private var episodes: [PCBridgeEpisode] = []
-    @State private var chapters: [PCBridgeChapter] = []
-    @State private var isLoadingItems = false
-
-    @State private var playerContext: AnimePlayerLaunchContext? = nil
-    @State private var readerContext: ReaderLaunchContext? = nil
+    @State private var selectedPCNav: RawMediaNavigationTarget? = nil
 
     private var filteredSources: [PCBridgeSource] {
         sources.filter {
@@ -129,14 +123,9 @@ struct PCBridgeBrowserSheet: View {
             .task {
                 await loadSources()
             }
-            .sheet(item: $selectedMedia) { media in
-                mediaDetailSheet(media)
-            }
-            .fullScreenCover(item: $playerContext) { ctx in
-                AnimePlayerView(context: ctx).environmentObject(store)
-            }
-            .fullScreenCover(item: $readerContext) { ctx in
-                MangaReaderView(context: ctx).environmentObject(store)
+            .navigationDestination(item: $selectedPCNav) { nav in
+                MediaDetailView(item: nav.item, pinnedRawSource: nav.pinnedSource)
+                    .environmentObject(store)
             }
         }
     }
@@ -170,182 +159,22 @@ struct PCBridgeBrowserSheet: View {
     }
 
     private func openMedia(_ media: PCBridgeMediaItem) {
-        selectedMedia = media
-        episodes = []
-        chapters = []
-        isLoadingItems = true
-        Task {
-            defer { isLoadingItems = false }
-            do {
-                if selectedKind == "anime" {
-                    episodes = try await bridge.fetchEpisodes(sourceId: media.sourceId, url: media.url)
-                        .sorted { $0.episodeNumber < $1.episodeNumber }
-                } else {
-                    chapters = try await bridge.fetchChapters(sourceId: media.sourceId, url: media.url)
-                        .sorted { $0.chapterNumber < $1.chapterNumber }
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func mediaDetailSheet(_ media: PCBridgeMediaItem) -> some View {
-        NavigationStack {
-            List {
-                if isLoadingItems {
-                    ProgressView("Loading from PC...")
-                } else if selectedKind == "anime" {
-                    ForEach(episodes) { ep in
-                        Button {
-                            launchAnimeEpisode(media: media, episode: ep)
-                        } label: {
-                            HStack {
-                                Text(ep.name.isEmpty ? "Episode \(Int(ep.episodeNumber))" : ep.name)
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Image(systemName: "play.circle.fill")
-                                    .foregroundStyle(store.selectedTheme.accentColor)
-                            }
-                        }
-                    }
-                } else {
-                    ForEach(Array(chapters.enumerated()), id: \.element.id) { idx, ch in
-                        Button {
-                            launchMangaChapter(media: media, index: idx)
-                        } label: {
-                            HStack {
-                                Text(ch.name.isEmpty ? "Chapter \(ch.chapterNumber)" : ch.name)
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Image(systemName: "book.circle.fill")
-                                    .foregroundStyle(store.selectedTheme.accentColor)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle(media.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { selectedMedia = nil }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func launchAnimeEpisode(media: PCBridgeMediaItem, episode: PCBridgeEpisode) {
-        Task {
-            do {
-                let videos = try await bridge.fetchVideos(sourceId: media.sourceId, url: episode.url)
-                guard let first = videos.first,
-                      let proxied = bridge.proxiedURL(pathOrURL: first.url)?.absoluteString else {
-                    errorMessage = "No playable video stream returned by PC extension."
-                    return
-                }
-                let item = MediaItem(
-                    id: "pcbridge-\(media.id)",
-                    source: .anilist,
-                    category: .anime,
-                    anilistId: nil,
-                    traktId: nil,
-                    tmdbId: nil,
-                    title: media.title,
-                    subtitle: "PC Bridge",
-                    synopsis: "",
-                    coverURL: media.thumbnailUrl.flatMap { bridge.proxiedURL(pathOrURL: $0)?.absoluteString },
-                    bannerURL: nil,
-                    accentHex: nil,
-                    status: .current,
-                    progress: max(0, Int(episode.episodeNumber) - 1),
-                    totalCount: episodes.count,
-                    currentSeason: nil,
-                    currentEpisodeInSeason: nil,
-                    score: 0,
-                    averageScore: nil,
-                    year: nil,
-                    format: "TV",
-                    countryOfOrigin: "JP",
-                    genres: [],
-                    updatedAt: Date(),
-                    nextAiringEpisode: nil,
-                    nextAiringAt: nil,
-                    relations: []
-                )
-                let mappedEps = episodes.map {
-                    SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
-                }
-                selectedMedia = nil
-                playerContext = AnimePlayerLaunchContext(
-                    item: item,
-                    episodes: mappedEps,
-                    initialEpisodeNumber: max(1, Int(episode.episodeNumber.rounded())),
-                    initialProvider: media.sourceId,
-                    initialDub: false,
-                    providers: [],
-                    handoffStreamURL: proxied,
-                    pcBridgeSourceId: media.sourceId,
-                    pcBridgeEpisodes: episodes
-                )
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func launchMangaChapter(media: PCBridgeMediaItem, index: Int) {
-        let item = MediaItem(
-            id: "pcbridge-\(media.id)",
-            source: .anilist,
-            category: .manga,
-            anilistId: nil,
-            traktId: nil,
-            tmdbId: nil,
+        let src = filteredSources.first(where: { $0.id == media.sourceId })
+            ?? PCBridgeSource(id: media.sourceId, name: media.sourceId, lang: "en", kind: selectedKind, isNsfw: false)
+        let kind: RawSourceMediaKind = selectedKind == "anime" ? .anime : .manga
+        let thumb = media.thumbnailUrl.flatMap { bridge.proxiedURL(pathOrURL: $0)?.absoluteString }
+        let raw = RawSourceResultItem(
+            id: "pcbridge:\(src.id)::\(media.url)",
+            sourceDescriptorId: "pcbridge:\(src.id)",
+            sourceName: src.name,
+            backend: .pcBridge,
+            mediaKind: kind,
             title: media.title,
-            subtitle: "PC Bridge",
-            synopsis: "",
-            coverURL: media.thumbnailUrl.flatMap { bridge.proxiedURL(pathOrURL: $0)?.absoluteString },
-            bannerURL: nil,
-            accentHex: nil,
-            status: .current,
-            progress: index,
-            totalCount: chapters.count,
-            currentSeason: nil,
-            currentEpisodeInSeason: nil,
-            score: 0,
-            averageScore: nil,
-            year: nil,
-            format: "MANGA",
-            countryOfOrigin: "JP",
-            genres: [],
-            updatedAt: Date(),
-            nextAiringEpisode: nil,
-            nextAiringAt: nil,
-            relations: []
+            coverURL: thumb,
+            subtitle: "PC · \(src.name)",
+            isNsfw: src.isNsfw ?? false,
+            payload: .pcBridge(source: src, media: media)
         )
-        let mappedChs = chapters.enumerated().map { idx, ch in
-            SuwayomiChapter(
-                id: idx + 1,
-                mangaId: 0,
-                name: ch.name,
-                chapterNumber: ch.chapterNumber,
-                isRead: false,
-                isDownloaded: false,
-                pageCount: 0,
-                scanlator: nil,
-                uploadDate: nil,
-                lastPageRead: 0
-            )
-        }
-        selectedMedia = nil
-        readerContext = ReaderLaunchContext(
-            item: item,
-            chapters: mappedChs,
-            initialIndex: index,
-            pcBridgeSourceId: media.sourceId,
-            pcBridgeChapterURLs: chapters.map(\.url)
-        )
+        selectedPCNav = raw.makeNavigationTarget(store: store)
     }
 }

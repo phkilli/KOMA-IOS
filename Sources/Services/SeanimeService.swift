@@ -877,3 +877,44 @@ private struct SeanimeEnvelope<T: Decodable>: Decodable {
 private struct SeanimeEpisodeListPayload: Decodable {
     let episodes: [SeanimeEpisode]?
 }
+
+extension SeanimeService {
+    /// Returns a clean episode title without doubled/redundant numbers such as "Episode 1 · 1" or "Watch Now".
+    nonisolated static func formattedEpisodeTitle(number: Int, rawTitle: String?) -> String {
+        guard let raw = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "Episode \(number)"
+        }
+        let lower = raw.lowercased()
+        let padded = String(format: "%02d", number)
+        let redundant: Set<String> = [
+            "\(number)",
+            padded,
+            "e\(number)",
+            "e\(padded)",
+            "ep \(number)",
+            "ep.\(number)",
+            "ep. \(number)",
+            "ep\(number)",
+            "episode \(number)",
+            "episode \(padded)",
+            "#\(number)",
+            "watch now",
+            "play"
+        ]
+        if redundant.contains(lower) {
+            return "Episode \(number)"
+        }
+        // Strip leading "Episode N · " or "Ep N - " if it only repeats the number
+        let stripped = raw
+            .replacingOccurrences(
+                of: #"^(?:episode|ep\.?|e)\s*0*"# + "\(number)" + #"\s*(?:[·:\-–—]\s*)?"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.isEmpty || redundant.contains(stripped.lowercased()) {
+            return "Episode \(number)"
+        }
+        return raw
+    }
+}
