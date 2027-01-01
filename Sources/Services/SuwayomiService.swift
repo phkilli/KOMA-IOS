@@ -797,6 +797,55 @@ final class SuwayomiService: Sendable {
         return results
     }
 
+    func searchSingleSourcePublic(
+        config: SuwayomiConfig,
+        sourceId: String,
+        sourceName: String,
+        lang: String = "en",
+        isNsfw: Bool = false,
+        query searchTerm: String,
+        timeout: TimeInterval = 12
+    ) async throws -> [SuwayomiManga] {
+        let mutation = """
+        mutation ($source: LongString!, $query: String!) {
+          fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: 1 }) {
+            mangas {
+              id
+              title
+              thumbnailUrl
+              inLibrary
+              source { id displayName isNsfw }
+              chapters { totalCount }
+            }
+          }
+        }
+        """
+        let variables: [String: Any] = [
+            "source": sourceId,
+            "query": searchTerm
+        ]
+        let data = try await executeGraphQL(
+            config: config,
+            query: mutation,
+            variables: variables,
+            timeout: timeout
+        )
+        await sourceHealth.markSucceeded(sourceId)
+        guard let decoded = try? JSONDecoder().decode(SWFetchSourceMangaResponse.self, from: data),
+              let mangas = decoded.data.fetchSourceManga?.mangas else {
+            return []
+        }
+        return mangas.map {
+            $0.toModel(
+                config: config,
+                service: self,
+                fallbackSourceId: sourceId,
+                fallbackSourceName: sourceName,
+                fallbackNsfw: isNsfw
+            )
+        }
+    }
+
     private func searchSingleSource(
         config: SuwayomiConfig,
         source: SWSourceItem,

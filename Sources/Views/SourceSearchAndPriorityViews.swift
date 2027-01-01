@@ -101,7 +101,14 @@ struct SeanimeProviderSearchSheet: View {
                                                 .font(.subheadline.weight(.bold))
                                                 .foregroundStyle(.primary)
 
-                                            if match.isDirectRepo {
+                                            if match.isPCBridge {
+                                                Text("PC")
+                                                    .font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.20), in: Capsule())
+                                                    .foregroundStyle(.green)
+                                            } else if match.isDirectRepo {
                                                 Text("Direct")
                                                     .font(.system(size: 9, weight: .heavy))
                                                     .padding(.horizontal, 6)
@@ -313,6 +320,72 @@ struct SeanimeProviderSearchSheet: View {
                                 case .match(let match):
                                     if !matches.contains(where: { $0.providerId == match.providerId }) {
                                         matches.append(match)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Query Windows PC Bridge anime sources (local folder, seanimejs, komajs, PC extensions)
+                let pcBridge = KomaPCBridgeService.shared
+                let targetAniListId = item.anilistId
+                if pcBridge.isConfiguredOrDiscovered, let primaryTitle = candidateTitles.first {
+                    topGroup.addTask {
+                        let pcSources: [PCBridgeSource]
+                        if !pcBridge.cachedSources.isEmpty {
+                            pcSources = pcBridge.cachedSources.filter { $0.kind.lowercased() == "anime" && (store.showNSFWContent || $0.isNsfw != true) }
+                        } else {
+                            pcSources = ((try? await pcBridge.fetchSources()) ?? []).filter { $0.kind.lowercased() == "anime" && (store.showNSFWContent || $0.isNsfw != true) }
+                        }
+                        guard !pcSources.isEmpty, !Task.isCancelled else { return }
+
+                        await MainActor.run {
+                            totalCount += pcSources.count
+                        }
+
+                        for src in pcSources {
+                            guard !Task.isCancelled else { break }
+                            var pcEps: [PCBridgeEpisode] = []
+                            if src.id == "local:anime" {
+                                let localItems = (try? await pcBridge.fetchLocalLibrary()) ?? pcBridge.cachedLocalLibrary
+                                let matchingLocal = localItems.filter { localItem in
+                                    guard localItem.mediaType == "anime" else { return false }
+                                    if let targetId = targetAniListId, localItem.anilistId == targetId { return true }
+                                    return candidateTitles.contains(where: { localItem.title.localizedCaseInsensitiveContains($0) || $0.localizedCaseInsensitiveContains(localItem.title) })
+                                }
+                                if let first = matchingLocal.first {
+                                    pcEps = (try? await pcBridge.fetchEpisodes(sourceId: src.id, url: first.mediaKey)) ?? []
+                                }
+                            } else {
+                                let hits = (try? await pcBridge.search(sourceId: src.id, query: primaryTitle)) ?? []
+                                if let best = hits.first {
+                                    pcEps = (try? await pcBridge.fetchEpisodes(sourceId: src.id, url: best.url)) ?? []
+                                }
+                            }
+                            let sortedEps = pcEps.sorted { $0.episodeNumber < $1.episodeNumber }
+                            await MainActor.run {
+                                completedCount += 1
+                                currentSourceName = src.name
+                                if !sortedEps.isEmpty {
+                                    let mapped = sortedEps.map {
+                                        SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+                                    }
+                                    let providerKey = "pcbridge:\(src.id)"
+                                    if !matches.contains(where: { $0.providerId == providerKey }) {
+                                        matches.append(
+                                            SeanimeProviderMatch(
+                                                providerId: providerKey,
+                                                providerName: src.name,
+                                                episodeCount: mapped.count,
+                                                episodes: mapped,
+                                                supportsDub: false,
+                                                isDub: false,
+                                                isPCBridge: true,
+                                                pcBridgeSourceId: src.id,
+                                                pcBridgeEpisodes: sortedEps
+                                            )
+                                        )
                                     }
                                 }
                             }

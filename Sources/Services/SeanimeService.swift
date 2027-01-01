@@ -137,6 +137,9 @@ struct SeanimeProviderMatch: Identifiable, Hashable, Sendable {
     var directModule: DirectSourceModule? = nil
     var directMediaId: String? = nil
     var directEpisodes: [DirectEpisode] = []
+    var isPCBridge: Bool = false
+    var pcBridgeSourceId: String? = nil
+    var pcBridgeEpisodes: [PCBridgeEpisode] = []
 }
 
 enum SeanimeProviderSearchEvent: Sendable {

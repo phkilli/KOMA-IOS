@@ -103,13 +103,13 @@ struct KomaCloudVaultSetupSheet: View {
                 }
 
                 Section {
-                    SecureField("Sync Passphrase (encrypts vault locally)", text: $passphraseInput)
+                    SecureField("Sync Passphrase", text: $passphraseInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("Cloud Encryption")
+                    KomaInfoSectionHeader(title: "Cloud Encryption", info: KomaHelpTopics.cloudSyncAndTrackers)
                 } footer: {
-                    Text("Encrypted locally with PBKDF2-HMAC-SHA256 (100,000 rounds) and AES-256-GCM. Use the same passphrase on every device.")
+                    Text("Protected with your sync passphrase on every device.")
                 }
 
                 if vault.backend == .githubGist {

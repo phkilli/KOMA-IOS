@@ -18,6 +18,10 @@ struct AnimePlayerLaunchContext: Identifiable {
     var directEpisodes: [DirectEpisode] = []
     var initialStartSeconds: Double? = nil
     var handoffStreamURL: String? = nil
+    var pcBridgeSourceId: String? = nil
+    var pcBridgeEpisodes: [PCBridgeEpisode] = []
+    var pcBridgeLocalItemId: String? = nil
+    var pcBridgeLocalSubtitleCount: Int = 0
 }
 
 enum SubtitleFontSizeOption: String, CaseIterable, Identifiable {
@@ -60,6 +64,9 @@ struct AnimePlayerView: View {
     @State private var activeDirectModule: DirectSourceModule?
     @State private var activeDirectMediaId: String?
     @State private var directEpisodes: [DirectEpisode]
+    @State private var activePCBridgeSourceId: String?
+    @State private var pcBridgeEpisodes: [PCBridgeEpisode]
+    @State private var activePCBridgeLocalSubtitleCount: Int
 
     @State private var sources: [SeanimeVideoSource] = []
     @State private var selectedSource: SeanimeVideoSource?
@@ -210,9 +217,14 @@ struct AnimePlayerView: View {
         _activeDirectModule = State(initialValue: context.directModule)
         _activeDirectMediaId = State(initialValue: context.directMediaId)
         _directEpisodes = State(initialValue: context.directEpisodes)
+        _activePCBridgeSourceId = State(initialValue: context.pcBridgeSourceId)
+        _pcBridgeEpisodes = State(initialValue: context.pcBridgeEpisodes)
+        _activePCBridgeLocalSubtitleCount = State(initialValue: context.pcBridgeLocalSubtitleCount)
         let resolvedName: String
         if let directMod = context.directModule {
             resolvedName = directMod.name
+        } else if let bridgeSrc = context.pcBridgeSourceId, !bridgeSrc.isEmpty {
+            resolvedName = bridgeSrc == "local:anime" ? "PC Local Folder" : "Windows PC"
         } else {
             resolvedName = context.providers.first(where: { $0.id == context.initialProvider })?.name
                 ?? context.initialProvider
@@ -2253,6 +2265,85 @@ struct AnimePlayerView: View {
             }
         }
 
+        if let bridgeSourceId = activePCBridgeSourceId {
+            do {
+                let bridge = KomaPCBridgeService.shared
+                guard bridge.isConfiguredOrDiscovered else {
+                    throw SeanimeError.notConfigured
+                }
+                if pcBridgeEpisodes.isEmpty {
+                    let titles = ([activeItem.title, activeItem.romajiTitle, activeItem.subtitle] + (activeItem.synonyms ?? [])).compactMap { $0 }
+                    if let matched = await bridge.autoMatchAnimeOnPC(
+                        titles: titles,
+                        anilistId: activeItem.anilistId,
+                        includeNsfw: store.showNSFWContent
+                    ) {
+                        pcBridgeEpisodes = matched.episodes
+                        activePCBridgeSourceId = matched.source.id
+                        episodes = matched.episodes.map {
+                            SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+                        }
+                    }
+                }
+                let effectiveSourceId = activePCBridgeSourceId ?? bridgeSourceId
+                let sortedBridgeEps = pcBridgeEpisodes.sorted { $0.episodeNumber < $1.episodeNumber }
+                let targetEp = sortedBridgeEps.first(where: { max(1, Int($0.episodeNumber.rounded())) == currentEpisodeNumber })
+                    ?? (currentEpisodeNumber >= 1 && currentEpisodeNumber <= sortedBridgeEps.count ? sortedBridgeEps[currentEpisodeNumber - 1] : sortedBridgeEps.first)
+                guard let targetEp else {
+                    throw SeanimeError.noSources
+                }
+
+                let videos = try await bridge.fetchVideos(sourceId: effectiveSourceId, url: targetEp.url)
+                let localSubs: [SeanimeSubtitle] = {
+                    guard effectiveSourceId == "local:anime" else { return [] }
+                    let itemId = targetEp.url
+                        .replacingOccurrences(of: "/api/v1/local/stream/", with: "")
+                        .components(separatedBy: "/")
+                        .first?
+                        .components(separatedBy: "?")
+                        .first ?? ""
+                    guard !itemId.isEmpty else { return [] }
+                    let subCount: Int
+                    if let cachedMatch = bridge.cachedLocalLibrary.first(where: { $0.id == itemId }) {
+                        subCount = cachedMatch.subtitleCount
+                    } else {
+                        subCount = activePCBridgeLocalSubtitleCount
+                    }
+                    return bridge.localSubtitleTracks(for: itemId, count: subCount)
+                }()
+
+                let mappedSources: [SeanimeVideoSource] = videos.compactMap { v in
+                    guard let proxied = bridge.proxiedURL(pathOrURL: v.url)?.absoluteString else { return nil }
+                    let isHLS = (v.isM3u8 == true) || v.url.lowercased().contains(".m3u8")
+                    return SeanimeVideoSource(
+                        server: effectiveSourceId == "local:anime" ? "PC Local Folder" : "Windows PC",
+                        url: proxied,
+                        quality: v.quality,
+                        type: isHLS ? "m3u8" : "mp4",
+                        headers: nil,
+                        subtitles: localSubs.isEmpty ? nil : localSubs
+                    )
+                }
+
+                guard let preferred = mappedSources.first else {
+                    throw SeanimeError.noSources
+                }
+
+                activeProviderName = effectiveSourceId == "local:anime" ? "PC Local Folder" : (bridge.discoveredBridgeName ?? "Windows PC")
+                selectedProvider = effectiveSourceId
+                sources = mappedSources
+                isLoading = false
+                selectSource(preferred, preserveTime: overrideResumeSeconds)
+                return
+            } catch {
+                if error is CancellationError { return }
+                isLoading = false
+                isBuffering = false
+                errorMessage = "PC connection error: \(error.localizedDescription)"
+                return
+            }
+        }
+
         if let directMod = activeDirectModule {
             do {
                 let resolvedMediaId: String
@@ -2374,6 +2465,11 @@ struct AnimePlayerView: View {
     }
 
     private func switchAudioMode(to targetDub: Bool) {
+        if activePCBridgeSourceId != nil {
+            store.showToast("Audio switching is not available on this PC source")
+            return
+        }
+
         if let directMod = activeDirectModule {
             guard let targetEp = currentDirectEpisode else { return }
             if targetDub && !targetEp.hasDub {

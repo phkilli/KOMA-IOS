@@ -58,7 +58,7 @@ targets:
         NSMotionUsageDescription: "Koma uses AirPods head motion to toggle hands-free manga auto-scroll while reading."
         NSCameraUsageDescription: "Koma uses the on-device TrueDepth camera strictly for hands-free gaze and head-tilt manga scrolling. No video is ever recorded or uploaded."
         NSFaceIDUsageDescription: "Koma uses Face ID to unlock your Private Vault and optional app privacy lock."
-        NSLocalNetworkUsageDescription: "Koma uses your local network to sync LAN Watch Parties, beam episodes or chapters to nearby devices, and mirror profiles between iPhone and iPad."
+        NSLocalNetworkUsageDescription: "Koma uses your home Wi-Fi to automatically find Koma on your PC, watch together, and send shows or settings to nearby devices."
         NSBonjourServices:
           - _komasync._tcp
         NSPhotoLibraryUsageDescription: "Koma accesses your photo library so you can select anime screenshots for Scene Finder."

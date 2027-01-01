@@ -1001,8 +1001,9 @@ struct MediaDetailView: View {
             }
             let hasDirectAnime = store.sourceMode.allowsDirectRepos && !store.directRepos.enabledAnimeModules.isEmpty
             let hasSeanime = store.sourceMode.allowsLocalServers && store.seanimeConfig.isConfigured
-            guard hasSeanime || hasDirectAnime else {
-                store.showToast("Configure Seanime or add a Direct JS repo in Settings.")
+            let hasPCBridge = KomaPCBridgeService.shared.canAutoFallbackToPC
+            guard hasSeanime || hasDirectAnime || hasPCBridge else {
+                store.showToast("Add an add-on source, connect a server, or open Koma on your PC.")
                 return
             }
             let pinnedAnime = store.sourceMappings.animeMapping(for: liveItem)
@@ -1108,29 +1109,71 @@ struct MediaDetailView: View {
             }
         }
 
-        guard let mediaId = item.anilistId else { return }
+        if let mediaId = item.anilistId, store.canUseSeanime {
+            await store.loadSeanimeProvidersIfNeeded()
+            if let fallback = try? await store.seanime.fetchEpisodesWithFallback(
+                config: store.seanimeConfig,
+                anilistId: mediaId,
+                preferredProvider: provider.isEmpty ? store.seanimeDefaultProvider : provider,
+                allProviders: store.seanimeProviders,
+                dub: dub,
+                includeNsfw: store.showNSFWContent,
+                priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
+                excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
+            ), !fallback.episodes.isEmpty {
+                heroPlayerContext = AnimePlayerLaunchContext(
+                    item: liveItem,
+                    episodes: fallback.episodes,
+                    initialEpisodeNumber: episodeNumber,
+                    initialProvider: fallback.providerId,
+                    initialDub: dub,
+                    providers: store.seanimeProviders
+                )
+                return
+            }
+        }
 
-        await store.loadSeanimeProvidersIfNeeded()
-        let fallback = try? await store.seanime.fetchEpisodesWithFallback(
-            config: store.seanimeConfig,
-            anilistId: mediaId,
-            preferredProvider: provider.isEmpty ? store.seanimeDefaultProvider : provider,
-            allProviders: store.seanimeProviders,
-            dub: dub,
-            includeNsfw: store.showNSFWContent,
-            priorityProviderIds: store.sourceMappings.prioritySeanimeProviderIds,
-            excludedProviderIds: store.sourceMappings.excludedSeanimeProviderIds
-        )
-        let resolvedProvider = fallback?.providerId ?? (provider.isEmpty ? store.seanimeDefaultProvider : provider)
-        let eps = (fallback?.episodes.isEmpty == false)
-            ? fallback!.episodes
-            : [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
+        // Automatic Windows PC Wi-Fi fallback (runs even when sourceMode is Direct Only if servers/direct failed!)
+        let pcBridge = KomaPCBridgeService.shared
+        if pcBridge.canAutoFallbackToPC {
+            let titles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            if let matched = await pcBridge.autoMatchAnimeOnPC(
+                titles: titles,
+                anilistId: item.anilistId,
+                includeNsfw: store.showNSFWContent
+            ) {
+                let mappedEps = matched.episodes.map {
+                    SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+                }
+                let localSubCount = matched.localItems.first?.subtitleCount ?? 0
+                heroPlayerContext = AnimePlayerLaunchContext(
+                    item: liveItem,
+                    episodes: mappedEps,
+                    initialEpisodeNumber: episodeNumber,
+                    initialProvider: matched.source.id,
+                    initialDub: false,
+                    providers: [],
+                    pcBridgeSourceId: matched.source.id,
+                    pcBridgeEpisodes: matched.episodes,
+                    pcBridgeLocalItemId: matched.localItems.first?.id,
+                    pcBridgeLocalSubtitleCount: localSubCount
+                )
+                store.showToast("Playing via PC: \(matched.source.name)")
+                return
+            }
+        }
 
+        guard let mediaId = item.anilistId else {
+            store.showToast("No playable source found for this anime.")
+            return
+        }
+
+        let eps = [SeanimeEpisode(number: episodeNumber, title: nil, image: nil, description: nil)]
         heroPlayerContext = AnimePlayerLaunchContext(
             item: liveItem,
             episodes: eps,
             initialEpisodeNumber: episodeNumber,
-            initialProvider: resolvedProvider,
+            initialProvider: provider.isEmpty ? store.seanimeDefaultProvider : provider,
             initialDub: dub,
             providers: store.seanimeProviders
         )
@@ -1266,11 +1309,50 @@ struct MediaDetailView: View {
             }
         }
 
+        // Automatic Windows PC Wi-Fi fallback for Manga
+        let pcBridge = KomaPCBridgeService.shared
+        if pcBridge.canAutoFallbackToPC {
+            isLaunchingHeroMedia = true
+            defer { isLaunchingHeroMedia = false }
+            let titles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            if let matched = await pcBridge.autoMatchMangaOnPC(
+                titles: titles,
+                anilistId: item.anilistId,
+                includeNsfw: store.showNSFWContent
+            ) {
+                let ascChs = matched.chapters.sorted { $0.chapterNumber < $1.chapterNumber }
+                let mappedChs = ascChs.enumerated().map { idx, ch in
+                    SuwayomiChapter(
+                        id: -(idx + 1),
+                        mangaId: 0,
+                        name: ch.name,
+                        chapterNumber: ch.chapterNumber,
+                        isRead: false,
+                        isDownloaded: false,
+                        pageCount: 0,
+                        scanlator: matched.source.name,
+                        uploadDate: nil,
+                        lastPageRead: 0
+                    )
+                }
+                let startIdx = mappedChs.firstIndex(where: { $0.chapterNumber > Double(progress) }) ?? 0
+                heroReaderContext = ReaderLaunchContext(
+                    item: liveItem,
+                    chapters: mappedChs,
+                    initialIndex: startIdx,
+                    pcBridgeSourceId: matched.source.id,
+                    pcBridgeChapterURLs: ascChs.map(\.url)
+                )
+                store.showToast("Reading via PC: \(matched.source.name)")
+                return
+            }
+        }
+
         if !offline.isEmpty {
             let asc = offline.sorted { $0.chapterNumber < $1.chapterNumber }.map { $0.asSuwayomiChapter }
             heroReaderContext = ReaderLaunchContext(item: liveItem, chapters: asc, initialIndex: 0)
         } else {
-            store.showToast("Add a Direct JS repo or configure Suwayomi in Settings.")
+            store.showToast("Add an add-on source, connect Suwayomi, or open Koma on your PC.")
         }
     }
 }
@@ -1641,7 +1723,7 @@ struct LegacySettingsFormContent: View {
             }
 
             Section {
-                Picker("Source Engine", selection: $store.sourceMode) {
+                Picker("Where to Load Shows From", selection: $store.sourceMode) {
                     ForEach(KomaSourceMode.allCases) { mode in
                         Text(mode.shortLabel).tag(mode)
                     }
@@ -1649,16 +1731,7 @@ struct LegacySettingsFormContent: View {
                 .pickerStyle(.segmented)
                 .sensoryFeedback(.selection, trigger: store.sourceMode)
             } header: {
-                Text("Source Engine")
-            } footer: {
-                switch store.sourceMode {
-                case .tailscaleOnly:
-                    Text("Uses only your Seanime & Suwayomi servers via Home Wi-Fi or Tailscale. Direct JS repos are skipped.")
-                case .hybrid:
-                    Text("Queries Direct JS repos and Seanime/Suwayomi in parallel. Direct repos load immediately even if Tailscale is off.")
-                case .reposOnly:
-                    Text("Uses only local JavaScriptCore Direct Repos with no laptop or Tailscale server requests.")
-                }
+                KomaInfoSectionHeader(title: "Where to Load Shows From", info: KomaHelpTopics.whereToLoadShows)
             }
 
             // AniList Connection
@@ -1791,7 +1864,7 @@ struct LegacySettingsFormContent: View {
             // Direct Repos (No Laptop)
             directReposSection
 
-            // Server Profiles (Home Wi-Fi vs. Remote / Tailscale)
+            // Server Profiles (Home Wi-Fi vs. Remote)
             Section {
                 Picker("Active Profile", selection: Binding(
                     get: { store.activeServerProfile },
@@ -1802,12 +1875,8 @@ struct LegacySettingsFormContent: View {
                     }
                 }
                 .pickerStyle(.segmented)
-
-                Text("Each profile stores its own Seanime and Suwayomi URLs and switches both in one tap (e.g. LAN 192.168.x.x vs. Tailscale 100.x.y.z).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             } header: {
-                Text("Server Profiles")
+                KomaInfoSectionHeader(title: "Server Profiles", info: KomaHelpTopics.whereToLoadShows)
             }
 
             // Seanime Server
@@ -2273,12 +2342,13 @@ struct LegacySettingsFormContent: View {
                 }
             }
         } header: {
-            sectionHeaderWithDot(
-                "Direct Repos",
-                state: store.directRepos.repos.isEmpty ? .inactive : .connected
-            )
-        } footer: {
-            Text("Runs JavaScript source modules locally via JavaScriptCore. Swipe left on a repo to remove it.")
+            HStack(spacing: 6) {
+                sectionHeaderWithDot(
+                    "Add-On Sources",
+                    state: store.directRepos.repos.isEmpty ? .inactive : .connected
+                )
+                KomaInfoBubble(KomaHelpTopics.directSourceSearch)
+            }
         }
     }
 
@@ -2365,12 +2435,13 @@ struct LegacySettingsFormContent: View {
                 Label("Import JSON Backup", systemImage: "square.and.arrow.down")
             }
         } header: {
-            sectionHeaderWithDot(
-                "Device Sync (iPhone & iPad)",
-                state: store.githubSyncToken.isEmpty ? .inactive : (store.cloudSyncError == nil ? .connected : .warning)
-            )
-        } footer: {
-            Text("Uses a private GitHub Gist to sync playback timestamps, local ratings, and server URLs.")
+            HStack(spacing: 6) {
+                sectionHeaderWithDot(
+                    "Device Sync (iPhone & iPad)",
+                    state: store.githubSyncToken.isEmpty ? .inactive : (store.cloudSyncError == nil ? .connected : .warning)
+                )
+                KomaInfoBubble(KomaHelpTopics.cloudSyncAndTrackers)
+            }
         }
     }
 
@@ -2416,7 +2487,7 @@ struct LegacySettingsFormContent: View {
         } header: {
             Text("Time Spent")
         } footer: {
-            Text("Counts active video playback and active manga/manhwa reading (auto-pauses after 2 minutes idle) and syncs across your iPhone & iPad via GitHub Gist.")
+            Text("Counts active video playback and reading (auto-pauses when idle) and syncs across your devices.")
         }
     }
 
@@ -2424,7 +2495,7 @@ struct LegacySettingsFormContent: View {
         Section {
             Toggle("Skip OP, ED & Recap Automatically", isOn: $autoSkipOPED)
 
-            Picker("Anime4K Metal Upscaler", selection: $upscalerModeRaw) {
+            Picker("Picture Sharpness", selection: $upscalerModeRaw) {
                 ForEach(KomaUpscalerMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode.rawValue)
                 }
@@ -2551,7 +2622,7 @@ struct LegacySettingsFormContent: View {
             }
 
             HStack {
-                Label("Last Gist Sync", systemImage: "icloud.and.arrow.up")
+                Label("Last Cloud Sync", systemImage: "icloud.and.arrow.up")
                 Spacer()
                 if let lastSync = store.lastCloudSyncAt {
                     Text(lastSync, style: .relative)
@@ -2596,9 +2667,7 @@ struct LegacySettingsFormContent: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            Text("Storage & Sync")
-        } footer: {
-            Text("Smart Pre-Cache waits until you watch 30% of an episode before caching ahead sequentially, and never evicts your pinned manual downloads.")
+            KomaInfoSectionHeader(title: "Storage & Sync", info: KomaHelpTopics.offlineDownloadsAndCommute)
         }
         .onAppear {
             imageCacheSizeText = ImageCacheManager.shared.formattedCacheSize()
@@ -2675,6 +2744,10 @@ private struct SeanimeAnimeSection: View {
     @State private var activeDirectModule: DirectSourceModule?
     @State private var activeDirectMediaId: String?
     @State private var directEpisodes: [DirectEpisode] = []
+    @State private var activePCBridgeSourceId: String?
+    @State private var activePCBridgeSourceName: String?
+    @State private var pcBridgeEpisodes: [PCBridgeEpisode] = []
+    @State private var pcBridgeLocalSubtitleCount: Int = 0
 
     private var currentProgress: Int {
         store.library.first(where: { $0.id == item.id })?.progress ?? item.progress
@@ -2696,6 +2769,9 @@ private struct SeanimeAnimeSection: View {
     }
 
     private var activeProviderName: String {
+        if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
+            return "PC · \(bridgeName)"
+        }
         if let directMod = activeDirectModule {
             return directMod.name
         }
@@ -2802,7 +2878,7 @@ private struct SeanimeAnimeSection: View {
                     }
                     .buttonStyle(.plain)
 
-                    if !store.seanimeProviders.isEmpty || !store.directRepos.enabledAnimeModules.isEmpty {
+                    if !store.seanimeProviders.isEmpty || !store.directRepos.enabledAnimeModules.isEmpty || KomaPCBridgeService.shared.isConfiguredOrDiscovered {
                         Button {
                             showProviderSearch = true
                         } label: {
@@ -2899,12 +2975,12 @@ private struct SeanimeAnimeSection: View {
 
             if isLoading && effectiveEpisodes.isEmpty {
                 KomaSkeletonEpisodeList(count: 4)
-            } else if !store.seanimeConfig.isConfigured && effectiveEpisodes.isEmpty {
-                Text("Configure your Seanime server in Settings to stream episodes directly in Koma.")
+            } else if !store.seanimeConfig.isConfigured && store.directRepos.enabledAnimeModules.isEmpty && !KomaPCBridgeService.shared.isConfiguredOrDiscovered && effectiveEpisodes.isEmpty {
+                Text("Add an add-on source, connect a server, or open Koma on your PC on home Wi-Fi.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if let errorMessage, effectiveEpisodes.isEmpty {
-                Text("Couldn't reach Seanime or load episodes: \(errorMessage)")
+                Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if !effectiveEpisodes.isEmpty {
@@ -3010,7 +3086,8 @@ private struct SeanimeAnimeSection: View {
                 selectedProvider = store.seanimeDefaultProvider
             }
             let hasDirect = !store.directRepos.enabledAnimeModules.isEmpty || store.directAnimeBinding(for: item.id) != nil
-            if (store.seanimeConfig.isConfigured || hasDirect) && episodes.isEmpty {
+            let hasPC = KomaPCBridgeService.shared.canAutoFallbackToPC
+            if (store.seanimeConfig.isConfigured || hasDirect || hasPC) && episodes.isEmpty {
                 await loadEpisodes()
             }
         }
@@ -3020,7 +3097,17 @@ private struct SeanimeAnimeSection: View {
                 isDub = match.isDub
                 episodes = match.episodes
                 errorMessage = nil
-                if match.isDirectRepo, let mod = match.directModule, let mediaId = match.directMediaId {
+                if match.isPCBridge, let bridgeSrcId = match.pcBridgeSourceId {
+                    activePCBridgeSourceId = bridgeSrcId
+                    activePCBridgeSourceName = match.providerName
+                    pcBridgeEpisodes = match.pcBridgeEpisodes
+                    activeDirectModule = nil
+                    activeDirectMediaId = nil
+                    directEpisodes = []
+                } else if match.isDirectRepo, let mod = match.directModule, let mediaId = match.directMediaId {
+                    activePCBridgeSourceId = nil
+                    activePCBridgeSourceName = nil
+                    pcBridgeEpisodes = []
                     activeDirectModule = mod
                     activeDirectMediaId = mediaId
                     directEpisodes = match.directEpisodes
@@ -3034,6 +3121,9 @@ private struct SeanimeAnimeSection: View {
                         for: item.id
                     )
                 } else {
+                    activePCBridgeSourceId = nil
+                    activePCBridgeSourceName = nil
+                    pcBridgeEpisodes = []
                     activeDirectModule = nil
                     activeDirectMediaId = nil
                     directEpisodes = []
@@ -3434,7 +3524,10 @@ private struct SeanimeAnimeSection: View {
             providers: store.seanimeProviders,
             directModule: activeDirectModule,
             directMediaId: activeDirectMediaId,
-            directEpisodes: directEpisodes
+            directEpisodes: directEpisodes,
+            pcBridgeSourceId: activePCBridgeSourceId,
+            pcBridgeEpisodes: pcBridgeEpisodes,
+            pcBridgeLocalSubtitleCount: pcBridgeLocalSubtitleCount
         )
     }
 
@@ -3531,11 +3624,24 @@ private struct SeanimeAnimeSection: View {
                     KomaStore.DirectSourceBinding(moduleId: firstHit.module.id, mediaId: firstHit.result.id, title: firstHit.result.title, moduleName: firstHit.module.name),
                     for: item.id
                 )
+            } else if await tryFallbackToPCBridgeAnime() {
+                return
             } else {
-                errorMessage = "No matching Direct JS episodes found. Tap Source to search manually."
+                errorMessage = "No matching episodes found. Tap Source to pick another source."
             }
             if let mediaId = item.anilistId {
                 richMetadata = await EpisodeMetadataService.shared.fetchMetadata(anilistId: mediaId)
+            }
+            return
+        }
+
+        if !store.canUseSeanime {
+            isLoading = true
+            errorMessage = nil
+            defer { isLoading = false }
+            let ok = await tryFallbackToPCBridgeAnime()
+            if !ok {
+                errorMessage = "No matching episodes found on your PC."
             }
             return
         }
@@ -3606,10 +3712,14 @@ private struct SeanimeAnimeSection: View {
                     episodes = fallback.episodes
                     selectedProvider = fallback.providerId
                     errorMessage = nil
+                } else if await tryFallbackToPCBridgeAnime() {
+                    errorMessage = nil
                 } else {
                     episodes = []
                     errorMessage = error.localizedDescription
                 }
+            } else if await tryFallbackToPCBridgeAnime() {
+                errorMessage = nil
             } else {
                 episodes = []
                 errorMessage = error.localizedDescription
@@ -3617,6 +3727,34 @@ private struct SeanimeAnimeSection: View {
         }
 
         richMetadata = await metaTask
+    }
+
+    private func tryFallbackToPCBridgeAnime() async -> Bool {
+        let pcBridge = KomaPCBridgeService.shared
+        guard pcBridge.canAutoFallbackToPC else { return false }
+        let candidateTitles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+        guard let matched = await pcBridge.autoMatchAnimeOnPC(
+            titles: candidateTitles,
+            anilistId: item.anilistId,
+            includeNsfw: store.showNSFWContent
+        ) else {
+            return false
+        }
+        activePCBridgeSourceId = matched.source.id
+        activePCBridgeSourceName = matched.source.name
+        pcBridgeEpisodes = matched.episodes
+        pcBridgeLocalSubtitleCount = matched.localItems.first?.subtitleCount ?? 0
+        activeDirectModule = nil
+        activeDirectMediaId = nil
+        directEpisodes = []
+        selectedProvider = "pcbridge:\(matched.source.id)"
+        episodes = matched.episodes.map {
+            SeanimeEpisode(number: max(1, Int($0.episodeNumber.rounded())), title: $0.name, image: nil, description: nil)
+        }
+        if let mediaId = item.anilistId {
+            richMetadata = await EpisodeMetadataService.shared.fetchMetadata(anilistId: mediaId)
+        }
+        return true
     }
 }
 
@@ -3633,6 +3771,12 @@ private struct SuwayomiMangaSection: View {
     @State private var selectedRangeIndex = 0
     @State private var showMatchPicker = false
     @State private var readerContext: ReaderLaunchContext?
+    @State private var activePCBridgeSourceId: String?
+    @State private var activePCBridgeSourceName: String?
+    @State private var pcBridgeChapters: [PCBridgeChapter] = []
+    @State private var activeDirectModule: DirectSourceModule?
+    @State private var activeDirectChapters: [DirectChapter] = []
+    @State private var activeDirectMangaId: String?
 
     private var offlineRecords: [DownloadedChapterRecord] {
         store.offlineChapters.chapters(for: item.id)
@@ -3687,7 +3831,17 @@ private struct SuwayomiMangaSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chapters")
                         .font(.headline)
-                    if let matchedManga {
+                    if let bridgeName = activePCBridgeSourceName, activePCBridgeSourceId != nil {
+                        Text("PC · \(bridgeName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let directMod = activeDirectModule {
+                        Text(directMod.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let matchedManga {
                         Text("\(matchedManga.title)\(matchedManga.sourceName.map { " · \($0)" } ?? "")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -3701,8 +3855,10 @@ private struct SuwayomiMangaSection: View {
 
                 Spacer()
 
-                if store.canUseSuwayomi {
-                    let sourceChipLabel = store.sourceMappings.mangaMapping(for: item)?.sourceName
+                if store.canUseSuwayomi || KomaPCBridgeService.shared.isConfiguredOrDiscovered || !store.directRepos.enabledMangaModules.isEmpty {
+                    let sourceChipLabel = activePCBridgeSourceName.map { "PC · \($0)" }
+                        ?? activeDirectModule?.name
+                        ?? store.sourceMappings.mangaMapping(for: item)?.sourceName
                         ?? matchedManga?.sourceName
                         ?? "Auto"
                     Button {
@@ -3740,8 +3896,8 @@ private struct SuwayomiMangaSection: View {
                         KomaShimmerBlock(height: 46, cornerRadius: 12)
                     }
                 }
-            } else if !store.suwayomiConfig.isConfigured && offlineRecords.isEmpty {
-                Text("Configure your Suwayomi server in Settings to read and download chapters.")
+            } else if !store.suwayomiConfig.isConfigured && store.directRepos.enabledMangaModules.isEmpty && !KomaPCBridgeService.shared.isConfiguredOrDiscovered && offlineRecords.isEmpty {
+                Text("Add an add-on source, connect Suwayomi, or open Koma on your PC on home Wi-Fi.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if let errorMessage, effectiveChaptersDescending.isEmpty {
@@ -3815,7 +3971,7 @@ private struct SuwayomiMangaSection: View {
         .padding(16)
         .komaEditorialCard(cornerRadius: 18)
         .task(id: item.id) {
-            if store.canUseSuwayomi && chapters.isEmpty {
+            if chapters.isEmpty && (store.canUseSuwayomi || !store.directRepos.enabledMangaModules.isEmpty || KomaPCBridgeService.shared.canAutoFallbackToPC) {
                 await loadChapters(refreshOnline: false)
             }
         }
@@ -3826,6 +3982,11 @@ private struct SuwayomiMangaSection: View {
                 alternativeTitles: altTitles,
                 onSelect: { selected in
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    activePCBridgeSourceId = nil
+                    activePCBridgeSourceName = nil
+                    pcBridgeChapters = []
+                    activeDirectModule = nil
+                    activeDirectChapters = []
                     store.saveSuwayomiMangaId(selected.id, for: item.id)
                     store.sourceMappings.pinMangaSource(
                         for: item,
@@ -3837,6 +3998,42 @@ private struct SuwayomiMangaSection: View {
                     store.scheduleCloudSyncPush()
                     matchedManga = selected
                     Task { await loadChapters(refreshOnline: true) }
+                },
+                onSelectPCBridge: { source, media in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    isLoading = true
+                    errorMessage = nil
+                    Task {
+                        defer { isLoading = false }
+                        do {
+                            let chs = try await KomaPCBridgeService.shared.fetchChapters(sourceId: source.id, url: media.url)
+                                .sorted { $0.chapterNumber > $1.chapterNumber }
+                            activePCBridgeSourceId = source.id
+                            activePCBridgeSourceName = source.name
+                            pcBridgeChapters = chs
+                            activeDirectModule = nil
+                            activeDirectChapters = []
+                            chapters = chs.enumerated().map { idx, ch in
+                                SuwayomiChapter(
+                                    id: -(idx + 1),
+                                    mangaId: 0,
+                                    name: ch.name,
+                                    chapterNumber: ch.chapterNumber,
+                                    isRead: false,
+                                    isDownloaded: false,
+                                    pageCount: 0,
+                                    scanlator: source.name,
+                                    uploadDate: nil,
+                                    lastPageRead: 0
+                                )
+                            }
+                            if chs.isEmpty {
+                                errorMessage = "No chapters found on \(source.name)."
+                            }
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
                 }
             )
             .environmentObject(store)
@@ -3965,6 +4162,30 @@ private struct SuwayomiMangaSection: View {
     private func openChapter(_ chapter: SuwayomiChapter) {
         let asc = ascendingChapters
         let idx = asc.firstIndex(where: { $0.id == chapter.id }) ?? 0
+        if let bridgeSourceId = activePCBridgeSourceId, !pcBridgeChapters.isEmpty {
+            let ascBridge = pcBridgeChapters.sorted { $0.chapterNumber < $1.chapterNumber }
+            let mappedIdx = ascBridge.firstIndex(where: { $0.chapterNumber == chapter.chapterNumber }) ?? idx
+            readerContext = ReaderLaunchContext(
+                item: item,
+                chapters: asc,
+                initialIndex: mappedIdx,
+                pcBridgeSourceId: bridgeSourceId,
+                pcBridgeChapterURLs: ascBridge.map(\.url)
+            )
+            return
+        }
+        if let directMod = activeDirectModule, !activeDirectChapters.isEmpty {
+            let ascDirect = activeDirectChapters.sorted { $0.number < $1.number }
+            readerContext = ReaderLaunchContext(
+                item: item,
+                chapters: asc,
+                initialIndex: idx,
+                directModule: directMod,
+                directChapters: ascDirect,
+                directMangaId: activeDirectMangaId
+            )
+            return
+        }
         let pinned = store.sourceMappings.mangaMapping(for: item)
         let startPage = (pinned?.lastChapterId == chapter.id) ? (pinned?.lastPageIndex ?? 0) : 0
         readerContext = ReaderLaunchContext(
@@ -3976,50 +4197,115 @@ private struct SuwayomiMangaSection: View {
     }
 
     private func loadChapters(refreshOnline: Bool) async {
-        guard store.canUseSuwayomi else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
 
-        do {
-            let mangaId: Int
-            if let pinned = store.sourceMappings.mangaMapping(for: item) {
-                mangaId = pinned.suwayomiMangaId
-            } else if let savedId = store.suwayomiMangaId(for: item.id) {
-                mangaId = savedId
-            } else {
-                let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
-                let matches = try await store.searchSuwayomiManga(
-                    query: item.title,
-                    alternativeQueries: altTitles
+        if store.canUseSuwayomi {
+            do {
+                let mangaId: Int
+                if let pinned = store.sourceMappings.mangaMapping(for: item) {
+                    mangaId = pinned.suwayomiMangaId
+                } else if let savedId = store.suwayomiMangaId(for: item.id) {
+                    mangaId = savedId
+                } else {
+                    let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+                    let matches = try await store.searchSuwayomiManga(
+                        query: item.title,
+                        alternativeQueries: altTitles
+                    )
+                    guard let best = matches.first else {
+                        throw SuwayomiError.notConfigured
+                    }
+                    matchedManga = best
+                    mangaId = best.id
+                    store.saveSuwayomiMangaId(best.id, for: item.id)
+                    store.sourceMappings.pinMangaSource(
+                        for: item,
+                        sourceId: best.sourceId ?? "suwayomi",
+                        sourceName: best.sourceName ?? "Suwayomi",
+                        suwayomiMangaId: best.id,
+                        mangaTitle: best.title
+                    )
+                }
+
+                let fetched = try await store.suwayomi.fetchChapters(
+                    config: store.suwayomiConfig,
+                    mangaId: mangaId,
+                    refreshOnline: refreshOnline
                 )
-                guard let best = matches.first else {
-                    errorMessage = "No match found in Suwayomi for \"\(item.title)\"."
+                if !fetched.isEmpty {
+                    activePCBridgeSourceId = nil
+                    activePCBridgeSourceName = nil
+                    pcBridgeChapters = []
+                    activeDirectModule = nil
+                    activeDirectChapters = []
+                    chapters = fetched
                     return
                 }
-                matchedManga = best
-                mangaId = best.id
-                store.saveSuwayomiMangaId(best.id, for: item.id)
-                store.sourceMappings.pinMangaSource(
-                    for: item,
-                    sourceId: best.sourceId ?? "suwayomi",
-                    sourceName: best.sourceName ?? "Suwayomi",
-                    suwayomiMangaId: best.id,
-                    mangaTitle: best.title
-                )
+            } catch {
+                // Fall through to Direct JS / Windows PC Bridge
             }
+        }
 
-            let fetched = try await store.suwayomi.fetchChapters(
-                config: store.suwayomiConfig,
-                mangaId: mangaId,
-                refreshOnline: refreshOnline
+        // Direct JS manga fallback
+        if store.sourceMode.allowsDirectRepos && !store.directRepos.enabledMangaModules.isEmpty {
+            let altTitles = ([item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            let hits = await store.searchDirectModules(
+                modules: store.directRepos.enabledMangaModules,
+                query: item.title,
+                alternativeQueries: altTitles
             )
-            chapters = fetched
-            if fetched.isEmpty {
-                errorMessage = "Matched manga has 0 chapters in Suwayomi."
+            if let best = hits.first,
+               let fetched = try? await store.jsRuntime.getChapters(module: best.module, mediaId: best.result.id),
+               !fetched.isEmpty {
+                let descDirect = fetched.sorted { $0.number > $1.number }
+                activeDirectModule = best.module
+                activeDirectChapters = descDirect
+                activeDirectMangaId = best.result.id
+                activePCBridgeSourceId = nil
+                activePCBridgeSourceName = nil
+                pcBridgeChapters = []
+                chapters = descDirect.map { $0.asSuwayomiChapter() }
+                return
             }
-        } catch {
-            errorMessage = error.localizedDescription
+        }
+
+        // Automatic Windows PC Bridge Wi-Fi fallback
+        let pcBridge = KomaPCBridgeService.shared
+        if pcBridge.canAutoFallbackToPC {
+            let titles = ([item.title, item.romajiTitle, item.subtitle] + (item.synonyms ?? [])).compactMap { $0 }
+            if let matched = await pcBridge.autoMatchMangaOnPC(
+                titles: titles,
+                anilistId: item.anilistId,
+                includeNsfw: store.showNSFWContent
+            ) {
+                let descChs = matched.chapters.sorted { $0.chapterNumber > $1.chapterNumber }
+                activePCBridgeSourceId = matched.source.id
+                activePCBridgeSourceName = matched.source.name
+                pcBridgeChapters = descChs
+                activeDirectModule = nil
+                activeDirectChapters = []
+                chapters = descChs.enumerated().map { idx, ch in
+                    SuwayomiChapter(
+                        id: -(idx + 1),
+                        mangaId: 0,
+                        name: ch.name,
+                        chapterNumber: ch.chapterNumber,
+                        isRead: false,
+                        isDownloaded: false,
+                        pageCount: 0,
+                        scanlator: matched.source.name,
+                        uploadDate: nil,
+                        lastPageRead: 0
+                    )
+                }
+                return
+            }
+        }
+
+        if chapters.isEmpty {
+            errorMessage = "No matching chapters found across your active sources."
         }
     }
 }
@@ -4030,6 +4316,7 @@ private struct SuwayomiMatchPickerSheet: View {
 
     @State private var query: String
     @State private var groupedResults: [(sourceName: String, mangas: [SuwayomiManga])] = []
+    @State private var pcBridgeResults: [(source: PCBridgeSource, items: [PCBridgeMediaItem])] = []
     @State private var completedSources = 0
     @State private var totalSources = 0
     @State private var currentSourceName = ""
@@ -4040,16 +4327,19 @@ private struct SuwayomiMatchPickerSheet: View {
     let initialTitle: String
     let alternativeTitles: [String]
     let onSelect: (SuwayomiManga) -> Void
+    let onSelectPCBridge: ((PCBridgeSource, PCBridgeMediaItem) -> Void)?
 
     init(
         initialQuery: String,
         alternativeTitles: [String] = [],
-        onSelect: @escaping (SuwayomiManga) -> Void
+        onSelect: @escaping (SuwayomiManga) -> Void,
+        onSelectPCBridge: ((PCBridgeSource, PCBridgeMediaItem) -> Void)? = nil
     ) {
         _query = State(initialValue: initialQuery)
         self.initialTitle = initialQuery
         self.alternativeTitles = alternativeTitles
         self.onSelect = onSelect
+        self.onSelectPCBridge = onSelectPCBridge
     }
 
     private var uniqueTitleChips: [String] {
@@ -4128,13 +4418,44 @@ private struct SuwayomiMatchPickerSheet: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
-                } else if groupedResults.isEmpty && !isSearching {
+                } else if groupedResults.isEmpty && pcBridgeResults.isEmpty && !isSearching {
                     Section {
                         Text("No matches found across active sources.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 } else {
+                    if !pcBridgeResults.isEmpty, let onSelectPCBridge {
+                        ForEach(pcBridgeResults, id: \.source.id) { group in
+                            Section("PC · \(group.source.name) (\(group.items.count))") {
+                                ForEach(group.items) { media in
+                                    Button {
+                                        searchTask?.cancel()
+                                        onSelectPCBridge(group.source, media)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            PosterImage(
+                                                urlString: media.thumbnailUrl.flatMap { KomaPCBridgeService.shared.proxiedURL(pathOrURL: $0)?.absoluteString },
+                                                cornerRadius: 8
+                                            )
+                                            .frame(width: 40, height: 56)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(media.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                Text("Windows PC · \(group.source.lang.uppercased())")
+                                                    .font(.caption)
+                                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     ForEach(groupedResults, id: \.sourceName) { group in
                         Section("\(group.sourceName) (\(group.mangas.count))") {
                             ForEach(group.mangas) { manga in
@@ -4191,6 +4512,7 @@ private struct SuwayomiMatchPickerSheet: View {
     private func startStreamingSearch(useAlternatives: Bool) {
         searchTask?.cancel()
         groupedResults = []
+        pcBridgeResults = []
         completedSources = 0
         totalSources = 0
         currentSourceName = ""
@@ -4203,33 +4525,60 @@ private struct SuwayomiMatchPickerSheet: View {
             return
         }
         let alts = useAlternatives ? alternativeTitles : []
+        let includeNsfw = store.showNSFWContent
+        let canQueryPC = onSelectPCBridge != nil && KomaPCBridgeService.shared.isConfiguredOrDiscovered
+        let canQuerySuwayomi = store.canUseSuwayomi
 
         searchTask = Task {
-            let stream = store.searchSuwayomiSourcesStreaming(
-                query: trimmed,
-                alternativeQueries: alts
-            )
-            for await event in stream {
-                if Task.isCancelled { break }
-                switch event {
-                case .progress(let completed, let total, let srcName):
-                    completedSources = completed
-                    totalSources = total
-                    currentSourceName = srcName
-                case .sourceMatches(_, let srcName, let mangas):
-                    if let idx = groupedResults.firstIndex(where: { $0.sourceName == srcName }) {
-                        var existing = groupedResults[idx].mangas
-                        let existingIds = Set(existing.map(\.id))
-                        for m in mangas where !existingIds.contains(m.id) {
-                            existing.append(m)
+            await withTaskGroup(of: Void.self) { group in
+                if canQueryPC {
+                    group.addTask { @MainActor in
+                        let pcBridge = KomaPCBridgeService.shared
+                        let allSources = (try? await pcBridge.fetchSources()) ?? pcBridge.cachedSources
+                        let mangaSources = allSources.filter {
+                            $0.kind.lowercased() == "manga" && (includeNsfw || $0.isNsfw != true)
                         }
-                        groupedResults[idx] = (srcName, existing)
-                    } else {
-                        groupedResults.append((srcName, mangas))
+                        for src in mangaSources.prefix(6) {
+                            if Task.isCancelled { break }
+                            let hits = (try? await pcBridge.search(sourceId: src.id, query: trimmed)) ?? []
+                            guard !hits.isEmpty, !Task.isCancelled else { continue }
+                            pcBridgeResults.append((src, hits))
+                        }
+                    }
+                }
+
+                if canQuerySuwayomi {
+                    group.addTask { @MainActor in
+                        let stream = store.searchSuwayomiSourcesStreaming(
+                            query: trimmed,
+                            alternativeQueries: alts
+                        )
+                        for await event in stream {
+                            if Task.isCancelled { break }
+                            switch event {
+                            case .progress(let completed, let total, let srcName):
+                                completedSources = completed
+                                totalSources = total
+                                currentSourceName = srcName
+                            case .sourceMatches(_, let srcName, let mangas):
+                                if let idx = groupedResults.firstIndex(where: { $0.sourceName == srcName }) {
+                                    var existing = groupedResults[idx].mangas
+                                    let existingIds = Set(existing.map(\.id))
+                                    for m in mangas where !existingIds.contains(m.id) {
+                                        existing.append(m)
+                                    }
+                                    groupedResults[idx] = (srcName, existing)
+                                } else {
+                                    groupedResults.append((srcName, mangas))
+                                }
+                            }
+                        }
                     }
                 }
             }
-            isSearching = false
+            if !Task.isCancelled {
+                isSearching = false
+            }
         }
     }
 }

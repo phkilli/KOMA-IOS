@@ -165,6 +165,7 @@ struct KomaApp: App {
                 WhatsNewV2Sheet(accentColor: store.selectedTheme.accentColor)
             }
             .onAppear {
+                LocalSyncService.shared.ensureDiscoveryActive()
                 launchCoordinator.startLaunchSequence(store: store, reduceMotion: reduceMotion)
                 if !privacyVault.isAppUnlocked {
                     Task { _ = await privacyVault.unlockApp() }
@@ -178,6 +179,7 @@ struct KomaApp: App {
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    LocalSyncService.shared.ensureDiscoveryActive()
                     Task { await store.autoPullCloudSyncIfNeeded(minInterval: 10) }
                     if !privacyVault.isAppUnlocked {
                         Task { _ = await privacyVault.unlockApp() }

@@ -18,9 +18,10 @@ struct DownloadsAndCommuteView: View {
             // Commute Pack & Background Status Hero
             Section {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Label("Commute Pack", systemImage: "tram.fill")
                             .font(.headline.weight(.bold))
+                        KomaInfoBubble(KomaHelpTopics.offlineDownloadsAndCommute)
                         Spacer()
                         HStack(spacing: 5) {
                             Circle()
@@ -31,10 +32,6 @@ struct DownloadsAndCommuteView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-
-                    Text("Queues the next \(cacheEngine.commuteAnimeCount) unwatched episodes and \(cacheEngine.commuteMangaCount) unread chapters into offline storage.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
 
                     Button {
                         Task {

@@ -455,15 +455,26 @@ struct ScheduleView: View {
 }
 
 // MARK: - Unified Search & Discover Screen
+private enum SearchMode: String, CaseIterable, Identifiable {
+    case catalog = "Catalog"
+    case directSources = "Direct Sources"
+
+    var id: String { rawValue }
+}
+
 struct SearchView: View {
     @EnvironmentObject var store: KomaStore
     @Binding var showSettings: Bool
     @State private var query = ""
+    @State private var searchMode: SearchMode = .catalog
     @State private var searchSuwayomiSources = false
     @State private var showFilterSheet = false
     @State private var showNotifications = false
     @State private var showStudio = false
     @State private var showPCBridgeBrowser = false
+    @State private var showRawSourcePicker = false
+    @State private var selectedRawItem: RawSourceResultItem? = nil
+    @State private var rawController = RawSourceSearchController()
     @State private var pcBridge = KomaPCBridgeService.shared
     @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
     @State private var searchDebounceTask: Task<Void, Never>?
@@ -485,74 +496,98 @@ struct SearchView: View {
                         headerView
                         searchBar
 
-                        CategoryAndSortBar(showSort: false)
-                            .onChange(of: store.selectedCategory) { _, _ in
-                                if !query.isEmpty || store.aniListFilter.isActive {
-                                    Task { await runActiveSearch() }
-                                }
+                        Picker("Search Mode", selection: $searchMode) {
+                            ForEach(SearchMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
-
-                        if store.selectedCategory == .all || store.selectedCategory == .anime || store.selectedCategory == .manga {
-                            MediaFilterBar(
-                                filter: $store.aniListFilter,
-                                category: store.selectedCategory,
-                                showFilterSheet: $showFilterSheet,
-                                onFilterChanged: {
-                                    Task { await runActiveSearch() }
-                                }
-                            )
                         }
-
-                        if pcBridge.isConfiguredOrDiscovered {
-                            Button {
-                                showPCBridgeBrowser = true
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "desktopcomputer")
-                                        .foregroundStyle(store.selectedTheme.accentColor)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Koma PC Aniyomi Bridge Connected")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.primary)
-                                        Text(pcBridge.discoveredBridgeName ?? pcBridge.activeBaseURL ?? "Browse PC Anime & Manga Extensions")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .onChange(of: searchMode) { _, newMode in
+                            if newMode == .directSources {
+                                Task {
+                                    await rawController.refreshAvailableSources(store: store)
+                                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !trimmed.isEmpty {
+                                        rawController.runRawSearch(query: trimmed, store: store)
                                     }
-                                    Spacer()
-                                    Text("Browse")
-                                        .font(.caption.weight(.bold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(store.selectedTheme.accentColor)
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .komaLiquidGlass(.elevatedCard, tint: store.selectedTheme.accentColor)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 16)
                         }
 
-                        if ((store.sourceMode.allowsLocalServers && store.suwayomiConfig.isConfigured)
-                            || (store.sourceMode.allowsDirectRepos && !store.directRepos.enabledMangaModules.isEmpty))
-                            && (store.selectedCategory == .all || store.selectedCategory == .manga) {
-                            suwayomiSourceToggleBar
-                        }
-
-                        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.aniListFilter.isActive {
-                            if store.isSearching && store.displayedSearchResults.isEmpty {
-                                ProgressView("Searching trackers...")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.top, 40)
-                            } else {
-                                searchResultsContent
-                            }
+                        if searchMode == .directSources {
+                            directSourcesControlBar
+                            directSourcesResultsContent
                         } else {
-                            if !store.recentSearches.isEmpty {
-                                recentSearchesStrip
+                            CategoryAndSortBar(showSort: false)
+                                .onChange(of: store.selectedCategory) { _, _ in
+                                    if !query.isEmpty || store.aniListFilter.isActive {
+                                        Task { await runActiveSearch() }
+                                    }
+                                }
+
+                            if store.selectedCategory == .all || store.selectedCategory == .anime || store.selectedCategory == .manga {
+                                MediaFilterBar(
+                                    filter: $store.aniListFilter,
+                                    category: store.selectedCategory,
+                                    showFilterSheet: $showFilterSheet,
+                                    onFilterChanged: {
+                                        Task { await runActiveSearch() }
+                                    }
+                                )
                             }
-                            discoverFeedContent
+
+                            if pcBridge.isConfiguredOrDiscovered {
+                                Button {
+                                    showPCBridgeBrowser = true
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "desktopcomputer")
+                                            .foregroundStyle(store.selectedTheme.accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Koma PC Connected")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(.primary)
+                                            Text(pcBridge.activeDisplayLabel)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text("Browse")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(store.selectedTheme.accentColor)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .komaLiquidGlass(.elevatedCard, tint: store.selectedTheme.accentColor)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 16)
+                            }
+
+                            if ((store.sourceMode.allowsLocalServers && store.suwayomiConfig.isConfigured)
+                                || (store.sourceMode.allowsDirectRepos && !store.directRepos.enabledMangaModules.isEmpty))
+                                && (store.selectedCategory == .all || store.selectedCategory == .manga) {
+                                suwayomiSourceToggleBar
+                            }
+
+                            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.aniListFilter.isActive {
+                                if store.isSearching && store.displayedSearchResults.isEmpty {
+                                    ProgressView("Searching trackers...")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.top, 40)
+                                } else {
+                                    searchResultsContent
+                                }
+                            } else {
+                                if !store.recentSearches.isEmpty {
+                                    recentSearchesStrip
+                                }
+                                discoverFeedContent
+                            }
                         }
                     }
                     .padding(.bottom, 160)
@@ -586,6 +621,184 @@ struct SearchView: View {
                 }
                 .environmentObject(store)
             }
+            .sheet(isPresented: $showRawSourcePicker) {
+                RawSourcePickerSheet(controller: rawController) {
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        rawController.runRawSearch(query: trimmed, store: store)
+                    }
+                }
+                .environmentObject(store)
+            }
+            .sheet(item: $selectedRawItem) { rawItem in
+                RawMediaDetailSheet(item: rawItem)
+                    .environmentObject(store)
+            }
+        }
+    }
+
+    private var directSourcesControlBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                showRawSourcePicker = true
+                if rawController.availableSources.isEmpty {
+                    Task { await rawController.refreshAvailableSources(store: store) }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                        .font(.caption.weight(.bold))
+                    Text("Sources (\(rawController.selectedSourceIds.count) selected)")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task {
+                    await rawController.refreshAvailableSources(store: store)
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        rawController.runRawSearch(query: trimmed, store: store)
+                    }
+                }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(rawController.isLoadingSources || rawController.isSearching)
+
+            KomaInfoBubble(KomaHelpTopics.directSourceSearch)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+    }
+
+    @ViewBuilder
+    private var directSourcesResultsContent: some View {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawController.selectedSourceIds.isEmpty {
+            KomaStateCard(
+                icon: "antenna.radiowaves.left.and.right",
+                title: "No Sources Selected",
+                subtitle: "Tap Sources above to pick which anime or manga sources to search directly.",
+                accentColor: store.selectedTheme.accentColor
+            )
+            .padding(.horizontal, 16)
+        } else if trimmed.isEmpty {
+            KomaStateCard(
+                icon: "magnifyingglass",
+                title: "Search Directly",
+                subtitle: "Type any title above to query your chosen sources side by side.",
+                accentColor: store.selectedTheme.accentColor
+            )
+            .padding(.horizontal, 16)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                ForEach(rawController.sections.indices, id: \.self) { idx in
+                    let section = rawController.sections[idx]
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                rawController.sections[idx].isExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: section.descriptor.backend.icon)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                                Text(section.descriptor.displayName)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(section.descriptor.backend.rawValue)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if section.isLoading {
+                                    ProgressView().scaleEffect(0.75)
+                                } else {
+                                    HStack(spacing: 6) {
+                                        if section.errorMessage == nil {
+                                            Text("\(section.items.count)")
+                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if let ms = section.latencyMs {
+                                            Text("\(ms)ms")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Image(systemName: section.isExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if section.isExpanded {
+                            if let err = section.errorMessage {
+                                Label(err, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else if !section.isLoading && section.items.isEmpty {
+                                Text("No results from this source.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(section.items) { rawItem in
+                                    Button {
+                                        selectedRawItem = rawItem
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)
+                                                .frame(width: 44, height: 62)
+                                                .clipped()
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(rawItem.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                HStack(spacing: 6) {
+                                                    Text(rawItem.mediaKind.rawValue)
+                                                    if let sub = rawItem.subtitle, !sub.isEmpty {
+                                                        Text("· \(sub)")
+                                                    }
+                                                }
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Image(systemName: rawItem.mediaKind == .anime ? "play.circle" : "book.circle")
+                                                .foregroundStyle(store.selectedTheme.accentColor)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .komaEditorialCard(cornerRadius: 16)
+                }
+            }
+            .padding(.horizontal, 16)
         }
     }
 
@@ -676,12 +889,27 @@ struct SearchView: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("Anime, Manga, Manhwa, TV, Movies...", text: $query)
+            TextField(
+                searchMode == .directSources ? "Search chosen sources directly..." : "Anime, Manga, Manhwa, TV, Movies...",
+                text: $query
+            )
                 .textFieldStyle(.plain)
                 .submitLabel(.search)
                 .onChange(of: query) { _, newValue in
                     searchDebounceTask?.cancel()
                     let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if searchMode == .directSources {
+                        guard !trimmed.isEmpty else {
+                            rawController.sections = []
+                            return
+                        }
+                        searchDebounceTask = Task {
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            guard !Task.isCancelled else { return }
+                            rawController.runRawSearch(query: trimmed, store: store)
+                        }
+                        return
+                    }
                     store.instantLocalSearch(query: trimmed)
                     guard !trimmed.isEmpty || store.aniListFilter.isActive else {
                         store.suwayomiSearchResults = []
@@ -696,7 +924,12 @@ struct SearchView: View {
                 }
                 .onSubmit {
                     searchDebounceTask?.cancel()
-                    Task { await runActiveSearch(recordHistory: true) }
+                    if searchMode == .directSources {
+                        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        rawController.runRawSearch(query: trimmed, store: store)
+                    } else {
+                        Task { await runActiveSearch(recordHistory: true) }
+                    }
                 }
             if !query.isEmpty {
                 Button {
@@ -706,6 +939,7 @@ struct SearchView: View {
                     store.annotatedSearchResults = []
                     store.suwayomiSearchResults = []
                     store.directSearchResults = []
+                    rawController.sections = []
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)

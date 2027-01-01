@@ -33,7 +33,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "sources",
                 title: "Sources & Servers",
-                subtitle: "Repos, Seanime, Suwayomi & health",
+                subtitle: "Add-ons, servers & Windows PC",
                 icon: "server.rack",
                 tint: .green,
                 keywords: "komajs repo seanime suwayomi flaresolverr tailscale server health ping override remap pc bridge"
@@ -41,7 +41,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "player",
                 title: "Anime Player",
-                subtitle: "Anime4K, AniSkip, audio & glow",
+                subtitle: "Picture, auto-skip & sound",
                 icon: "play.tv.fill",
                 tint: .cyan,
                 keywords: "anime4k metal upscaler ambient glow aniskip skip haptics eq night mode sleep timer subtitle filler"
@@ -49,7 +49,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "reader",
                 title: "Manga Reader",
-                subtitle: "Shaders, Guided View & translate",
+                subtitle: "Pages, scrolling & tools",
                 icon: "book.pages.fill",
                 tint: .purple,
                 keywords: "manga manhwa webtoon oled eink moire guided view translate gaze scroll airpods tap zones scrapbook"
@@ -57,7 +57,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "lan",
                 title: "Watch Party & Sync",
-                subtitle: "Nearby devices, Handoff & LAN sync",
+                subtitle: "Nearby devices & watch together",
                 icon: "antenna.radiowaves.left.and.right",
                 tint: .indigo,
                 keywords: "watch party lan sync bonjour handoff profile mirror local network"
@@ -81,7 +81,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "downloads",
                 title: "Downloads & Storage",
-                subtitle: "Offline queue, cache & Radar",
+                subtitle: "Offline packs & space",
                 icon: "externaldrive.fill",
                 tint: .teal,
                 keywords: "downloads background cache commute pack delete wifi radar storage cleaner"
@@ -89,7 +89,7 @@ struct MultiLayerSettingsView: View {
             SettingsCategoryRow(
                 id: "backup",
                 title: "Backup & Restore",
-                subtitle: "Cloud Vault, export & import",
+                subtitle: "Cloud sync & backup files",
                 icon: "arrow.up.arrow.down.circle.fill",
                 tint: .mint,
                 keywords: "backup restore komabackup cloud vault export import gist json"
@@ -265,44 +265,102 @@ private struct SourcesAndHealthInspectorPage: View {
 
     var body: some View {
         List {
-            Section("Source Engine Mode") {
-                Picker("Active Source Mode", selection: $store.sourceMode) {
+            Section {
+                Picker("Where to Load Shows From", selection: $store.sourceMode) {
                     ForEach(KomaSourceMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
-                TextField("FlareSolverr URL (optional)", text: $flareSolverrURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Configure Servers & KomaJS Repos") {
+                HStack(spacing: 8) {
+                    TextField("Anti-Block Helper (optional)", text: $flareSolverrURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    KomaInfoBubble(KomaHelpTopics.antiBlockHelper)
+                }
+                Button("Manage Servers & Add-On Sources") {
                     showServerConfig = true
                 }
+            } header: {
+                KomaInfoSectionHeader(title: "Where to Load Shows From", info: KomaHelpTopics.whereToLoadShows)
             }
 
-            Section("Koma PC Bridge") {
-                if let discovered = pcBridge.discoveredBridgeName, let base = pcBridge.resolvedBridgeBaseURL {
-                    LabeledContent("Discovered PC", value: "\(discovered) (\(base))")
-                        .font(.caption)
+            Section {
+                Toggle("Auto-Use PC on Home Wi-Fi", isOn: $pcBridge.autoUsePCOnHomeWiFi)
+
+                ForEach(pcBridge.discoveredPeers) { peer in
+                    let isActive = pcBridge.activeBaseURL == peer.baseURL
+                    HStack(spacing: 12) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(isActive && pcBridge.isBridgeReachable ? Color.green : store.selectedTheme.accentColor)
+                            .frame(width: 34, height: 34)
+                            .background((isActive && pcBridge.isBridgeReachable ? Color.green : store.selectedTheme.accentColor).opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Found on Wi-Fi: \(peer.name)")
+                                .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text("\(peer.host):\(peer.port)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                if isActive && pcBridge.isBridgeReachable {
+                                    if let ms = pcBridge.lastHealthLatencyMs {
+                                        Text("· Online (\(ms)ms)")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Text("· Online")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        Button(isActive && pcBridge.isBridgeReachable ? "Connected" : "Connect") {
+                            Task {
+                                let ok = await pcBridge.connectToDiscoveredPeer(peer)
+                                store.showToast(ok ? "Connected to \(peer.name)" : "Could not reach \(peer.name)")
+                                await runHealthDiagnostics()
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            (isActive && pcBridge.isBridgeReachable ? Color.green : store.selectedTheme.accentColor).opacity(0.18),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isActive && pcBridge.isBridgeReachable ? .green : store.selectedTheme.accentColor)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 2)
                 }
-                TextField("Manual PC Bridge URL (e.g. http://192.168.1.50:45821)", text: $pcBridge.manualBridgeURL)
+
+                TextField("PC Address on Wi-Fi (e.g. 192.168.1.100)", text: $pcBridge.manualBridgeURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("Bridge PIN (optional)", text: $pcBridge.bridgePIN)
+                SecureField("Optional PIN", text: $pcBridge.bridgePIN)
                     .keyboardType(.numberPad)
                 Button {
                     showPCBridgeBrowser = true
                 } label: {
-                    Label("Browse PC Extensions", systemImage: "desktopcomputer")
+                    Label("Browse PC Library & Sources", systemImage: "desktopcomputer")
                         .fontWeight(.semibold)
                 }
+            } header: {
+                KomaInfoSectionHeader(title: "Connect to Koma on Your PC", info: KomaHelpTopics.connectPC)
             }
 
-            Section("Server Health Check") {
+            Section {
                 Button {
                     Task { await runHealthDiagnostics() }
                 } label: {
                     HStack {
-                        Label(isChecking ? "Checking Endpoints..." : "Run Health Check", systemImage: "stethoscope")
+                        Label(isChecking ? "Checking..." : "Run Health Check", systemImage: "stethoscope")
                             .fontWeight(.semibold)
                         Spacer()
                         if isChecking { ProgressView() }
@@ -343,6 +401,8 @@ private struct SourcesAndHealthInspectorPage: View {
                             .textSelection(.enabled)
                     }
                 }
+            } header: {
+                KomaInfoSectionHeader(title: "Server Health Check", info: KomaHelpTopics.serverHealthCheck)
             }
 
             Section("Title Remappings (\(KomaUserVaultStore.shared.titleOverrides.count))") {
@@ -374,7 +434,7 @@ private struct SourcesAndHealthInspectorPage: View {
         .sheet(isPresented: $showServerConfig) {
             NavigationStack {
                 LegacySettingsFormContent()
-                    .navigationTitle("Servers & KomaJS Repos")
+                    .navigationTitle("Servers & Add-Ons")
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("Done") { showServerConfig = false }
@@ -488,13 +548,15 @@ private struct PlayerAndAudioSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Metal Video Engine") {
-                Picker("Anime4K Upscaler", selection: $upscalerModeRaw) {
+            Section {
+                Picker("Picture Sharpness", selection: $upscalerModeRaw) {
                     ForEach(KomaUpscalerMode.allCases) { m in
                         Text(m.rawValue).tag(m.rawValue)
                     }
                 }
                 Toggle("Ambient Cinema Glow", isOn: $ambientGlowEnabled)
+            } header: {
+                KomaInfoSectionHeader(title: "Picture Enhancement", info: KomaHelpTopics.playerAdvanced)
             }
 
             Section("Playback & AniSkip") {
@@ -536,13 +598,15 @@ private struct MangaReaderSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Page Shaders") {
+            Section {
                 Picker("Page Filter", selection: $mangaShaderRaw) {
                     ForEach(KomaMangaShaderMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode.rawValue)
                     }
                 }
                 Toggle("Trim White Borders", isOn: $autoTrimBorders)
+            } header: {
+                KomaInfoSectionHeader(title: "Page Appearance", info: KomaHelpTopics.readerAdvanced)
             }
 
             Section("Webtoon & Scroll Controls") {
@@ -558,7 +622,7 @@ private struct MangaReaderSettingsPage: View {
                     }
                 }
                 if GazeScrollController.isSupportedOnDevice {
-                    Toggle("Gaze & Head Tilt Scrolling", isOn: $gazeScrollEnabled)
+                    Toggle("Hands-Free Head Scrolling", isOn: $gazeScrollEnabled)
                 }
             }
 
@@ -597,17 +661,18 @@ private struct WatchPartyAndLANSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Discovery & Identity") {
+            Section {
                 Toggle("Discover Nearby Devices", isOn: $sync.foregroundDiscoveryEnabled)
                 TextField("Device Name (optional)", text: $sync.customDeviceName)
                 Toggle("Accept Handoff Automatically", isOn: $sync.autoAcceptHandoff)
-                LabeledContent("Local IPv4", value: sync.localIPv4Address ?? "Unavailable")
-                LabeledContent("Bonjour Service", value: LocalSyncService.bonjourServiceType)
+                LabeledContent("Wi-Fi Address", value: sync.localIPv4Address ?? "Unavailable")
+            } header: {
+                KomaInfoSectionHeader(title: "Nearby Devices", info: KomaHelpTopics.watchPartyAndHandoff)
             }
 
             Section {
                 if sync.discoveredPeers.isEmpty {
-                    Text("No nearby Koma devices discovered yet. Keep Koma open on your iPhone and iPad on the same Wi-Fi.")
+                    Text("No nearby devices found yet.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -615,12 +680,12 @@ private struct WatchPartyAndLANSettingsPage: View {
                         Button {
                             if let data = try? KomaUserVaultStore.shared.exportBackupData(store: store, includeAPIKeys: false) {
                                 sync.sendProfileSync(backupData: data, to: peer)
-                                syncFeedback = "Sent profile to \(peer.name)"
-                                store.showToast("Synced profile to \(peer.name)")
+                                syncFeedback = "Sent setup to \(peer.name)"
+                                store.showToast("Synced setup to \(peer.name)")
                             }
                         } label: {
                             HStack {
-                                Label("Sync Profile → \(peer.name)", systemImage: "ipad.and.iphone")
+                                Label("Copy Setup → \(peer.name)", systemImage: "ipad.and.iphone")
                                 Spacer()
                                 Text("Send")
                                     .font(.caption.weight(.bold))
@@ -636,9 +701,7 @@ private struct WatchPartyAndLANSettingsPage: View {
                         .foregroundStyle(.green)
                 }
             } header: {
-                Text("LAN Profile Sync")
-            } footer: {
-                Text("Mirrors repos, servers, custom shelves, settings, and watch or read progress over local Wi-Fi.")
+                Text("Same Wi-Fi Sync")
             }
         }
         .navigationTitle("Watch Party & Sync")
@@ -917,13 +980,15 @@ private struct PrivacyAndVaultSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Biometric Security") {
+            Section {
                 Toggle("Require Face ID to Open Koma", isOn: $vault.requireBiometricForApp)
                 Toggle("App Switcher Privacy Blur", isOn: $vault.blurInAppSwitcher)
                 Toggle("Hide NSFW Titles in Private Vault", isOn: $vault.hideNSFWInPrivateVault)
+            } header: {
+                KomaInfoSectionHeader(title: "Biometric Security", info: KomaHelpTopics.privacyAndVault)
             }
 
-            Section {
+            Section("Incognito & Vault") {
                 Toggle("Incognito Mode", isOn: $vault.incognitoMode)
                 Toggle("Show NSFW Content", isOn: $store.showNSFWContent)
 
@@ -939,10 +1004,6 @@ private struct PrivacyAndVaultSettingsPage: View {
                         systemImage: vault.isVaultUnlocked ? "lock.fill" : "faceid"
                     )
                 }
-            } header: {
-                Text("Incognito & Vault")
-            } footer: {
-                Text("Incognito Mode pauses tracker syncing and local watch history.")
             }
         }
         .navigationTitle("Privacy & Security")
@@ -959,10 +1020,12 @@ private struct DownloadsAndCacheSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Background Transfers") {
+            Section {
                 Toggle("Wi-Fi Only Downloads", isOn: $bg.wifiOnly)
                 Stepper("Max Concurrent Transfers: \(bg.maxConcurrency)", value: $bg.maxConcurrency, in: 1...3)
                 Toggle("Notify When Batch Completes", isOn: $bg.notifyOnBatchCompletion)
+            } header: {
+                KomaInfoSectionHeader(title: "Downloads", info: KomaHelpTopics.offlineDownloadsAndCommute)
             }
 
             Section("Cache & Commute Pack") {
@@ -1000,13 +1063,15 @@ private struct BackupVaultSettingsPage: View {
 
     var body: some View {
         Form {
-            Section("Cloud Vault") {
+            Section {
                 KomaSignInAndSyncCard()
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
+            } header: {
+                KomaInfoSectionHeader(title: "Cloud Sync", info: KomaHelpTopics.cloudSyncAndTrackers)
             }
 
-            Section {
+            Section("Local Backup File") {
                 Toggle("Include API Keys in Export", isOn: $includeAPIKeys)
 
                 Button {
@@ -1033,17 +1098,13 @@ private struct BackupVaultSettingsPage: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Local Backup File")
-            } footer: {
-                Text("Exports settings, repos, server URLs, title remappings, watch and read history, custom shelves, and Scrapbook metadata into a portable .komabackup file.")
             }
 
-            Section("GitHub Gist Sync") {
+            Section("Cloud History Sync") {
                 Button {
                     Task { await store.syncWithGitHubGist(manual: true) }
                 } label: {
-                    Label("Sync Private GitHub Gist Now", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Sync Cloud Backup Now", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(store.githubSyncToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSyncingCloud)
             }

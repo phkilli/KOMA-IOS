@@ -16,7 +16,7 @@ enum AppThemeMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum MediaCategory: String, CaseIterable, Identifiable, Codable {
+enum MediaCategory: String, CaseIterable, Identifiable, Codable, Sendable {
     case all = "All"
     case anime = "Anime"
     case manga = "Manga"
@@ -46,7 +46,7 @@ enum MangaSubFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum TrackStatus: String, CaseIterable, Identifiable, Codable {
+enum TrackStatus: String, CaseIterable, Identifiable, Codable, Sendable {
     case current = "CURRENT"
     case planning = "PLANNING"
     case completed = "COMPLETED"
@@ -101,7 +101,7 @@ enum SortOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum MediaSource: String, Codable, Hashable {
+enum MediaSource: String, Codable, Hashable, Sendable {
     case anilist
     case trakt
 }
@@ -115,17 +115,17 @@ enum KomaSourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case .tailscaleOnly: return "Laptop / Tailscale Only"
-        case .hybrid: return "Repos + Tailscale"
-        case .reposOnly: return "Direct Repos Only"
+        case .tailscaleOnly: return "Servers Only"
+        case .hybrid: return "Hybrid (Auto)"
+        case .reposOnly: return "Direct Sources"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .tailscaleOnly: return "Tailscale"
+        case .tailscaleOnly: return "Servers"
         case .hybrid: return "Hybrid"
-        case .reposOnly: return "Direct Only"
+        case .reposOnly: return "Direct"
         }
     }
 
@@ -138,7 +138,7 @@ enum KomaSourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
-struct RelatedMedia: Identifiable, Hashable, Codable {
+struct RelatedMedia: Identifiable, Hashable, Codable, Sendable {
     let id: Int
     let title: String
     let relationType: String
@@ -153,7 +153,7 @@ struct RelatedMedia: Identifiable, Hashable, Codable {
     }
 }
 
-struct MediaItem: Identifiable, Hashable, Codable {
+struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let source: MediaSource
     let category: MediaCategory

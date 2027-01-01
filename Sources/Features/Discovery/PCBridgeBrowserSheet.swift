@@ -284,7 +284,9 @@ struct PCBridgeBrowserSheet: View {
                     initialProvider: media.sourceId,
                     initialDub: false,
                     providers: [],
-                    handoffStreamURL: proxied
+                    handoffStreamURL: proxied,
+                    pcBridgeSourceId: media.sourceId,
+                    pcBridgeEpisodes: episodes
                 )
             } catch {
                 errorMessage = error.localizedDescription

@@ -45,6 +45,8 @@ struct DiscoveredSyncPeer: Identifiable, Hashable, Sendable {
     let platform: KomaDevicePlatform
     let version: String
     let bridgePort: UInt16?
+    let bridgeHost: String?
+    let bridgeCaps: [String]
     let partyActive: Bool
     let partyTitle: String?
     let partyEp: Int?
@@ -57,6 +59,8 @@ struct DiscoveredSyncPeer: Identifiable, Hashable, Sendable {
     static func == (lhs: DiscoveredSyncPeer, rhs: DiscoveredSyncPeer) -> Bool {
         lhs.id == rhs.id
             && lhs.bridgePort == rhs.bridgePort
+            && lhs.bridgeHost == rhs.bridgeHost
+            && lhs.bridgeCaps == rhs.bridgeCaps
             && lhs.partyActive == rhs.partyActive
             && lhs.partyEp == rhs.partyEp
             && lhs.name == rhs.name
@@ -378,12 +382,19 @@ final class LocalSyncService {
 
     // MARK: - Always-Ready Foreground Peer Discovery
 
+    func ensureDiscoveryActive() {
+        startPassiveListener()
+        if foregroundDiscoveryEnabled && browser == nil {
+            startBrowsing()
+        }
+    }
+
     func startBrowsing() {
         startPassiveListener()
         stopBrowsing()
 
         let params = Self.makePeerParameters()
-        let descriptor = NWBrowser.Descriptor.bonjour(type: Self.bonjourServiceType, domain: nil)
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.bonjourServiceType, domain: nil)
         let nwBrowser = NWBrowser(for: descriptor, using: params)
 
         let selfName = localServiceName
@@ -396,6 +407,8 @@ final class LocalSyncService {
                 var platform: KomaDevicePlatform = .ios
                 var version = "2.0.0"
                 var bridgePort: UInt16? = nil
+                var bridgeHost: String? = nil
+                var bridgeCaps: [String] = []
                 var partyActive = false
                 var partyTitle: String? = nil
                 var partyEp: Int? = nil
@@ -410,6 +423,15 @@ final class LocalSyncService {
                     if let bp = txt["bridgePort"], let portVal = UInt16(bp), portVal > 0 {
                         bridgePort = portVal
                     }
+                    if let bh = txt["bridgeHost"]?.trimmingCharacters(in: .whitespacesAndNewlines), !bh.isEmpty {
+                        bridgeHost = bh
+                    }
+                    if let bc = txt["bridgeCaps"], !bc.isEmpty {
+                        bridgeCaps = bc
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                            .filter { !$0.isEmpty }
+                    }
                     partyActive = (txt["partyActive"] == "1")
                     if let pt = txt["partyTitle"], !pt.isEmpty { partyTitle = pt }
                     if let pe = txt["partyEp"], let epInt = Int(pe) { partyEp = epInt }
@@ -423,6 +445,8 @@ final class LocalSyncService {
                     platform: platform,
                     version: version,
                     bridgePort: bridgePort,
+                    bridgeHost: bridgeHost,
+                    bridgeCaps: bridgeCaps,
                     partyActive: partyActive,
                     partyTitle: partyTitle,
                     partyEp: partyEp,
