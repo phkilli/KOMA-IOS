@@ -341,7 +341,8 @@ struct SeanimeProviderSearchSheet: View {
                             allPCSources = (try? await pcBridge.fetchSources()) ?? []
                         }
                         let pcSources = allPCSources.filter {
-                            $0.kind.lowercased() == "anime" && (allowNSFW || $0.isNsfw != true)
+                            $0.kind.lowercased() == "anime"
+                                && (allowNSFW || !KomaPCBridgeService.isLikelyAdultSource(name: $0.name, id: $0.id, isNsfwFlag: $0.isNsfw))
                         }
                         guard !pcSources.isEmpty, !Task.isCancelled else { return }
 

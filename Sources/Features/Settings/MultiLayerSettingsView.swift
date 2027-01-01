@@ -301,7 +301,7 @@ private struct SourcesAndHealthInspectorPage: View {
                                 .font(.subheadline.weight(.bold))
                                 .lineLimit(1)
                             HStack(spacing: 6) {
-                                Text("\(peer.host):\(peer.port)")
+                                Text("\(peer.host):\(String(peer.port))")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 if isActive && pcBridge.isBridgeReachable {
@@ -316,6 +316,13 @@ private struct SourcesAndHealthInspectorPage: View {
                                     }
                                 }
                             }
+                            if isActive && !pcBridge.isBridgeReachable,
+                               let err = pcBridge.lastHealthError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(2)
+                            }
                         }
 
                         Spacer()
@@ -323,7 +330,7 @@ private struct SourcesAndHealthInspectorPage: View {
                         Button(isActive && pcBridge.isBridgeReachable ? "Connected" : "Connect") {
                             Task {
                                 let ok = await pcBridge.connectToDiscoveredPeer(peer)
-                                store.showToast(ok ? "Connected to \(peer.name)" : "Could not reach \(peer.name)")
+                                store.showToast(ok ? "Connected to \(peer.name)" : (pcBridge.lastHealthError ?? "Could not reach \(peer.name)"))
                                 await runHealthDiagnostics()
                             }
                         }
@@ -343,8 +350,14 @@ private struct SourcesAndHealthInspectorPage: View {
                 TextField("PC Address on Wi-Fi (e.g. 192.168.1.100)", text: $pcBridge.manualBridgeURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("Optional PIN", text: $pcBridge.bridgePIN)
-                    .keyboardType(.numberPad)
+                HStack {
+                    Text("PIN")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    SecureField("Optional", text: $pcBridge.bridgePIN)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                }
                 Button {
                     showPCBridgeBrowser = true
                 } label: {

@@ -25,7 +25,8 @@ struct PCBridgeBrowserSheet: View {
 
     private var filteredSources: [PCBridgeSource] {
         sources.filter {
-            $0.kind.lowercased() == selectedKind && (store.showNSFWContent || $0.isNsfw != true)
+            $0.kind.lowercased() == selectedKind
+                && (store.showNSFWContent || !KomaPCBridgeService.isLikelyAdultSource(name: $0.name, id: $0.id, isNsfwFlag: $0.isNsfw))
         }
     }
 

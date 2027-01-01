@@ -514,6 +514,13 @@ struct SearchView: View {
                                 }
                             }
                         }
+                        .onChange(of: store.showNSFWContent) { _, _ in
+                            if searchMode == .directSources {
+                                Task {
+                                    await rawController.refreshAvailableSources(store: store)
+                                }
+                            }
+                        }
 
                         if searchMode == .directSources {
                             directSourcesControlBar
@@ -702,104 +709,199 @@ struct SearchView: View {
             )
             .padding(.horizontal, 16)
         } else {
+            let indexed = Array(rawController.sections.enumerated())
+            let matched = indexed
+                .filter { !$0.element.items.isEmpty }
+                .sorted { $0.element.items.count > $1.element.items.count }
+            let loading = indexed.filter { $0.element.isLoading }
+            let empty = indexed.filter { !$0.element.isLoading && $0.element.items.isEmpty }
+            let foldEmpty = !matched.isEmpty || empty.count > 3
+
             LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(rawController.sections.indices, id: \.self) { idx in
-                    let section = rawController.sections[idx]
+                ForEach(matched, id: \.element.id) { idx, _ in
+                    rawSourceSectionCard(index: idx)
+                }
+
+                if loading.count > 3 {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                        Text("Searching \(loading.count) more sources…")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(14)
+                    .komaEditorialCard(cornerRadius: 16)
+                } else {
+                    ForEach(loading, id: \.element.id) { idx, _ in
+                        rawSourceSectionCard(index: idx)
+                    }
+                }
+
+                if !rawController.isSearching && matched.isEmpty && !empty.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
+                        Label("No matches found in the selected sources", systemImage: "magnifyingglass")
+                            .font(.subheadline.weight(.bold))
+                        Text("Try picking Seanime, Suwayomi, Direct Add-Ons, or KomaJS/Seanime sources on your PC.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                rawController.sections[idx].isExpanded.toggle()
-                            }
+                            showRawSourcePicker = true
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: section.descriptor.backend.icon)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(store.selectedTheme.accentColor)
-                                Text(section.descriptor.displayName)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(section.descriptor.backend.rawValue)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.08), in: Capsule())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if section.isLoading {
-                                    ProgressView().scaleEffect(0.75)
-                                } else {
-                                    HStack(spacing: 6) {
-                                        if section.errorMessage == nil {
-                                            Text("\(section.items.count)")
-                                                .font(.caption2.weight(.bold).monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        if let ms = section.latencyMs {
-                                            Text("\(ms)ms")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Image(systemName: section.isExpanded ? "chevron.down" : "chevron.right")
-                                            .font(.caption2.weight(.bold))
+                            Label("Pick Sources", systemImage: "line.3.horizontal.decrease.circle.fill")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                                .foregroundStyle(store.selectedTheme.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .komaEditorialCard(cornerRadius: 16)
+                }
+
+                if foldEmpty && !empty.isEmpty {
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(empty, id: \.element.id) { _, sec in
+                                HStack(spacing: 8) {
+                                    Image(systemName: sec.descriptor.backend.icon)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(sec.descriptor.displayName)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(sec.descriptor.backend.rawValue)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                    Spacer()
+                                    if let err = sec.errorMessage {
+                                        Text(err)
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .lineLimit(1)
+                                    } else if let ms = sec.latencyMs {
+                                        Text("\(ms)ms")
+                                            .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                 }
                             }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-
-                        if section.isExpanded {
-                            if let err = section.errorMessage {
-                                Label(err, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else if !section.isLoading && section.items.isEmpty {
-                                Text("No results from this source.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ForEach(section.items) { rawItem in
-                                    Button {
-                                        selectedRawItem = rawItem
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)
-                                                .frame(width: 44, height: 62)
-                                                .clipped()
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(rawItem.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(2)
-                                                    .multilineTextAlignment(.leading)
-                                                HStack(spacing: 6) {
-                                                    Text(rawItem.mediaKind.rawValue)
-                                                    if let sub = rawItem.subtitle, !sub.isEmpty {
-                                                        Text("· \(sub)")
-                                                    }
-                                                }
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            Image(systemName: rawItem.mediaKind == .anime ? "play.circle" : "book.circle")
-                                                .foregroundStyle(store.selectedTheme.accentColor)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
+                        .padding(.top, 8)
+                    } label: {
+                        Text("\(empty.count) source\(empty.count == 1 ? "" : "s") had no matches")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(14)
                     .komaEditorialCard(cornerRadius: 16)
+                } else {
+                    ForEach(empty, id: \.element.id) { idx, _ in
+                        rawSourceSectionCard(index: idx)
+                    }
                 }
             }
             .padding(.horizontal, 16)
         }
+    }
+
+    private func rawSourceSectionCard(index idx: Int) -> some View {
+        let section = rawController.sections[idx]
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    rawController.sections[idx].isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: section.descriptor.backend.icon)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(store.selectedTheme.accentColor)
+                    Text(section.descriptor.displayName)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(section.descriptor.backend.rawValue)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if section.isLoading {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        HStack(spacing: 6) {
+                            if section.errorMessage == nil {
+                                Text("\(section.items.count)")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let ms = section.latencyMs {
+                                Text("\(ms)ms")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: section.isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if section.isExpanded {
+                if let err = section.errorMessage {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if !section.isLoading && section.items.isEmpty {
+                    Text("No results from this source.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(section.items) { rawItem in
+                        Button {
+                            selectedRawItem = rawItem
+                        } label: {
+                            HStack(spacing: 12) {
+                                PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)
+                                    .frame(width: 44, height: 62)
+                                    .clipped()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(rawItem.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    HStack(spacing: 6) {
+                                        Text(rawItem.mediaKind.rawValue)
+                                        if let sub = rawItem.subtitle, !sub.isEmpty {
+                                            Text("· \(sub)")
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: rawItem.mediaKind == .anime ? "play.circle" : "book.circle")
+                                    .foregroundStyle(store.selectedTheme.accentColor)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .komaEditorialCard(cornerRadius: 16)
     }
 
     private var headerView: some View {

@@ -4606,7 +4606,8 @@ private struct SuwayomiMatchPickerSheet: View {
                             allSources = pcBridge.cachedSources
                         }
                         let mangaSources = allSources.filter {
-                            $0.kind.lowercased() == "manga" && (includeNsfw || $0.isNsfw != true)
+                            $0.kind.lowercased() == "manga"
+                                && (includeNsfw || !KomaPCBridgeService.isLikelyAdultSource(name: $0.name, id: $0.id, isNsfwFlag: $0.isNsfw))
                         }
                         for src in mangaSources.prefix(6) {
                             if Task.isCancelled { break }

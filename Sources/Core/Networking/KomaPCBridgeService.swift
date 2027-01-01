@@ -423,7 +423,7 @@ final class KomaPCBridgeService {
                 return (true, ms, code, base)
             } else {
                 isBridgeReachable = false
-                let msg = code == 401 ? "PIN required or incorrect (\(base))" : "HTTP \(code) from \(base)"
+                let msg = code == 401 ? "PIN required — enter the PIN from Koma on your PC." : "HTTP \(code) from \(base)"
                 lastHealthError = msg
                 return (false, ms, code, msg)
             }
@@ -458,6 +458,23 @@ final class KomaPCBridgeService {
 
     // MARK: - Automatic LAN Fallback Matchers (Local Folders -> SeanimeJS -> KomaJS -> PC Extensions)
 
+    nonisolated static func isLikelyAdultSource(name: String, id: String, isNsfwFlag: Bool?) -> Bool {
+        if isNsfwFlag == true { return true }
+        let hay = (name + " " + id).lowercased()
+        let substringTokens = [
+            "hentai", "nhentai", "e-hentai", "exhentai", "pornhwa",
+            "porn", "eroge", "hitomi", "luscious", "rule34", "nsfw",
+            "18+", "doujin", "multporn", "tmohentai", "oppai", "fakku",
+            "tsumino", "pururin"
+        ]
+        if substringTokens.contains(where: { hay.contains($0) }) {
+            return true
+        }
+        let words = Set(hay.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        let exactWordTokens: Set<String> = ["hanime", "hanime1", "jav", "xxx"]
+        return !words.isDisjoint(with: exactWordTokens)
+    }
+
     private static func normalizeForMatch(_ raw: String) -> String {
         let lowered = raw.lowercased()
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
@@ -475,7 +492,10 @@ final class KomaPCBridgeService {
             }
         }
         return sources
-            .filter { $0.kind.lowercased() == kind.lowercased() && (includeNsfw || $0.isNsfw != true) }
+            .filter {
+                $0.kind.lowercased() == kind.lowercased()
+                    && (includeNsfw || !Self.isLikelyAdultSource(name: $0.name, id: $0.id, isNsfwFlag: $0.isNsfw))
+            }
             .sorted { a, b in
                 func rank(_ id: String) -> Int {
                     if id.hasPrefix("local:") { return 0 }

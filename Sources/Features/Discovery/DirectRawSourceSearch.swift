@@ -165,7 +165,8 @@ final class RawSourceSearchController {
 
         // 1. Direct JS add-on modules
         for mod in store.directRepos.allModules {
-            if !allowNsfw && mod.isNsfw { continue }
+            let adult = KomaPCBridgeService.isLikelyAdultSource(name: mod.name, id: mod.id, isNsfwFlag: mod.isNsfw)
+            if !allowNsfw && adult { continue }
             let kind: RawSourceMediaKind = mod.mediaType == .anime ? .anime : .manga
             list.append(
                 RawSearchSourceDescriptor(
@@ -174,82 +175,108 @@ final class RawSourceSearchController {
                     backend: .komaJS,
                     mediaKind: kind,
                     lang: mod.lang.isEmpty ? "en" : mod.lang,
-                    isNsfw: mod.isNsfw,
+                    isNsfw: adult,
                     nativeId: mod.id
                 )
             )
         }
 
-        // 2. Seanime server providers (when configured)
-        if store.canUseSeanime {
-            await store.loadSeanimeProvidersIfNeeded()
-            let providers: [SeanimeProvider]
-            if store.seanimeProviders.isEmpty {
-                providers = (try? await store.seanime.fetchProviders(config: store.seanimeConfig)) ?? []
-            } else {
-                providers = store.seanimeProviders
-            }
-            for prov in providers {
-                list.append(
-                    RawSearchSourceDescriptor(
-                        id: "seanime:\(prov.id)",
-                        displayName: prov.name,
-                        backend: .seanime,
-                        mediaKind: .anime,
-                        lang: prov.lang ?? "en",
-                        isNsfw: false,
-                        nativeId: prov.id
-                    )
-                )
-            }
-        }
-
-        // 3. Suwayomi installed sources (when configured)
-        if store.canUseSuwayomi {
-            if let swSources = try? await store.suwayomi.fetchInstalledSourcesPublic(
-                config: store.suwayomiConfig,
-                includeNsfw: allowNsfw
-            ) {
-                for src in swSources {
-                    list.append(
-                        RawSearchSourceDescriptor(
-                            id: "suwayomi:\(src.id)",
-                            displayName: src.displayName ?? src.name,
-                            backend: .suwayomi,
-                            mediaKind: .manga,
-                            lang: src.lang,
-                            isNsfw: src.isNsfw,
-                            nativeId: src.id
-                        )
-                    )
-                }
-            }
-        }
-
-        // 4. Windows PC Bridge sources (when discovered or configured)
+        // 2-4. Fetch Seanime, Suwayomi, and Windows PC Bridge sources concurrently
+        let canUseSeanime = store.canUseSeanime
+        let canUseSuwayomi = store.canUseSuwayomi
+        let seanimeConfig = store.seanimeConfig
+        let suwayomiConfig = store.suwayomiConfig
         let pcBridge = KomaPCBridgeService.shared
-        if pcBridge.isConfiguredOrDiscovered {
-            let pcSources: [PCBridgeSource]
+        let canUsePC = pcBridge.isConfiguredOrDiscovered
+
+        async let seanimeTask: [SeanimeProvider] = {
+            guard canUseSeanime else { return [] }
+            await store.loadSeanimeProvidersIfNeeded()
+            if !store.seanimeProviders.isEmpty {
+                return store.seanimeProviders
+            }
+            return (try? await store.seanime.fetchProviders(config: seanimeConfig)) ?? []
+        }()
+
+        async let suwayomiTask: [SuwayomiSourceInfo] = {
+            guard canUseSuwayomi else { return [] }
+            return (try? await store.suwayomi.fetchInstalledSourcesPublic(
+                config: suwayomiConfig,
+                includeNsfw: allowNsfw
+            )) ?? []
+        }()
+
+        async let pcTask: [PCBridgeSource] = {
+            guard canUsePC else { return [] }
             if let fetched = try? await pcBridge.fetchSources() {
-                pcSources = fetched
-            } else {
-                pcSources = pcBridge.cachedSources
+                return fetched
             }
-            for src in pcSources {
-                if !allowNsfw && src.isNsfw == true { continue }
-                let kind: RawSourceMediaKind = src.kind.lowercased() == "anime" ? .anime : .manga
-                list.append(
-                    RawSearchSourceDescriptor(
-                        id: "pcbridge:\(src.id)",
-                        displayName: src.name,
-                        backend: .pcBridge,
-                        mediaKind: kind,
-                        lang: src.lang,
-                        isNsfw: src.isNsfw ?? false,
-                        nativeId: src.id
-                    )
+            return pcBridge.cachedSources
+        }()
+
+        let (seanimeProviders, swSources, pcSources) = await (seanimeTask, suwayomiTask, pcTask)
+
+        for prov in seanimeProviders {
+            let adult = KomaPCBridgeService.isLikelyAdultSource(name: prov.name, id: prov.id, isNsfwFlag: false)
+            if !allowNsfw && adult { continue }
+            list.append(
+                RawSearchSourceDescriptor(
+                    id: "seanime:\(prov.id)",
+                    displayName: prov.name,
+                    backend: .seanime,
+                    mediaKind: .anime,
+                    lang: prov.lang ?? "en",
+                    isNsfw: adult,
+                    nativeId: prov.id
                 )
+            )
+        }
+
+        for src in swSources {
+            let displayName = src.displayName ?? src.name
+            let adult = KomaPCBridgeService.isLikelyAdultSource(name: displayName, id: src.id, isNsfwFlag: src.isNsfw)
+            if !allowNsfw && adult { continue }
+            list.append(
+                RawSearchSourceDescriptor(
+                    id: "suwayomi:\(src.id)",
+                    displayName: displayName,
+                    backend: .suwayomi,
+                    mediaKind: .manga,
+                    lang: src.lang,
+                    isNsfw: adult,
+                    nativeId: src.id
+                )
+            )
+        }
+
+        let sortedPCSources = pcSources.sorted { a, b in
+            func rank(_ id: String) -> Int {
+                if id.hasPrefix("local:") { return 0 }
+                if id.hasPrefix("seanimejs:") { return 1 }
+                if id.hasPrefix("komajs:") { return 2 }
+                return 3
             }
+            let ra = rank(a.id)
+            let rb = rank(b.id)
+            if ra != rb { return ra < rb }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+
+        for src in sortedPCSources {
+            let adult = KomaPCBridgeService.isLikelyAdultSource(name: src.name, id: src.id, isNsfwFlag: src.isNsfw)
+            if !allowNsfw && adult { continue }
+            let kind: RawSourceMediaKind = src.kind.lowercased() == "anime" ? .anime : .manga
+            list.append(
+                RawSearchSourceDescriptor(
+                    id: "pcbridge:\(src.id)",
+                    displayName: src.name,
+                    backend: .pcBridge,
+                    mediaKind: kind,
+                    lang: src.lang,
+                    isNsfw: adult,
+                    nativeId: src.id
+                )
+            )
         }
 
         availableSources = list
@@ -448,6 +475,9 @@ final class RawSourceSearchController {
                         self.sections[idx].latencyMs = ms
                         self.sections[idx].items = items
                         self.sections[idx].errorMessage = errMsg
+                        if items.isEmpty {
+                            self.sections[idx].isExpanded = false
+                        }
                     }
                 }
             }
