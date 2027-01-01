@@ -76,6 +76,18 @@ actor TitleThemePaletteCache {
     static let shared = TitleThemePaletteCache()
     private var cache: [String: TitleThemePalette] = [:]
     private let ciContext = CIContext(options: [.workingColorSpace: NSNull()])
+    private let maxEntries = 200
+
+    func clearMemoryCache() {
+        cache.removeAll()
+    }
+
+    private func store(_ palette: TitleThemePalette, for id: String) {
+        if cache.count >= maxEntries {
+            cache.removeAll(keepingCapacity: false)
+        }
+        cache[id] = palette
+    }
 
     func palette(for item: MediaItem, fallback: Color) async -> TitleThemePalette {
         if let cached = cache[item.id] {
@@ -86,7 +98,7 @@ actor TitleThemePaletteCache {
            hex.count == 6,
            UInt64(hex, radix: 16) != nil {
             let p = TitleThemePalette.fromHex(hex, fallback: fallback)
-            cache[item.id] = p
+            store(p, for: item.id)
             return p
         }
 
@@ -99,7 +111,7 @@ actor TitleThemePaletteCache {
             }
             if let image, let avg = averageColor(of: image) {
                 let p = TitleThemePalette.fromUIColor(avg)
-                cache[item.id] = p
+                store(p, for: item.id)
                 return p
             }
         }

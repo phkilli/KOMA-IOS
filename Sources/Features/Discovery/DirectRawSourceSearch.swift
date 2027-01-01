@@ -152,6 +152,12 @@ final class RawSourceSearchController {
         persistSelection()
     }
 
+    func toggleSectionExpanded(id: String) {
+        if let idx = sections.firstIndex(where: { $0.id == id }) {
+            sections[idx].isExpanded.toggle()
+        }
+    }
+
     private func persistSelection() {
         UserDefaults.standard.set(Array(selectedSourceIds).sorted(), forKey: Self.selectionDefaultsKey)
     }
@@ -540,67 +546,9 @@ struct RawSourcePickerSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Picker("Type", selection: $filterKind) {
-                        ForEach(RawSourceMediaKind.allCases) { kind in
-                            Text(kind.rawValue).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    HStack {
-                        Button("Select All Shown") {
-                            controller.selectAll(matching: filteredSources.map(\.id))
-                        }
-                        .font(.caption.weight(.bold))
-                        Spacer()
-                        Button("Clear All", role: .destructive) {
-                            controller.clearSelection()
-                        }
-                        .font(.caption.weight(.bold))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if controller.isLoadingSources && controller.availableSources.isEmpty {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading available sources...")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else if filteredSources.isEmpty {
-                    Section {
-                        Text("No matching sources found. Add sources in Settings or connect Koma on your PC.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    if !directSources.isEmpty {
-                        Section("Direct iOS Add-Ons") {
-                            ForEach(directSources) { src in
-                                sourceRow(src)
-                            }
-                        }
-                    }
-                    if !serverSources.isEmpty {
-                        Section("Server Sources") {
-                            ForEach(serverSources) { src in
-                                sourceRow(src)
-                            }
-                        }
-                    }
-                    if !pcSources.isEmpty {
-                        Section("Windows PC Sources") {
-                            ForEach(pcSources) { src in
-                                sourceRow(src)
-                            }
-                        }
-                    }
-                }
+            ZStack {
+                AmbientGlassBackground(imageURL: nil, accentHex: nil)
+                pickerListContent
             }
             .searchable(text: $filterText, prompt: "Filter sources...")
             .navigationTitle("Pick Sources")
@@ -622,6 +570,84 @@ struct RawSourcePickerSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    private var pickerListContent: some View {
+        List {
+            Section {
+                Picker("Type", selection: $filterKind) {
+                    ForEach(RawSourceMediaKind.allCases) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack {
+                    Button("Select All Shown") {
+                        controller.selectAll(matching: filteredSources.map(\.id))
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(store.selectedTheme.accentColor)
+                    Spacer()
+                    Button("Clear All", role: .destructive) {
+                        controller.clearSelection()
+                    }
+                    .font(.caption.weight(.bold))
+                }
+                .buttonStyle(.plain)
+            }
+            .listRowBackground(Color.primary.opacity(0.045))
+
+            if controller.isLoadingSources && controller.availableSources.isEmpty {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading available sources...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .listRowBackground(Color.primary.opacity(0.045))
+            } else if filteredSources.isEmpty {
+                Section {
+                    Text("No matching sources found. Add sources in Settings or connect Koma on your PC.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowBackground(Color.primary.opacity(0.045))
+            } else {
+                sourceGroupSections
+            }
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    @ViewBuilder
+    private var sourceGroupSections: some View {
+        if !directSources.isEmpty {
+            Section("Direct iOS Add-Ons") {
+                ForEach(directSources) { src in
+                    sourceRow(src)
+                }
+            }
+            .listRowBackground(Color.primary.opacity(0.045))
+        }
+        if !serverSources.isEmpty {
+            Section("Server Sources") {
+                ForEach(serverSources) { src in
+                    sourceRow(src)
+                }
+            }
+            .listRowBackground(Color.primary.opacity(0.045))
+        }
+        if !pcSources.isEmpty {
+            Section("Windows PC Sources") {
+                ForEach(pcSources) { src in
+                    sourceRow(src)
+                }
+            }
+            .listRowBackground(Color.primary.opacity(0.045))
         }
     }
 
@@ -674,6 +700,8 @@ struct RawMediaDetailSheet: View {
     @State private var errorMessage: String? = nil
     @State private var synopsis: String? = nil
     @State private var genres: [String] = []
+    @State private var clickableGenres: [DirectRepoCategory] = []
+    @State private var browsingCategory: DirectRepoCategory? = nil
 
     @State private var directEpisodes: [DirectEpisode] = []
     @State private var seanimeEpisodes: [SeanimeEpisode] = []
@@ -710,7 +738,9 @@ struct RawMediaDetailSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(store.selectedTheme.accentColor)
 
-                            if !genres.isEmpty {
+                            if !clickableGenres.isEmpty {
+                                clickableGenresStrip
+                            } else if !genres.isEmpty {
                                 Text(genres.prefix(4).joined(separator: " · "))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -785,6 +815,35 @@ struct RawMediaDetailSheet: View {
                 NavigationStack {
                     MediaDetailView(item: linked)
                         .environmentObject(store)
+                }
+            }
+            .sheet(item: $browsingCategory) { genreCat in
+                if case .komaJS(let module, _) = item.payload {
+                    DirectRepoBrowseSheet(module: module, initialCategory: genreCat)
+                        .environmentObject(store)
+                }
+            }
+        }
+    }
+
+    private var clickableGenresStrip: some View {
+        let accent: Color = store.selectedTheme.accentColor
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(clickableGenres.prefix(12)) { cat in
+                    Button {
+                        if case .komaJS = item.payload {
+                            browsingCategory = cat
+                        }
+                    } label: {
+                        Text(cat.title)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(accent.opacity(0.16), in: Capsule())
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1075,6 +1134,25 @@ struct RawMediaDetailSheet: View {
         do {
             switch item.payload {
             case .komaJS(let module, let result):
+                if !result.genres.isEmpty {
+                    genres = result.genres
+                    clickableGenres = result.genres.map {
+                        DirectRepoCategory(id: $0.lowercased(), title: $0, url: $0, kind: .genre)
+                    }
+                }
+                Task { @MainActor in
+                    let meta = await DirectRepoTaxonomyService.shared.fetchItemGenres(
+                        itemURL: result.id,
+                        module: module,
+                        runtime: store.jsRuntime
+                    )
+                    if synopsis == nil, let desc = meta.synopsis, !desc.isEmpty {
+                        synopsis = desc
+                    }
+                    if !meta.genres.isEmpty {
+                        clickableGenres = meta.genres
+                    }
+                }
                 if module.mediaType == .anime {
                     directEpisodes = try await store.jsRuntime.getEpisodes(module: module, mediaId: result.id)
                 } else {

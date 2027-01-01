@@ -185,8 +185,15 @@ struct KomaApp: App {
                         Task { _ = await privacyVault.unlockApp() }
                     }
                 } else if newPhase == .background {
+                    LocalSyncService.shared.pauseForBackground()
                     privacyVault.lockAllOnBackground()
                     Task { await store.pushCloudSyncImmediately() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                Task {
+                    await TitleThemePaletteCache.shared.clearMemoryCache()
+                    await DirectRepoTaxonomyService.shared.clearMemoryCache()
                 }
             }
         }

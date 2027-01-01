@@ -72,6 +72,7 @@ final class KomaCacheEngine {
     @ObservationIgnored private let memoryCache = NSCache<NSString, NSData>()
     @ObservationIgnored private let offlineCacheRoot: URL
     @ObservationIgnored private let diskLRURoot: URL
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
         let d = UserDefaults.standard
@@ -91,8 +92,17 @@ final class KomaCacheEngine {
         self.totalBytesFreedByAutoPurge = Int64(d.integer(forKey: "koma_cache_freed_bytes"))
         self.pinnedEpisodeIds = Set(d.stringArray(forKey: "koma_cache_pinned_ep_ids") ?? [])
 
-        self.memoryCache.countLimit = 180
-        self.memoryCache.totalCostLimit = 128 * 1_048_576
+        self.memoryCache.countLimit = 120
+        self.memoryCache.totalCostLimit = 48 * 1_048_576
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.memoryCache.removeAllObjects()
+            }
+        }
 
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory

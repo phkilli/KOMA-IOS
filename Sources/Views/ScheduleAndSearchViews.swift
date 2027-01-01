@@ -475,6 +475,11 @@ struct SearchView: View {
     @State private var showRawSourcePicker = false
     @State private var selectedRawItem: RawSourceResultItem? = nil
     @State private var rawController = RawSourceSearchController()
+    @State private var browsingDirectModule: DirectSourceModule? = nil
+    @State private var browsingInitialCategory: DirectRepoCategory? = nil
+    @State private var inlineDirectTaxonomy: DirectRepoTaxonomy? = nil
+    @State private var pcSortAlphabetical = false
+    @State private var pcTypeFilter: RawSourceMediaKind = .all
     @State private var pcBridge = KomaPCBridgeService.shared
     @State private var overlayCoordinator = GlobalOverlayCoordinator.shared
     @State private var searchDebounceTask: Task<Void, Never>?
@@ -524,6 +529,7 @@ struct SearchView: View {
 
                         if searchMode == .directSources {
                             directSourcesControlBar
+                            directWebsiteSectionsBar
                             directSourcesResultsContent
                         } else {
                             CategoryAndSortBar(showSort: false)
@@ -641,11 +647,31 @@ struct SearchView: View {
                 RawMediaDetailSheet(item: rawItem)
                     .environmentObject(store)
             }
+            .sheet(item: $browsingDirectModule) { mod in
+                DirectRepoBrowseSheet(module: mod, initialCategory: browsingInitialCategory)
+                    .environmentObject(store)
+            }
         }
     }
 
+    private var selectedSingleDirectModule: DirectSourceModule? {
+        let selected = rawController.selectedDescriptors.filter { $0.backend == .komaJS }
+        guard selected.count == 1, let first = selected.first else { return nil }
+        return store.directRepos.module(byId: first.nativeId)
+    }
+
+    private var hasAnySelectedDirectModule: Bool {
+        rawController.selectedDescriptors.contains { $0.backend == .komaJS }
+    }
+
+    private var isOnlyPCBridgeSelected: Bool {
+        let selected = rawController.selectedDescriptors
+        return !selected.isEmpty && selected.allSatisfy { $0.backend == .pcBridge }
+    }
+
     private var directSourcesControlBar: some View {
-        HStack(spacing: 10) {
+        let accent: Color = store.selectedTheme.accentColor
+        return HStack(spacing: 8) {
             Button {
                 showRawSourcePicker = true
                 if rawController.availableSources.isEmpty {
@@ -655,20 +681,47 @@ struct SearchView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle.fill")
                         .font(.caption.weight(.bold))
-                    Text("Sources (\(rawController.selectedSourceIds.count) selected)")
+                    Text("Sources (\(rawController.selectedSourceIds.count))")
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
-                .foregroundStyle(store.selectedTheme.accentColor)
+                .background(accent.opacity(0.18), in: Capsule())
+                .foregroundStyle(accent)
             }
             .buttonStyle(.plain)
+
+            if hasAnySelectedDirectModule {
+                Button {
+                    if let single = selectedSingleDirectModule {
+                        browsingInitialCategory = nil
+                        browsingDirectModule = single
+                    } else if let firstDesc = rawController.selectedDescriptors.first(where: { $0.backend == .komaJS }),
+                              let firstMod = store.directRepos.module(byId: firstDesc.nativeId) {
+                        browsingInitialCategory = nil
+                        browsingDirectModule = firstMod
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.grid.2x2.fill")
+                            .font(.caption2.weight(.bold))
+                        Text("Browse & Filters")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(store.selectedTheme.accentGradient, in: Capsule())
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
 
             Button {
                 Task {
                     await rawController.refreshAvailableSources(store: store)
+                    await refreshInlineDirectTaxonomy()
                     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         rawController.runRawSearch(query: trimmed, store: store)
@@ -687,6 +740,82 @@ struct SearchView: View {
             Spacer()
         }
         .padding(.horizontal, 16)
+        .task(id: selectedSingleDirectModule?.id ?? "") {
+            await refreshInlineDirectTaxonomy()
+        }
+    }
+
+    @ViewBuilder
+    private var directWebsiteSectionsBar: some View {
+        if let mod = selectedSingleDirectModule, let sections = inlineDirectTaxonomy?.sections, !sections.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(sections) { sec in
+                        Button {
+                            browsingInitialCategory = sec
+                            browsingDirectModule = mod
+                        } label: {
+                            Text(sec.title)
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        } else if isOnlyPCBridgeSelected {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(RawSourceMediaKind.allCases) { kind in
+                        let active = pcTypeFilter == kind
+                        Button {
+                            pcTypeFilter = kind
+                        } label: {
+                            Text(kind.rawValue)
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    active ? AnyShapeStyle(store.selectedTheme.accentGradient) : AnyShapeStyle(Color.primary.opacity(0.08)),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(active ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        pcSortAlphabetical.toggle()
+                    } label: {
+                        Label("A–Z", systemImage: "arrow.up.arrow.down")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                pcSortAlphabetical ? AnyShapeStyle(store.selectedTheme.accentColor.opacity(0.22)) : AnyShapeStyle(Color.primary.opacity(0.08)),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(pcSortAlphabetical ? store.selectedTheme.accentColor : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func refreshInlineDirectTaxonomy() async {
+        guard let mod = selectedSingleDirectModule else {
+            inlineDirectTaxonomy = nil
+            return
+        }
+        inlineDirectTaxonomy = await DirectRepoTaxonomyService.shared.loadTaxonomy(
+            for: mod,
+            runtime: store.jsRuntime
+        )
     }
 
     @ViewBuilder
@@ -704,155 +833,141 @@ struct SearchView: View {
             KomaStateCard(
                 icon: "magnifyingglass",
                 title: "Search Directly",
-                subtitle: "Type any title above to query your chosen sources side by side.",
+                subtitle: "Type any title above, or tap Browse & Filters to explore a site's categories.",
                 accentColor: store.selectedTheme.accentColor
             )
             .padding(.horizontal, 16)
         } else {
-            let indexed = Array(rawController.sections.enumerated())
-            let matched = indexed
-                .filter { !$0.element.items.isEmpty }
-                .sorted { $0.element.items.count > $1.element.items.count }
-            let loading = indexed.filter { $0.element.isLoading }
-            let empty = indexed.filter { !$0.element.isLoading && $0.element.items.isEmpty }
-            let foldEmpty = !matched.isEmpty || empty.count > 3
-
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(matched, id: \.element.id) { idx, _ in
-                    rawSourceSectionCard(index: idx)
-                }
-
-                if loading.count > 3 {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .scaleEffect(0.85)
-                        Text("Searching \(loading.count) more sources…")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(14)
-                    .komaEditorialCard(cornerRadius: 16)
-                } else {
-                    ForEach(loading, id: \.element.id) { idx, _ in
-                        rawSourceSectionCard(index: idx)
-                    }
-                }
-
-                if !rawController.isSearching && matched.isEmpty && !empty.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("No matches found in the selected sources", systemImage: "magnifyingglass")
-                            .font(.subheadline.weight(.bold))
-                        Text("Try picking Seanime, Suwayomi, Direct Add-Ons, or KomaJS/Seanime sources on your PC.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            showRawSourcePicker = true
-                        } label: {
-                            Label("Pick Sources", systemImage: "line.3.horizontal.decrease.circle.fill")
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
-                                .foregroundStyle(store.selectedTheme.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .komaEditorialCard(cornerRadius: 16)
-                }
-
-                if foldEmpty && !empty.isEmpty {
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(empty, id: \.element.id) { _, sec in
-                                HStack(spacing: 8) {
-                                    Image(systemName: sec.descriptor.backend.icon)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Text(sec.descriptor.displayName)
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                    Text(sec.descriptor.backend.rawValue)
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                    Spacer()
-                                    if let err = sec.errorMessage {
-                                        Text(err)
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                            .lineLimit(1)
-                                    } else if let ms = sec.latencyMs {
-                                        Text("\(ms)ms")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.top, 8)
-                    } label: {
-                        Text("\(empty.count) source\(empty.count == 1 ? "" : "s") had no matches")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(14)
-                    .komaEditorialCard(cornerRadius: 16)
-                } else {
-                    ForEach(empty, id: \.element.id) { idx, _ in
-                        rawSourceSectionCard(index: idx)
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
+            directResultsList
         }
     }
 
-    private func rawSourceSectionCard(index idx: Int) -> some View {
-        let section = rawController.sections[idx]
-        return VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    rawController.sections[idx].isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: section.descriptor.backend.icon)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(store.selectedTheme.accentColor)
-                    Text(section.descriptor.displayName)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(section.descriptor.backend.rawValue)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
+    private var filteredRawSections: [RawSourceSectionState] {
+        var list = rawController.sections
+        if isOnlyPCBridgeSelected && pcTypeFilter != .all {
+            list = list.filter { $0.descriptor.mediaKind == pcTypeFilter }
+        }
+        return list
+    }
+
+    private var directResultsList: some View {
+        let sections = filteredRawSections
+        let matched = sections
+            .filter { !$0.items.isEmpty }
+            .sorted { $0.items.count > $1.items.count }
+        let loading = sections.filter { $0.isLoading }
+        let empty = sections.filter { !$0.isLoading && $0.items.isEmpty }
+        let foldEmpty = !matched.isEmpty || empty.count > 3
+
+        return LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(matched) { section in
+                rawSourceSectionCard(section)
+            }
+
+            if loading.count > 3 {
+                HStack(spacing: 10) {
+                    ProgressView().scaleEffect(0.85)
+                    Text("Searching \(loading.count) more sources…")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if section.isLoading {
-                        ProgressView().scaleEffect(0.75)
-                    } else {
-                        HStack(spacing: 6) {
-                            if section.errorMessage == nil {
-                                Text("\(section.items.count)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let ms = section.latencyMs {
-                                Text("\(ms)ms")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Image(systemName: section.isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.bold))
+                }
+                .padding(14)
+                .komaEditorialCard(cornerRadius: 16)
+            } else {
+                ForEach(loading) { section in
+                    rawSourceSectionCard(section)
+                }
+            }
+
+            if !rawController.isSearching && matched.isEmpty && !empty.isEmpty {
+                noDirectMatchesCard
+            }
+
+            if foldEmpty && !empty.isEmpty {
+                foldedEmptySourcesCard(empty)
+            } else {
+                ForEach(empty) { section in
+                    rawSourceSectionCard(section)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var noDirectMatchesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("No matches found in the selected sources", systemImage: "magnifyingglass")
+                .font(.subheadline.weight(.bold))
+            Text("Try picking more sources or tapping Browse & Filters on a Direct Add-On.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                showRawSourcePicker = true
+            } label: {
+                Label("Pick Sources", systemImage: "line.3.horizontal.decrease.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .komaEditorialCard(cornerRadius: 16)
+    }
+
+    private func foldedEmptySourcesCard(_ empty: [RawSourceSectionState]) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(empty) { sec in
+                    HStack(spacing: 8) {
+                        Image(systemName: sec.descriptor.backend.icon)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(sec.descriptor.displayName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Text(sec.descriptor.backend.rawValue)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        if let err = sec.errorMessage {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        } else if let ms = sec.latencyMs {
+                            Text("\(ms)ms")
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
-                .contentShape(Rectangle())
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("\(empty.count) source\(empty.count == 1 ? "" : "s") had no matches")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .komaEditorialCard(cornerRadius: 16)
+    }
+
+    private func rawSourceSectionCard(_ section: RawSourceSectionState) -> some View {
+        let displayedItems: [RawSourceResultItem] = (isOnlyPCBridgeSelected && pcSortAlphabetical)
+            ? section.items.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            : section.items
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    rawController.toggleSectionExpanded(id: section.id)
+                }
+            } label: {
+                rawSectionHeaderRow(section)
             }
             .buttonStyle(.plain)
 
@@ -861,47 +976,90 @@ struct SearchView: View {
                     Label(err, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
-                } else if !section.isLoading && section.items.isEmpty {
+                } else if !section.isLoading && displayedItems.isEmpty {
                     Text("No results from this source.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(section.items) { rawItem in
-                        Button {
-                            selectedRawItem = rawItem
-                        } label: {
-                            HStack(spacing: 12) {
-                                PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)
-                                    .frame(width: 44, height: 62)
-                                    .clipped()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(rawItem.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    HStack(spacing: 6) {
-                                        Text(rawItem.mediaKind.rawValue)
-                                        if let sub = rawItem.subtitle, !sub.isEmpty {
-                                            Text("· \(sub)")
-                                        }
-                                    }
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: rawItem.mediaKind == .anime ? "play.circle" : "book.circle")
-                                    .foregroundStyle(store.selectedTheme.accentColor)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                    ForEach(displayedItems) { rawItem in
+                        rawResultRow(rawItem)
                     }
                 }
             }
         }
         .padding(14)
         .komaEditorialCard(cornerRadius: 16)
+    }
+
+    private func rawSectionHeaderRow(_ section: RawSourceSectionState) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: section.descriptor.backend.icon)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(store.selectedTheme.accentColor)
+            Text(section.descriptor.displayName)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Text(section.descriptor.backend.rawValue)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .foregroundStyle(.secondary)
+            Spacer()
+            if section.isLoading {
+                ProgressView().scaleEffect(0.75)
+            } else {
+                HStack(spacing: 6) {
+                    if section.errorMessage == nil {
+                        Text("\(section.items.count)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let ms = section.latencyMs {
+                        Text("\(ms)ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: section.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func rawResultRow(_ rawItem: RawSourceResultItem) -> some View {
+        Button {
+            selectedRawItem = rawItem
+        } label: {
+            HStack(spacing: 12) {
+                PosterImage(urlString: rawItem.coverURL, cornerRadius: 8)
+                    .frame(width: 44, height: 62)
+                    .clipped()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(rawItem.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    HStack(spacing: 6) {
+                        Text(rawItem.mediaKind.rawValue)
+                        if let sub = rawItem.subtitle, !sub.isEmpty {
+                            Text("· \(sub)")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: rawItem.mediaKind == .anime ? "play.circle" : "book.circle")
+                    .foregroundStyle(store.selectedTheme.accentColor)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var headerView: some View {

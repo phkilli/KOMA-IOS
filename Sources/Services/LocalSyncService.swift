@@ -489,6 +489,15 @@ final class LocalSyncService {
         browser = nil
     }
 
+    func pauseForBackground() {
+        stopBrowsing()
+        if watchPartyRole == .none {
+            listener?.cancel()
+            listener = nil
+            activeListenerPort = 0
+        }
+    }
+
     // MARK: - Watch Party Hosting, Peer Joining & Strict-Router Manual IP + 4-Digit PIN Fallback
 
     func startHostingWatchParty(initialState: WatchPartyStatePayload? = nil) {

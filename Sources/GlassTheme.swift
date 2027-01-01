@@ -30,14 +30,22 @@ final class ImageCacheManager: @unchecked Sendable {
     private let memoryCache = NSCache<NSString, UIImage>()
     private let diskDirectory: URL
     private let deduplicator = ImageDownloadDeduplicator()
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
-        memoryCache.countLimit = 250
-        memoryCache.totalCostLimit = 100 * 1024 * 1024
+        memoryCache.countLimit = 180
+        memoryCache.totalCostLimit = 64 * 1024 * 1024
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         diskDirectory = caches.appendingPathComponent("KomaImageCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.memoryCache.removeAllObjects()
+        }
     }
 
     func memoryImage(for urlString: String) -> UIImage? {

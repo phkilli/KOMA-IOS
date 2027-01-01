@@ -50,10 +50,72 @@ struct DirectMediaResult: Codable, Identifiable, Hashable, Sendable {
     let coverUrl: String?
     let sourceId: String
     var moduleName: String? = nil
+    var genres: [String] = []
+    var tags: [String] = []
+    var badge: String? = nil
 
     var uniqueKey: String {
         "\(sourceId)::\(id)"
     }
+}
+
+enum DirectRepoCategoryKind: String, Codable, Hashable, Sendable {
+    case section
+    case genre
+    case sort
+    case tag
+}
+
+struct DirectRepoCategory: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let url: String
+    let kind: DirectRepoCategoryKind
+}
+
+enum DirectRepoFilterSelectionMode: String, Codable, Hashable, Sendable {
+    case single
+    case multi
+}
+
+struct DirectRepoFilterOption: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let value: String
+    var url: String? = nil
+}
+
+struct DirectRepoFilterGroup: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let selectionMode: DirectRepoFilterSelectionMode
+    let options: [DirectRepoFilterOption]
+}
+
+struct DirectRepoBrowsePage: Codable, Hashable, Sendable {
+    let items: [DirectMediaResult]
+    let hasNextPage: Bool
+    var discoveredCategories: [DirectRepoCategory]? = nil
+}
+
+struct DirectRepoTaxonomy: Codable, Hashable, Sendable {
+    let sections: [DirectRepoCategory]
+    let filterGroups: [DirectRepoFilterGroup]
+    let discoveredFromWebsite: Bool
+    let fetchedAt: Date
+
+    var isEmpty: Bool {
+        sections.isEmpty && filterGroups.isEmpty
+    }
+}
+
+struct DirectMediaDetail: Codable, Hashable, Sendable {
+    let title: String?
+    let description: String?
+    let coverUrl: String?
+    let genres: [String]
+    let tags: [String]
+    let categoryLinks: [DirectRepoCategory]
 }
 
 struct DirectChapter: Codable, Identifiable, Hashable, Sendable {
@@ -282,16 +344,115 @@ private final class OneShotContinuation<T: Sendable>: @unchecked Sendable {
     }
 }
 
+private final class JSFetchTaskTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var isCancelled = false
+
+    func register(_ task: Task<Void, Never>) -> UUID? {
+        let id = UUID()
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            task.cancel()
+            return nil
+        }
+        tasks[id] = task
+        lock.unlock()
+        return id
+    }
+
+    func remove(_ id: UUID?) {
+        guard let id else { return }
+        lock.lock()
+        tasks.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        isCancelled = true
+        let pending = Array(tasks.values)
+        tasks.removeAll()
+        lock.unlock()
+        for task in pending {
+            task.cancel()
+        }
+    }
+}
+
 // MARK: - JavaScriptCore Runtime
 
 final class JSExtensionRuntime: @unchecked Sendable {
+    private let jsQueue = DispatchQueue(label: "com.koma.js.runtime", qos: .userInitiated)
 
     func search(module: DirectSourceModule, query: String) async throws -> [DirectMediaResult] {
+        try await search(module: module, query: query, selectedFilters: [:], page: 1)
+    }
+
+    func search(
+        module: DirectSourceModule,
+        query: String,
+        selectedFilters: [String: [String]],
+        page: Int = 1
+    ) async throws -> [DirectMediaResult] {
         let script = try await DirectRepoService.loadOrDownloadScript(for: module)
-        let argsData = try JSONSerialization.data(withJSONObject: [query])
+        let argsArray: [Any] = selectedFilters.isEmpty && page == 1
+            ? [query]
+            : [query, selectedFilters, page]
+        let argsData = try JSONSerialization.data(withJSONObject: argsArray)
         let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
         let resultJSON = try await invokeScript(script: script, functionName: "search", argsJSON: argsJSON)
         return try decodeSearchResults(from: resultJSON, module: module)
+    }
+
+    func getCategories(module: DirectSourceModule) async throws -> [DirectRepoCategory]? {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        do {
+            let resultJSON = try await invokeScript(script: script, functionName: "getCategories", argsJSON: "[]")
+            return decodeCategories(from: resultJSON)
+        } catch JSExtensionError.functionNotFound {
+            return nil
+        }
+    }
+
+    func getFilters(module: DirectSourceModule) async throws -> [DirectRepoFilterGroup]? {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        do {
+            let resultJSON = try await invokeScript(script: script, functionName: "getFilters", argsJSON: "[]")
+            return decodeFilterGroups(from: resultJSON)
+        } catch JSExtensionError.functionNotFound {
+            return nil
+        }
+    }
+
+    func browse(
+        module: DirectSourceModule,
+        categoryIdOrUrl: String,
+        selectedFilters: [String: [String]],
+        page: Int = 1
+    ) async throws -> DirectRepoBrowsePage? {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [categoryIdOrUrl, selectedFilters, page])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        do {
+            let resultJSON = try await invokeScript(script: script, functionName: "browse", argsJSON: argsJSON)
+            return decodeBrowsePage(from: resultJSON, module: module)
+        } catch JSExtensionError.functionNotFound {
+            return nil
+        }
+    }
+
+    func getDetails(module: DirectSourceModule, mediaId: String) async throws -> DirectMediaDetail? {
+        let script = try await DirectRepoService.loadOrDownloadScript(for: module)
+        let argsData = try JSONSerialization.data(withJSONObject: [mediaId])
+        let argsJSON = String(data: argsData, encoding: .utf8) ?? "[]"
+        do {
+            let resultJSON = try await invokeScript(script: script, functionName: "getDetails", argsJSON: argsJSON)
+            return decodeMediaDetail(from: resultJSON)
+        } catch JSExtensionError.functionNotFound {
+            return nil
+        }
     }
 
     func getChapters(module: DirectSourceModule, mediaId: String) async throws -> [DirectChapter] {
@@ -365,8 +526,9 @@ final class JSExtensionRuntime: @unchecked Sendable {
         argsJSON: String,
         externalLogBuffer: JSLogBuffer? = nil
     ) async throws -> String {
-        let jsQueue = DispatchQueue(label: "com.koma.js.\(UUID().uuidString)", qos: .userInitiated)
+        let queue = self.jsQueue
         let logBuffer = externalLogBuffer ?? JSLogBuffer()
+        let fetchTracker = JSFetchTaskTracker()
 
         var guardRef: OneShotContinuation<String>?
 
@@ -378,20 +540,40 @@ final class JSExtensionRuntime: @unchecked Sendable {
                 var timeoutController: JSTimeoutController?
                 let oneShot = OneShotContinuation(continuation) {
                     timeoutController?.invalidate()
-                    jsQueue.async {
+                    fetchTracker.cancelAll()
+                    queue.async {
+                        if let ctx = contextHolder {
+                            ctx.exceptionHandler = nil
+                            let clearedGlobals = [
+                                "__komaConsoleLog",
+                                "__komaAtob",
+                                "__komaBtoa",
+                                "__komaNativeFetch",
+                                "__komaOnResolve",
+                                "__komaOnReject",
+                                "__komaInvoke",
+                                "KomaSource",
+                                "fetchv2",
+                                "komaFetch"
+                            ]
+                            for name in clearedGlobals {
+                                ctx.setObject(nil, forKeyedSubscript: name as NSString)
+                            }
+                            JSGarbageCollect(ctx.jsGlobalContextRef)
+                        }
                         contextHolder = nil
                         vmHolder = nil
                     }
                 }
                 guardRef = oneShot
 
-                let controller = JSTimeoutController(queue: jsQueue, timeoutSeconds: 30) {
+                let controller = JSTimeoutController(queue: queue, timeoutSeconds: 30) {
                     oneShot.resume(with: .failure(JSExtensionError.timeout(functionName, logs: logBuffer.snapshot())))
                 }
                 timeoutController = controller
                 controller.schedule()
 
-                jsQueue.async {
+                queue.async {
                     guard let context = contextHolder else { return }
 
                     context.exceptionHandler = { _, exception in
@@ -426,13 +608,16 @@ final class JSExtensionRuntime: @unchecked Sendable {
                     // 3. HTTP fetch bridge (komaFetch / fetchv2)
                     let fetchBlock: @convention(block) (String, String, JSValue?, JSValue?) -> Void = { urlStr, optionsJSON, resolveFn, rejectFn in
                         guard let url = URL(string: urlStr) else {
-                            jsQueue.async {
+                            queue.async {
                                 _ = rejectFn?.call(withArguments: ["Invalid URL: \(urlStr)"])
                             }
                             return
                         }
 
-                        Task.detached {
+                        var taskId: UUID?
+                        let task = Task.detached {
+                            defer { fetchTracker.remove(taskId) }
+                            guard !Task.isCancelled else { return }
                             let result = await Self.performNativeFetch(
                                 url: url,
                                 urlStr: urlStr,
@@ -441,7 +626,8 @@ final class JSExtensionRuntime: @unchecked Sendable {
                                 onVerificationStart: { controller.pauseForVerification() },
                                 onVerificationEnd: { controller.resumeAfterVerification() }
                             )
-                            jsQueue.async {
+                            guard !Task.isCancelled else { return }
+                            queue.async {
                                 switch result {
                                 case .success(let jsonStr):
                                     _ = resolveFn?.call(withArguments: [jsonStr])
@@ -450,6 +636,7 @@ final class JSExtensionRuntime: @unchecked Sendable {
                                 }
                             }
                         }
+                        taskId = fetchTracker.register(task)
                     }
                     context.setObject(unsafeBitCast(fetchBlock, to: AnyObject.self), forKeyedSubscript: "__komaNativeFetch" as NSString)
 
@@ -567,14 +754,117 @@ final class JSExtensionRuntime: @unchecked Sendable {
             let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Untitled"
             let cover = (dict["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let sourceId = (dict["sourceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let genres = (dict["genres"] as? [String]) ?? []
+            let tags = (dict["tags"] as? [String]) ?? []
+            let badge = (dict["badge"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return DirectMediaResult(
                 id: id,
                 title: title.isEmpty ? "Untitled" : title,
                 coverUrl: (cover?.isEmpty == false) ? cover : nil,
                 sourceId: (sourceId?.isEmpty == false) ? sourceId! : module.id,
-                moduleName: module.name
+                moduleName: module.name,
+                genres: genres,
+                tags: tags,
+                badge: (badge?.isEmpty == false) ? badge : nil
             )
         }
+    }
+
+    private func decodeCategories(from json: String) -> [DirectRepoCategory] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return raw.compactMap { dict in
+            let title = (dict["title"] as? String ?? dict["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = (dict["url"] as? String ?? dict["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (dict["id"] as? String ?? url).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !id.isEmpty else { return nil }
+            let rawKind = (dict["kind"] as? String ?? "section").lowercased()
+            let kind = DirectRepoCategoryKind(rawValue: rawKind) ?? .section
+            return DirectRepoCategory(id: id, title: title, url: url.isEmpty ? id : url, kind: kind)
+        }
+    }
+
+    private func decodeFilterGroups(from json: String) -> [DirectRepoFilterGroup] {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return raw.compactMap { dict in
+            let title = (dict["title"] as? String ?? dict["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (dict["id"] as? String ?? title.lowercased()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !id.isEmpty, let rawOpts = dict["options"] as? [[String: Any]] else { return nil }
+            let modeStr = (dict["selectionMode"] as? String ?? dict["mode"] as? String ?? "multi").lowercased()
+            let mode: DirectRepoFilterSelectionMode = modeStr == "single" ? .single : .multi
+            let options: [DirectRepoFilterOption] = rawOpts.compactMap { opt in
+                let oTitle = (opt["title"] as? String ?? opt["label"] as? String ?? opt["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let oVal = (opt["value"] as? String ?? opt["id"] as? String ?? oTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !oTitle.isEmpty, !oVal.isEmpty else { return nil }
+                let oUrl = (opt["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let oId = (opt["id"] as? String ?? oVal).trimmingCharacters(in: .whitespacesAndNewlines)
+                return DirectRepoFilterOption(id: oId, title: oTitle, value: oVal, url: (oUrl?.isEmpty == false) ? oUrl : nil)
+            }
+            guard !options.isEmpty else { return nil }
+            return DirectRepoFilterGroup(id: id, title: title, selectionMode: mode, options: options)
+        }
+    }
+
+    private func decodeBrowsePage(from json: String, module: DirectSourceModule) -> DirectRepoBrowsePage {
+        guard let data = json.data(using: .utf8) else {
+            return DirectRepoBrowsePage(items: [], hasNextPage: false, discoveredCategories: nil)
+        }
+        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           let arrData = try? JSONSerialization.data(withJSONObject: arr),
+           let arrStr = String(data: arrData, encoding: .utf8),
+           let items = try? decodeSearchResults(from: arrStr, module: module) {
+            return DirectRepoBrowsePage(items: items, hasNextPage: items.count >= 12, discoveredCategories: nil)
+        }
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return DirectRepoBrowsePage(items: [], hasNextPage: false, discoveredCategories: nil)
+        }
+        var items: [DirectMediaResult] = []
+        if let rawItems = dict["items"] as? [[String: Any]],
+           let rawData = try? JSONSerialization.data(withJSONObject: rawItems),
+           let rawStr = String(data: rawData, encoding: .utf8),
+           let parsed = try? decodeSearchResults(from: rawStr, module: module) {
+            items = parsed
+        }
+        let hasNext = (dict["hasNextPage"] as? Bool) ?? false
+        var cats: [DirectRepoCategory]? = nil
+        if let rawCats = dict["discoveredCategories"] as? [[String: Any]],
+           let catData = try? JSONSerialization.data(withJSONObject: rawCats),
+           let catStr = String(data: catData, encoding: .utf8) {
+            let decoded = decodeCategories(from: catStr)
+            if !decoded.isEmpty { cats = decoded }
+        }
+        return DirectRepoBrowsePage(items: items, hasNextPage: hasNext, discoveredCategories: cats)
+    }
+
+    private func decodeMediaDetail(from json: String) -> DirectMediaDetail? {
+        guard let data = json.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = (dict["description"] as? String ?? dict["synopsis"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cover = (dict["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let genres = (dict["genres"] as? [String]) ?? []
+        let tags = (dict["tags"] as? [String]) ?? []
+        var links: [DirectRepoCategory] = []
+        if let rawLinks = dict["categoryLinks"] as? [[String: Any]],
+           let linkData = try? JSONSerialization.data(withJSONObject: rawLinks),
+           let linkStr = String(data: linkData, encoding: .utf8) {
+            links = decodeCategories(from: linkStr)
+        }
+        return DirectMediaDetail(
+            title: (title?.isEmpty == false) ? title : nil,
+            description: (desc?.isEmpty == false) ? desc : nil,
+            coverUrl: (cover?.isEmpty == false) ? cover : nil,
+            genres: genres,
+            tags: tags,
+            categoryLinks: links
+        )
     }
 
     private func decodeChapters(from json: String) throws -> [DirectChapter] {

@@ -280,6 +280,21 @@ private struct SourcesAndHealthInspectorPage: View {
                 Button("Manage Servers & Add-On Sources") {
                     showServerConfig = true
                 }
+                NavigationLink {
+                    DirectRepoSettingsView()
+                        .environmentObject(store)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "puzzlepiece.extension.fill")
+                            .foregroundStyle(store.selectedTheme.accentColor)
+                        Text("Add-On Sources & Repos")
+                            .fontWeight(.semibold)
+                        Spacer()
+                        Text("\(store.directRepos.repos.count) repos")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 KomaInfoSectionHeader(title: "Where to Load Shows From", info: KomaHelpTopics.whereToLoadShows)
             }

@@ -2190,154 +2190,23 @@ struct LegacySettingsFormContent: View {
 
     private var directReposSection: some View {
         Section {
-            HStack(spacing: 8) {
-                TextField("Repo index.json or module manifest.json URL", text: $directRepoURLInput)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+            NavigationLink {
+                DirectRepoSettingsView()
+                    .environmentObject(store)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "puzzlepiece.extension.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(store.selectedTheme.accentGradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                Button {
-                    Task { await addDirectRepo(url: directRepoURLInput) }
-                } label: {
-                    if isAddingDirectRepo {
-                        ProgressView()
-                    } else {
-                        Text("Add Repo")
-                            .font(.caption.weight(.bold))
-                    }
-                }
-                .disabled(directRepoURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingDirectRepo)
-            }
-
-            if !store.directRepos.repos.contains(where: { $0.url.caseInsensitiveCompare(DirectRepoService.defaultKomaRepoURL) == .orderedSame }) {
-                Button {
-                    Task { await addDirectRepo(url: DirectRepoService.defaultKomaRepoURL) }
-                } label: {
-                    Label("Add phkilli/koma-repo (Manga & Anime)", systemImage: "plus.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .disabled(isAddingDirectRepo)
-            }
-
-            if !store.directRepos.repos.isEmpty {
-                Button {
-                    Task {
-                        await store.directRepos.refreshAllReposAndScripts()
-                        store.showToast("Refreshed Direct JS scripts")
-                    }
-                } label: {
-                    HStack {
-                        Label("Refresh Scripts", systemImage: "arrow.clockwise")
-                        Spacer()
-                        if store.directRepos.isRefreshing {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(store.directRepos.isRefreshing)
-            }
-
-            if let msg = directRepoStatusMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(directRepoStatusSuccess ? .green : .red)
-            }
-
-            if let repoErr = store.directRepos.lastError {
-                Text(repoErr)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            ForEach(store.directRepos.repos) { repo in
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(repo.name)
-                                .font(.subheadline.weight(.bold))
-                            Spacer()
-                            Text("\(repo.modules.count) module(s)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(repo.url)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Button {
-                        repoPendingDeletion = repo
-                    } label: {
-                        Image(systemName: "trash")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Manage Add-On Sources")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.red)
-                            .frame(width: 32, height: 32)
-                            .background(Color.red.opacity(0.12), in: Circle())
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .contextMenu {
-                    Button(role: .destructive) {
-                        repoPendingDeletion = repo
-                    } label: {
-                        Label("Remove Repo", systemImage: "trash")
-                    }
-                }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        repoPendingDeletion = repo
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                }
-
-                ForEach(repo.modules) { mod in
-                    HStack(spacing: 10) {
-                        Toggle(isOn: Binding(
-                            get: { store.directRepos.isModuleEnabled(mod.id) },
-                            set: { enabled in
-                                store.directRepos.setModuleEnabled(mod.id, enabled: enabled)
-                                store.scheduleCloudSyncPush()
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(mod.name)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(mod.mediaType.rawValue.uppercased())
-                                        .font(.system(size: 9, weight: .heavy))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.08), in: Capsule())
-                                    if mod.supportsDub {
-                                        Text("SUB/DUB")
-                                            .font(.system(size: 9, weight: .heavy))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(store.selectedTheme.accentColor.opacity(0.18), in: Capsule())
-                                            .foregroundStyle(store.selectedTheme.accentColor)
-                                    }
-                                    if mod.isNsfw {
-                                        Text("18+")
-                                            .font(.system(size: 9, weight: .heavy))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(Color.red.opacity(0.18), in: Capsule())
-                                            .foregroundStyle(.red)
-                                    }
-                                }
-                                Text("v\(mod.version) · \(mod.lang.uppercased())")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Button("Test") {
-                            testingDirectModule = mod
-                        }
-                        .font(.caption.weight(.bold))
-                        .buttonStyle(.bordered)
+                        Text("\(store.directRepos.repos.count) repo\(store.directRepos.repos.count == 1 ? "" : "s") · \(store.directRepos.enabledAnimeModules.count + store.directRepos.enabledMangaModules.count) active")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -4995,7 +4864,7 @@ private struct SuwayomiReposAndExtensionsSheet: View {
 }
 
 // MARK: - Direct JS Source Test Sheet
-private struct DirectSourceTestSheet: View {
+struct DirectSourceTestSheet: View {
     @EnvironmentObject var store: KomaStore
     @Environment(\.dismiss) private var dismiss
 
