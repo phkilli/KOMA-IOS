@@ -192,8 +192,9 @@ final class RawSourceSearchController {
         async let seanimeTask: [SeanimeProvider] = {
             guard canUseSeanime else { return [] }
             await store.loadSeanimeProvidersIfNeeded()
-            if !store.seanimeProviders.isEmpty {
-                return store.seanimeProviders
+            let loaded = await store.seanimeProviders
+            if !loaded.isEmpty {
+                return loaded
             }
             return (try? await store.seanime.fetchProviders(config: seanimeConfig)) ?? []
         }()
@@ -211,7 +212,7 @@ final class RawSourceSearchController {
             if let fetched = try? await pcBridge.fetchSources() {
                 return fetched
             }
-            return pcBridge.cachedSources
+            return await pcBridge.cachedSources
         }()
 
         let (seanimeProviders, swSources, pcSources) = await (seanimeTask, suwayomiTask, pcTask)
